@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import time
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "remote"))
@@ -45,7 +46,42 @@ def test_health_from_proc_and_sys(tmp_path):
 def test_health_without_proc_is_all_none(tmp_path):
     h = benchinfo.health(str(tmp_path / "nada"), disk_path=str(tmp_path / "no-existe"))
     assert h["temp_c"] is None and h["ram"] is None and h["load"] is None and h["uptime_s"] is None
-    assert h["disk"] is None and h["model"] is None
+    assert h["disk"] is None and h["model"] is None and h["power"] is None
+
+
+def test_health_pi_power_from_vcgencmd(tmp_path):
+    r = fake_root(tmp_path)
+    h = lambda v: benchinfo.health(str(r), disk_path=str(tmp_path), throttled_reader=lambda: v)["power"]
+    assert benchinfo.health(str(r), disk_path=str(tmp_path))["power"] is None    # sin vcgencmd ni hwmon: None
+    assert h(0) == {"throttled": "0x0", "undervoltage_now": False, "undervoltage_since_boot": False,
+                    "throttled_now": False, "throttled_since_boot": False}
+    p = h(0x50000)                                   # hubo undervoltage y throttling, ahora no
+    assert p["throttled"] == "0x50000" and not p["undervoltage_now"] and p["undervoltage_since_boot"]
+    assert not p["throttled_now"] and p["throttled_since_boot"]
+    p = h(0x50005)
+    assert p["undervoltage_now"] and p["throttled_now"]
+
+
+def test_health_pi_power_from_hwmon_without_vcgencmd(tmp_path):
+    r = write_tree(fake_root(tmp_path), {"sys/class/hwmon/hwmon2/name": "rpi_volt\n",
+                                         "sys/class/hwmon/hwmon2/in0_lcrit_alarm": "1\n"})
+    p = benchinfo.health(str(r), disk_path=str(tmp_path), throttled_reader=lambda: None)["power"]
+    assert p["undervoltage_now"] is True and p["undervoltage_since_boot"] is None and p["throttled"] is None
+    write_tree(r, {"sys/class/hwmon/hwmon2/in0_lcrit_alarm": "0\n"})
+    assert benchinfo.health(str(r), disk_path=str(tmp_path))["power"]["undervoltage_now"] is False
+
+
+def test_vcgencmd_output_parsing(monkeypatch):
+    out = {"stdout": "throttled=0x50005\n", "returncode": 0}
+    monkeypatch.setattr(benchinfo.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stderr="", **out))
+    assert benchinfo._vcgencmd_throttled() == 0x50005
+    out.update(stdout="VCHI initialization failed\n", returncode=255)
+    assert benchinfo._vcgencmd_throttled() is None
+
+    def missing(*a, **k):
+        raise FileNotFoundError("vcgencmd")
+    monkeypatch.setattr(benchinfo.subprocess, "run", missing)
+    assert benchinfo._vcgencmd_throttled() is None
 
 
 def write_tree(root, files):

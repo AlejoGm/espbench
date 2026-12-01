@@ -209,6 +209,11 @@ if ! id sfypi &>/dev/null; then
     useradd -m -s /bin/bash sfypi
     usermod -aG dialout sfypi
 fi
+# video: `vcgencmd get_throttled` (undervoltage de la Pi en /api/bench/health). Un sfypi creado por el
+# Raspberry Pi Imager ya lo tiene; uno creado acá, no. El dashboard lo toma al reiniciarse (espbench-update lo reinicia).
+if getent group video >/dev/null; then
+    usermod -aG video sfypi
+fi
 echo "sfypi ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/sfypi
 chmod 440 /etc/sudoers.d/sfypi
 info "sfypi: sudo sin password configurado"
