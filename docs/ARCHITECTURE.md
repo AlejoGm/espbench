@@ -374,7 +374,7 @@ boot ─────► devremote.service ────────────�
 
 | Endpoint | |
 |---|---|
-| `GET /api/bench/health` | Temperatura, RAM, disco, carga y uptime de la máquina (`benchinfo.health`) |
+| `GET /api/bench/health` | Temperatura, RAM, disco, carga y uptime de la máquina, y en una Pi `power` (undervoltage/throttling de `vcgencmd get_throttled`: ahora y desde que prendió; sin vcgencmd, solo el undervoltage de ahora del hwmon `rpi_volt`; `null` fuera de una Pi) (`benchinfo.health`) |
 | `GET /api/activity?hours=24` | Por placa: reinicios, panics, flashes, boot loops y reservas por hora, y eventos recientes notables (`benchinfo.activity`). Lo de adentro de una corrida de tests va aparte (`test_boot`, `test_panic`; `test`/`test_fail` = casos terminados) y no avisa |
 | `GET /api/bench/cleanup?days=N`, `POST /api/bench/cleanup` `{days?}` | Liberar espacio (`cleanup.py`): vista previa (cuántas sesiones de log rotadas y flasheos de más de N días, default 14, y cuánto pesan) y borrarlos (como root, `sudo -n`). Quedan la sesión en curso y el último flasheo de cada placa |
 | `GET /api/update`, `POST /api/update` `{ref?, force?}` | Estado del último update y PIN; lanzar `espbench-update` (§13) |
