@@ -41,6 +41,7 @@
             <div class="act-group">
                 <button class="action-btn" id="btn-more" aria-haspopup="menu" title="Más: reiniciar sesión, tema" aria-label="Más acciones"><i class="ti ti-dots"></i></button>
             </div>
+            <span class="eb-user-slot" data-eb-user></span>
         </div>
     </div>
 
@@ -466,7 +467,10 @@
         // ── Reserva: liberar (con el par) y forzar ───────────────────────────
         // El par lock_user/lock_token se puede recordar (localStorage): con él,
         // "Liberar" no pregunta y las escrituras del dashboard salen como del dueño.
+        // Con login (F1, EBAuth) el usuario sale del Authorization: el par no hace falta (token vacío = no mandarlo).
         function getPair() {
+            var me = window.EBAuth && EBAuth.user && EBAuth.user();
+            if (me) return {user: me, token: '', auth: true};
             try {
                 var u = localStorage.getItem('eb.lockUser') || '', t = localStorage.getItem('eb.lockToken') || '';
                 return u && t ? {user: u, token: t} : null;
@@ -488,7 +492,7 @@
 
         function release(user, token, remember) {
             var what = currentLock && !currentLock.reservation ? 'Lock del flash liberado' : 'Reserva liberada';
-            return postWrite('/release', {lock_user: user, lock_token: token}).then(function(res) {
+            return postWrite('/release', token ? {lock_user: user, lock_token: token} : {}).then(function(res) {
                 if (!res[0]) return EB.errorText(res[2], res[1]);
                 if (remember) setPair(user, token);
                 toast(what);
@@ -536,10 +540,10 @@
         function onRelease() {
             if (!currentLock) return;
             var pair = getPair();
-            if (!pair || pair.user !== currentLock.user) { askPair(currentLock); return; }
+            if (!pair || (!pair.auth && pair.user !== currentLock.user)) { askPair(currentLock); return; }
             var lock = currentLock;
             release(pair.user, pair.token, false)
-                .then(function(err) { if (err) askPair(lock, err); })
+                .then(function(err) { if (err) { if (pair.auth) toast(err, true); else askPair(lock, err); } })
                 .catch(function() { toast('Error de conexión', true); });
         }
 
@@ -547,7 +551,7 @@
         var RESERVE_TTLS = [[1800, '30 min'], [3600, '1 h'], [4 * 3600, '4 h']];
 
         function reserve(user, token, ttl, remember) {
-            var body = {lock_user: user, lock_token: token, ttl_s: ttl};
+            var body = token ? {lock_user: user, lock_token: token, ttl_s: ttl} : {ttl_s: ttl};
             if (lastDev && lastDev.mac) body.expect_mac = lastDev.mac;
             return postWrite('/reserve', body).then(function(res) {
                 if (!res[0]) return EB.errorText(res[2], res[1]);
@@ -580,7 +584,7 @@
                 var ttl = +id;
                 if (!pair) { askPair(currentLock && act.renew ? currentLock : null, null, ttl); return; }
                 reserve(pair.user, pair.token, ttl, false)
-                    .then(function(err) { if (err) askPair(null, err, ttl); })
+                    .then(function(err) { if (err) { if (pair.auth) toast(err, true); else askPair(null, err, ttl); } })
                     .catch(function() { toast('Error de conexión', true); });
             });
         }
@@ -1142,7 +1146,7 @@
         // (reservada por otro) muestra quién y hasta cuándo, y reintenta con force.
         function postJson(path, body, action) {
             var pair = getPair();
-            var full = Object.assign(pair ? {lock_user: pair.user, lock_token: pair.token} : {}, body || {});
+            var full = Object.assign(pair && pair.token ? {lock_user: pair.user, lock_token: pair.token} : {}, body || {});
             return postWrite(path, full).then(function(res) {
                 if (res[1] !== 423 || full.force) return res;
                 return Promise.resolve(loadDeviceInfo()).then(function() {
@@ -1343,7 +1347,14 @@
         function connect() {
             if (ws) { ws.onclose = null; ws.close(); }
             setStatus('reconnecting');
-            ws = new WebSocket(EB.wsUrl(location, 'ws/device/' + encodeURIComponent(tty)));
+            // Con usuarios obligatorios (mode required) el WebSocket va con un ticket de un solo uso (EBAuth.wsUrl)
+            EBAuth.wsUrl(EB.wsUrl(location, 'ws/device/' + encodeURIComponent(tty))).then(openWs, function() {
+                reconnectTimer = setTimeout(connect, 2000);
+            });
+        }
+
+        function openWs(url) {
+            ws = new WebSocket(url);
             ws.onopen = function() {
                 setStatus('connected');
                 if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }

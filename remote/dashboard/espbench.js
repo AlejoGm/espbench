@@ -1623,15 +1623,24 @@
         return h >>> 0;
     }
 
+    // Usuarios del bench (GET api/users, F1): con ellos el dueño es lo de antes de '/' (juan-pablo es un usuario,
+    // no el agente "pablo" de juan) y users.json puede fijar el avatar ({icon, color}) para evitar choques.
+    var knownUsers = null;
+    function setKnownUsers(users) { knownUsers = users && typeof users === 'object' ? users : null; }
+
     function userAvatar(name) {
         var s = String(name || '').trim();
         if (!s) return null;
         var i = s.indexOf('/');
-        if (i < 0) i = s.indexOf('-');
+        if (i < 0 && !knownUsers) i = s.indexOf('-');
         var owner = (i > 0 ? s.slice(0, i) : s).toLowerCase(), agent = i > 0 ? s.slice(i + 1) : '';
         var h = fnv1a(owner);
-        return {owner: owner, agent: agent, icon: AVATAR_ICONS[h % AVATAR_ICONS.length],
-                color: Math.floor(h / AVATAR_ICONS.length) % AVATAR_COLORS,
+        var fixed = (knownUsers && knownUsers[owner] && knownUsers[owner].avatar) || {};
+        var icon = typeof fixed.icon === 'string' && /^[a-z0-9-]+$/.test(fixed.icon) ? fixed.icon
+                 : AVATAR_ICONS[h % AVATAR_ICONS.length];
+        var color = fixed.color >= 0 && fixed.color < AVATAR_COLORS ? fixed.color
+                  : Math.floor(h / AVATAR_ICONS.length) % AVATAR_COLORS;
+        return {owner: owner, agent: agent, icon: icon, color: color,
                 title: agent ? 'Agente ' + agent + ' de ' + owner : owner};
     }
 
@@ -1692,10 +1701,47 @@
 
     // Botón de reserva del monitor según el lock y el par recordado: Reservar (libre), Renovar (mía) o null
     // (de otro: se libera o se fuerza, no se reserva encima).
+    // Qué soy yo (me: principal logueado, "alejo" o "alejo/ota") respecto del dueño de un lock: las reglas del
+    // server (locks.relation, spec bench-v3 §4.3). self/owner/agent pueden escribir, renovar y liberar.
+    function principalRelation(me, holder) {
+        if (!me || !holder) return 'other';
+        if (me === holder) return 'self';
+        var mo = me.split('/')[0], ho = holder.split('/')[0];
+        if (mo !== ho) return 'other';
+        if (me === mo) return 'owner';
+        if (holder === ho) return 'agent';
+        return 'sibling';
+    }
+
     function reserveAction(lock, pairUser) {
         if (!lock) return {label: 'Reservar', renew: false};
-        if (pairUser && lock.user === pairUser) return {label: 'Renovar', renew: true};
+        if (['self', 'owner', 'agent'].indexOf(principalRelation(pairUser, lock.user)) >= 0) {
+            return {label: 'Renovar', renew: true};
+        }
         return null;
+    }
+
+    // ── Usuarios (F1, spec bench-v3 §4.9) ─────────────────────────────────
+
+    // Authorization de un pedido: con login (eb.auth), `Bearer usuario:clave`; si no, el token de la API (legado).
+    function authHeader(auth, token) {
+        if (auth && auth.user && auth.key) return 'Bearer ' + auth.user + ':' + auth.key;
+        return token ? 'Bearer ' + token : null;
+    }
+
+    // Lo que dice /api/version (del bench, o de bench-master) sobre usuarios: si hay (login posible), si es
+    // obligatorio (leer y el WebSocket piden usuario: mode required, o el master con algún bench así).
+    function authMode(version) {
+        var v = version || {};
+        var users = !!(v.users || v.login);
+        return {users: users, required: !!((v.users && v.users.mode === 'required') || v.login)};
+    }
+
+    function parseStoredAuth(text) {
+        try {
+            var a = JSON.parse(text || 'null');
+            return a && typeof a.user === 'string' && typeof a.key === 'string' && a.user && a.key ? a : null;
+        } catch (e) { return null; }
     }
 
     // Link permanente a un evento: abre el monitor con el visor en ese punto del log.
@@ -2026,7 +2072,8 @@
         activityTotals: activityTotals, activityBarsHtml: activityBarsHtml, benchChips: benchChips, boardCardHtml: boardCardHtml, boardMetaHtml: boardMetaHtml,
         aggregateBuckets: aggregateBuckets, hoursText: hoursText, userAvatar: userAvatar, avatarHtml: avatarHtml,
         flashInfo: flashInfo, copyOptions: copyOptions, busyBoards: busyBoards, resetConfirmText: resetConfirmText,
-        reserveAction: reserveAction, eventHref: eventHref,
+        reserveAction: reserveAction, eventHref: eventHref, principalRelation: principalRelation,
+        setKnownUsers: setKnownUsers, authHeader: authHeader, authMode: authMode, parseStoredAuth: parseStoredAuth,
         cardProps: cardProps, propIcon: propIcon, benchTagHtml: benchTagHtml,
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,
