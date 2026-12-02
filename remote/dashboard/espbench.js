@@ -59,11 +59,11 @@
                pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
     }
 
-    // output_<YYYYMMDD_HHMMSS_pid>.log → inicio de esa sesión (ISO local), o null. El id lo arma
-    // device_log.make_session_id y el nombre lo valida history.SESSION_RE: tests/test_contract_parity.py.
-    // Los logs viejos (output_<ts>.log, sin pid) llevaban la hora de rotación: null.
+    // output_<YYYYMMDD_HHMMSS_pid>.log (u output_<id>_<n>.log, un segmento cerrado) → inicio de esa sesión
+    // (ISO local), o null. El id lo arma device_log.make_session_id y el nombre lo valida history.SESSION_RE:
+    // tests/test_contract_parity.py. Los logs viejos (output_<ts>.log, sin pid) llevaban la hora de rotación: null.
     function sessionStart(name) {
-        var m = /^output_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)_\d+\.log$/.exec(name);
+        var m = /^output_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)_\d+(?:_\d+)?\.log$/.exec(name);
         return m ? m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + ':' + m[5] + ':' + m[6] : null;
     }
 
@@ -706,14 +706,29 @@
             testBarHtml(v) + '</div>';
     }
 
-    // Cursor del log: c:<sesión>:<offset>. Copia de events._CURSOR_RE (Python):
-    // tests/test_contract_parity.py corre los mismos casos en los dos lados.
-    var CURSOR_RE = /^c:(\d{8}_\d{6}_\d+):(\d+)$/;
+    // Cursor del log: c:<sesión>:<offset>, o c:<sesión>:<segmento>:<offset> en un segmento n >= 1 de una sesión
+    // partida (sin segmento = el 0). Copia de events._CURSOR_RE (Python): tests/test_contract_parity.py corre los
+    // mismos casos en los dos lados.
+    var CURSOR_RE = /^c:(\d{8}_\d{6}_\d+)(?::(\d+))?:(\d+)$/;
 
-    // c:<sesión>:<offset> → [sesión, offset], o null.
+    // c:<sesión>[:<segmento>]:<offset> → [sesión, segmento, offset], o null.
     function parseCursor(cursor) {
         var m = CURSOR_RE.exec(cursor || '');
-        return m ? [m[1], +m[2]] : null;
+        return m ? [m[1], +(m[2] || 0), +m[3]] : null;
+    }
+
+    // Orden de dos cursores (<0, 0, >0) por sesión, segmento y offset; null si alguno no es un cursor.
+    function cursorCmp(a, b) {
+        var x = parseCursor(a), y = parseCursor(b);
+        if (!x || !y) return null;
+        if (x[0] !== y[0]) return x[0] < y[0] ? -1 : 1;
+        return x[1] !== y[1] ? x[1] - y[1] : x[2] - y[2];
+    }
+
+    // Segmento de un cursor (0 sin segmento), o null.
+    function cursorSegment(cursor) {
+        var c = parseCursor(cursor);
+        return c ? c[1] : null;
     }
 
     // c:<sesión>:<offset> → sesión, o null.
@@ -728,8 +743,11 @@
         return m ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + m[6] : (sid || '');
     }
 
-    // Archivo de la sesión de un cursor (para /api/device/{tty}/sessions/{name}).
-    function sessionFile(sid, current) {
+    // Archivo de la sesión de un cursor (para /api/device/{tty}/sessions/{name}). Con `seg` (del cursor): el nombre
+    // del segmento cerrado, output_<sesión>_<n>.log; si es el último (todavía output.log, o output_<sesión>.log de una
+    // sesión que terminó), el server lo encuentra por el header (history.session_path).
+    function sessionFile(sid, current, seg) {
+        if (sid && typeof seg === 'number') return 'output_' + sid + '_' + seg + '.log';
         return !sid || sid === current ? 'output.log' : 'output_' + sid + '.log';
     }
 
@@ -746,7 +764,7 @@
             date: ts.slice(0, 10), time: ts.slice(11, 19), detail: detail,
             // release forzado: user es el dueño anterior; "quién" es el que forzó
             who: (ev.type === 'release' && d.forced ? d.by_user || d.by_host : d.user) || '',
-            session: cursorSession(ev.cursor), cursor: ev.cursor || null,
+            session: cursorSession(ev.cursor), segment: cursorSegment(ev.cursor), cursor: ev.cursor || null,
             bad: ev.type === 'panic' || ev.type === 'boot_loop' || (ev.type === 'flash' && d.ok === false) ||
                  (ev.type === 'boot' && !!d.abnormal) || (test && testEventBad(d)),
             type: safeType(ev.type),
@@ -780,10 +798,10 @@
             var k = e.type + '|' + e.cursor + '|' + e.ts;
             if (!seen[k]) { seen[k] = true; out.push(e); }
         });
-        function key(e) { return parseCursor(e.cursor) || ['', 0]; }
+        function key(e) { return parseCursor(e.cursor) || ['', 0, 0]; }
         return out.sort(function (x, y) {
             var a1 = key(x), b1 = key(y);
-            return a1[0] < b1[0] ? -1 : a1[0] > b1[0] ? 1 : a1[1] - b1[1];
+            return a1[0] < b1[0] ? -1 : a1[0] > b1[0] ? 1 : a1[1] !== b1[1] ? a1[1] - b1[1] : a1[2] - b1[2];
         });
     }
 
@@ -838,10 +856,10 @@
         return best;
     }
 
-    // Offset de un cursor c:<sesión>:<offset>, o null.
+    // Offset de un cursor dentro de su segmento, o null. Para comparar dos cursores, cursorCmp.
     function cursorOffset(cursor) {
         var c = parseCursor(cursor);
-        return c ? c[1] : null;
+        return c ? c[2] : null;
     }
 
     // ── Marcas de eventos en el log en vivo ───────────────────────────────
@@ -2007,7 +2025,7 @@
         eventCounts: eventCounts, eventContext: eventContext, cursorSession: cursorSession, parseCursor: parseCursor,
         safeType: safeType, mergeEvents: mergeEvents, backoffMs: backoffMs,
         sessionLabel: sessionLabel, sessionFile: sessionFile, expandRangeLine: expandRangeLine, findLine: findLine,
-        cursorOffset: cursorOffset,
+        cursorOffset: cursorOffset, cursorCmp: cursorCmp, cursorSegment: cursorSegment,
         lineMark: lineMark, tsMs: tsMs, EventMarks: EventMarks,
         logCategorizer: logCategorizer, logFilterPasses: logFilterPasses, logFilterSelection: logFilterSelection,
         logCatBarHtml: logCatBarHtml, compactCount: compactCount, LOG_LEVELS: LOG_LEVELS,

@@ -20,7 +20,7 @@ S2 = "20261005_170000_200"
 def test_cursor_roundtrip():
     c = events.format_cursor(S1, 4821)
     assert c == f"c:{S1}:4821"
-    assert events.parse_cursor(c) == (S1, 4821)
+    assert events.parse_cursor(c) == (S1, 0, 4821)
     for bad in (None, "", "c:x:1", f"c:{S1}:-1", f"{S1}:1"):
         assert events.parse_cursor(bad) is None
 
@@ -95,6 +95,31 @@ def test_log_end_cursor_ignores_partial_last_line(tmp_path):
     assert events.read_session_id(log) == S1
 
 
+def test_cursor_with_segment():
+    """Un segmento n >= 1 lleva su número; el 0 no (un cursor de antes de los segmentos es del 0)."""
+    assert events.format_cursor(S1, 10, 0) == f"c:{S1}:10"
+    assert events.format_cursor(S1, 10, 3) == f"c:{S1}:3:10"
+    assert events.parse_cursor(f"c:{S1}:3:10") == (S1, 3, 10)
+    assert events.parse_cursor(f"c:{S1}:0:10") == (S1, 0, 10)
+    assert events.parse_cursor(f"c:{S1}:10") == (S1, 0, 10)
+    for bad in (f"c:{S1}:1:2:3", f"c:{S1}::10", f"c:{S1}:3:", f"c:{S1}:x:10"):
+        assert events.parse_cursor(bad) is None, bad
+    # las tuplas ordenan como el log: segmento antes que offset
+    assert events.parse_cursor(f"c:{S1}:999") < events.parse_cursor(f"c:{S1}:1:0")
+
+
+def test_log_end_cursor_and_log_id_of_a_segment(tmp_path):
+    log = tmp_path / "output.log"
+    header = f"2026-10-06 00:00:00.010 | INFO  | devicelog      | sesión {S1} tty=ttyUSB0 segmento 2\n".encode()
+    log.write_bytes(header + b"2026-10-06 00:00:01.000 > x\n")
+    assert events.read_log_id(log) == (S1, 2)
+    assert events.read_session_id(log) == S1
+    assert events.log_end_cursor(log) == f"c:{S1}:2:{log.stat().st_size}"
+    (tmp_path / "s0.log").write_bytes(header.replace(b" segmento 2", b""))
+    assert events.read_log_id(tmp_path / "s0.log") == (S1, 0)
+    assert events.read_log_id(tmp_path / "nada.log") is None
+
+
 def test_log_end_cursor_without_session_header(tmp_path):
     log = tmp_path / "output.log"
     log.write_text("log viejo\n")
@@ -144,5 +169,5 @@ def test_log_end_cursor_uses_one_fd_across_rotation(monkeypatch, tmp_path):
 
     monkeypatch.setattr(events, "open", rotating_open, raising=False)
     cursor = events.log_end_cursor(log)
-    session, offset = events.parse_cursor(cursor)
+    session, _, offset = events.parse_cursor(cursor)
     assert (session, offset) == (S1, len(head1) + len(b"2026-10-05 16:00:01.000 > corta\n"))

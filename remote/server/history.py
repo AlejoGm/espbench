@@ -10,6 +10,13 @@ actual. El session_id (YYYYMMDD_HHMMSS_<pid>) es el INICIO de la sesión; su fin
 es el mtime del archivo. Los logs anteriores al header de sesión rotaron como
 output_<ts>.log, con la hora de rotación.
 
+Una sesión larga está partida en segmentos (spec bench-v3 §6.2):
+output_<session_id>_<n>.log son los cerrados de una sesión, y el último es
+output.log (sigue) u output_<session_id>.log (terminó). Cada archivo dice en su
+header de qué sesión y segmento es: list_sessions los trae con `session` y
+`segment`, agrupados por sesión, y session_path encuentra un segmento por su
+nombre de cerrado aunque sea el último (output.log u output_<sesión>.log).
+
 Todo nombre que llega de la URL se valida contra un patrón antes de armar una
 ruta: nada de `..` ni separadores.
 """
@@ -18,11 +25,12 @@ import pathlib
 import re
 from typing import Optional
 
-from server import paths, runstate
+from server import events, paths, runstate
 
 JOB_ID_RE = re.compile(r"job_[A-Za-z0-9_.-]+")
 SESSION_RE = re.compile(r"output(_[0-9_]+)?\.log")
 _JOB_TS_RE = re.compile(r"job_(\d{8})_(\d{6})")
+_SEGMENT_NAME_RE = re.compile(r"output_(\d{8}_\d{6}_\d+)_(\d+)\.log")
 
 MAX_READ = 2 * 1024 * 1024   # lo que se devuelve de un log como mucho (la cola)
 
@@ -106,10 +114,14 @@ def list_sessions(tty_name: str, mac: Optional[str]) -> list:
         if not SESSION_RE.fullmatch(p.name):
             continue
         st = p.stat()
+        ident = events.read_log_id(p)
         out.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime,
-                    "current": p.name == "output.log"})
-    # El nombre lleva el timestamp de la rotación: ordena bien aunque se copien los archivos.
-    out.sort(key=lambda s: (s["current"], s["name"]), reverse=True)
+                    "current": p.name == "output.log",
+                    "session": ident[0] if ident else None, "segment": ident[1] if ident else 0})
+    # La actual primero; después por sesión (el id empieza con la hora de inicio) y segmento, del más nuevo al más
+    # viejo. Sin header (logs viejos), por el nombre, que lleva la hora de la rotación.
+    out.sort(key=lambda s: (s["current"], s["session"] or s["name"][len("output_"):], s["segment"], s["name"]),
+             reverse=True)
     return out
 
 
@@ -120,7 +132,17 @@ def session_path(tty_name: str, mac: Optional[str], name: str) -> Optional[pathl
     if d is None:
         return None
     p = d / name
-    return p if p.is_file() else None
+    if p.is_file():
+        return p
+    m = _SEGMENT_NAME_RE.fullmatch(name)
+    if m is None:
+        return None
+    # output_<sesión>_<n>.log que todavía no se cerró, o el último de una sesión que terminó
+    want = (m.group(1), int(m.group(2)))
+    for other in (d / "output.log", d / f"output_{m.group(1)}.log"):
+        if other.is_file() and events.read_log_id(other) == want:
+            return other
+    return None
 
 
 def _tail(path: pathlib.Path, limit: Optional[int] = None) -> Optional[str]:

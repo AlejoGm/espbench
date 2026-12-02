@@ -292,6 +292,30 @@ test('cursores y sesiones: otra sesión va a su archivo rotado', () => {
     assert.equal(EB.sessionFile(SID, '20261006_170000_900'), `output_${SID}.log`);
 });
 
+test('cursores con segmento (sesión partida): orden, segmento y archivo', () => {
+    assert.deepEqual(EB.parseCursor(`c:${SID}:3:48213`), [SID, 3, 48213]);
+    assert.deepEqual(EB.parseCursor(`c:${SID}:48213`), [SID, 0, 48213]);
+    assert.equal(EB.cursorSegment(`c:${SID}:3:48213`), 3);
+    assert.equal(EB.cursorOffset(`c:${SID}:3:48213`), 48213);
+    // un offset grande del segmento 0 va antes que el inicio del 1
+    assert.ok(EB.cursorCmp(`c:${SID}:999999`, `c:${SID}:1:0`) < 0);
+    assert.ok(EB.cursorCmp(`c:${SID}:2:10`, `c:${SID}:2:9`) > 0);
+    assert.equal(EB.cursorCmp(`c:${SID}:0:7`, `c:${SID}:7`), 0);
+    assert.equal(EB.cursorCmp('now', `c:${SID}:7`), null);
+    // el archivo de un evento: el nombre del segmento (el server encuentra el último por el header)
+    const v = EB.eventView({type: 'boot', ts: '2026-10-07T00:00:01', cursor: `c:${SID}:2:100`, detail: {}});
+    assert.equal(v.segment, 2);
+    assert.equal(EB.sessionFile(v.session, SID, v.segment), `output_${SID}_2.log`);
+    assert.equal(EB.sessionFile(SID, SID, 0), `output_${SID}_0.log`);
+    assert.equal(EB.sessionStart(`output_${SID}_2.log`), '2026-10-06T15:50:00');
+});
+
+test('mergeEvents: ordena por segmento antes que por offset', () => {
+    const a = [{type: 'boot', ts: '1', cursor: `c:${SID}:1:5`}];
+    const b = [{type: 'panic', ts: '2', cursor: `c:${SID}:900`}, {type: 'flash', ts: '3', cursor: `c:${SID}:2:0`}];
+    assert.deepEqual(EB.mergeEvents(a, b).map(e => e.type), ['panic', 'boot', 'flash']);
+});
+
 test('expandRangeLine / findLine: la línea del evento dentro del contexto', () => {
     assert.equal(EB.expandRangeLine('16:02:03.123 > hola', '2026-10-06'), '2026-10-06 16:02:03.123 > hola');
     assert.equal(EB.expandRangeLine('2026-10-05 23:59:59.000 > ayer', '2026-10-06'), '2026-10-05 23:59:59.000 > ayer');

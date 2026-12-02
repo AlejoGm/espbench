@@ -91,7 +91,7 @@ _HTTP_ERRORS = {400: "bad_request", 401: "auth", 403: "token_mismatch", 404: "no
 
 _DUR_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)?")
 _DUR_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400, None: 1}
-_CURSOR_RE = re.compile(r"c:(\d{8}_\d{6}_\d+):(\d+)")
+_CURSOR_RE = re.compile(r"c:(\d{8}_\d{6}_\d+)(?::(\d+))?:(\d+)")
 _TIME_LINE_RE = re.compile(r"\d\d:\d\d:\d\d\.\d{3} ")
 
 
@@ -128,8 +128,10 @@ def parse_duration(text, what: str = "duración") -> float:
 
 
 def parse_cursor(cursor: Optional[str]):
+    """c:<sesión>[:<segmento>]:<offset> → (sesión, segmento, offset) (sin segmento, el 0), o None. Copia de
+    server/events.parse_cursor (tests/test_contract_parity.py)."""
     m = _CURSOR_RE.fullmatch(cursor or "")
-    return (m.group(1), int(m.group(2))) if m else None
+    return (m.group(1), int(m.group(2) or 0), int(m.group(3))) if m else None
 
 
 def bare_mac(mac: Optional[str]) -> Optional[str]:
@@ -808,7 +810,7 @@ def _output_after_echo(lines: list, echo: str) -> bool:
 
 def _cursor_lt(a: Optional[str], b: Optional[str]) -> bool:
     pa, pb = parse_cursor(a), parse_cursor(b)
-    return bool(pa and pb and pa[0] == pb[0] and pa[1] < pb[1])
+    return bool(pa and pb and pa[0] == pb[0] and pa[1:] < pb[1:])
 
 
 # ---------- cliente ----------
@@ -1191,10 +1193,10 @@ class Client:
             return None
         for e in evs:
             c = parse_cursor(e.get("cursor"))
-            if not c or c[0] != start[0] or c[1] >= end[1]:
+            if not c or c[0] != start[0] or c[1:] >= end[1:]:
                 continue
             new_panic = e.get("type") == "panic" and known is not None and _event_id(e) not in known
-            if c[1] >= start[1] or new_panic:
+            if c[1:] >= start[1:] or new_panic:
                 return e
         return None
 
@@ -1235,8 +1237,8 @@ class Client:
         evs = []
         for e in acc.events:
             c = parse_cursor(e.get("cursor"))
-            if start and c and c[0] == start[0] and (c[1] < start[1] or
-                                                     (c[1] == start[1] and e.get("type") in _API_EVENTS)):
+            if start and c and c[0] == start[0] and (c[1:] < start[1:] or
+                                                     (c[1:] == start[1:] and e.get("type") in _API_EVENTS)):
                 continue
             evs.append(e)
         if evs:

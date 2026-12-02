@@ -919,7 +919,7 @@
 
         function openTestViewer(title, ev, c) {
             var v = EB.eventView(ev);
-            showViewer(title, api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession)) + '?download=1');
+            showViewer(title, api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession, v.segment)) + '?download=1');
             // Desde el inicio del test (aviso `case`) hasta su línea de resultado de Unity; sin ella (timeout, panic,
             // multietapa) hasta 1500 líneas, que pueden incluir el comienzo del test siguiente.
             var q = c.cursor ? {since: c.cursor, max_lines: '1500', raw: '1'} : {around: c.end_cursor, before: '200', after: '0', raw: '1'};
@@ -1075,7 +1075,7 @@
             var other = v.session && curSession && v.session !== curSession;   // sin la sesión actual todavía (link ?at=), no se sabe
             showViewer(v.icon + ' ' + v.label + (v.detail ? ' ' + v.detail : '') + ' · ' + (ev.ts || '').replace('T', ' ').slice(0, 19) +
                        (other ? ' · sesión del ' + EB.sessionLabel(v.session) : ''),
-                       api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession)) + '?download=1', ev);
+                       api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession, v.segment)) + '?download=1', ev);
             // La línea del evento con sus 5 previas: desempata líneas idénticas en el mismo ms
             var center = {around: ev.cursor, before: '5', after: '0', raw: '1', max_lines: '6'};
             Promise.all([getJson(boardApi + '/log?' + new URLSearchParams(ctx)),
@@ -1086,7 +1086,7 @@
                     var raw = a.body.lines.map(function(l) { return l.replace(/\r+$/, ''); });
                     var els = renderViewer(raw.map(function(l) { return EB.overwrite(EB.expandRangeLine(l, a.body.date)); }));
                     // ¿Hay una línea en el cursor? Si no, `end` es el mismo cursor (fin del log).
-                    var hasLine = b.ok && EB.cursorOffset(b.body.end) > EB.cursorOffset(ev.cursor);
+                    var hasLine = b.ok && EB.cursorCmp(b.body.end, ev.cursor) > 0;
                     var seq = hasLine ? b.body.lines.map(function(l) { return l.replace(/\r+$/, ''); }) : [];
                     var i = EB.findLine(raw, seq, a.body.date, b.ok ? b.body.date : null);
                     var el;
