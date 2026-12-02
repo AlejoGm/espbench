@@ -4,7 +4,7 @@ Estado: **propuesta, decisiones tomadas** · sin implementar · 2026-12-02
 
 Sale de una charla con Alejo (2026-12-01) y de una revisión de UX del código (dashboard del bench, monitor, bench-master,
 CLI e infra). Las decisiones (D1–D12) se tomaron con Alejo el 2026-12-02: la lista está en §8 y cada una se cita donde
-aplica.
+aplica. D13 se sumó el 2026-12-02, en la misma charla.
 
 Base: `main` en 0.58.0, con bench-master corriendo como servicio en la sensibox
 ([#21 — "feat(master): run bench-master on a bench for the whole team"](https://github.com/AlejoGm/espbench/pull/21)).
@@ -574,6 +574,30 @@ y se cruza con [#10 — "espbench test --pick: elegir la placa cruzando las etiq
 | **Diff entre dos sesiones o boots** (el bueno y el malo) | sesiones de log | L |
 | **Uso por usuario y por placa** (horas reservadas, flasheos) | eventos `reserve`/`release`/`flash` con principal | S |
 
+### 7.7 El master sirve la UI; la Pi, solo datos (D13)
+
+El master pasa a ser **el host de lo visual**: sirve con sus propios archivos el home de cada bench y el monitor
+(`/bench/<n>/`, `/bench/<n>/device.html` y sus `.js`/`.css`), y **proxea solo los datos**: `/bench/<n>/api/*` y
+`/bench/<n>/ws/*`. Hoy el proxy trae también el HTML del bench, así que cada bench muestra la UI de su propia versión.
+
+- **Una sola UI para todos los benches**: actualizar la sensibox actualiza lo que se ve de todos, sin esperar el
+  update de cada Pi. Iterar la UI (F0, dashboard v3) se prueba y se despliega en un solo lugar.
+- **La carga no cambia**: los estáticos pesan nada y la API y el WebSocket ya pasan hoy por el proxy. La sensibox (una
+  PC x86) aguanta de sobra: 50 placas con log charlatán son ~50 KB/s.
+- **La Pi sigue siendo la que hace cumplir**: locks, usuarios (F1), flash y captura serie quedan en la Pi. El CLI y
+  `deploy.py` le pueden seguir hablando directo, y las reglas valen igual.
+- **La Pi conserva su dashboard en el 8080 como respaldo** para cuando el master o el enlace se caen (son los mismos
+  archivos; no cuesta mantenerlo).
+- **UI nueva contra API vieja**: con una sola UI, cada bench puede tener otra versión de la API. La UI detecta qué
+  soporta cada bench en vez de asumir (ya se hace con `EB.metaSupported`, el 404 de `/api/properties` y "bench
+  viejo"). Para no seguir adivinando por 404, `/api/version` suma `features: ["props", "wifi", "test", ...]`. Los
+  cambios de la API son aditivos.
+- Implementación: en `master/app.py`, antes del proxy, una ruta `/bench/{name}/{file}` que sirve de
+  `remote/dashboard/` del clone del master los archivos de una lista blanca (`index.html`, `device.html`, `*.js`,
+  `*.css`); el resto sigue al proxy. Tests: el HTML sale del master aunque el bench tenga otro, `api/` y `ws/` siguen
+  yendo al bench, un archivo fuera de la lista va al proxy.
+- Se puede hacer en cualquier momento después de F0; no depende de F1–F3.
+
 ---
 
 ## 8. Decisiones (Alejo, 2026-12-02)
@@ -592,6 +616,7 @@ y se cruza con [#10 — "espbench test --pick: elegir la placa cruzando las etiq
 | D10 | Cuándo pide el master | sesión viva: cada 1 h; con panic, reset, boot loop o flash: enseguida, como mucho cada 10 min por placa; un archivo por vez, 1 MB/s, pausa durante flash o tests. Retención 180 días a confirmar midiendo | §6.6, §6.7 |
 | D11 | Cola de espera | el master pone un **lock de espera** (`hold`, 5 min) y avisa; el cliente la reclama con su clave. Rol `scheduler` que solo maneja `hold` | §7.5 |
 | D12 | Sesiones que no terminan | **partir en segmentos** por día o 50 MB | §6.2 |
+| D13 | Quién sirve la UI | **el master** (sensibox), para todos los benches; la Pi solo provee datos y hace cumplir las reglas, y guarda su dashboard como respaldo | §7.7 |
 
 ---
 
@@ -606,6 +631,7 @@ F1 Usuarios y auth ──► F2 Sesiones y reservas ──┐           │
 - F0 y F1 pueden ir en paralelo (tocan archivos distintos salvo `auth.js` y el badge del lock: F0 primero).
 - F3 necesita de F1 solo el rol `archiver`; puede ir antes que F2. Dentro de F3, primero: medir disco y volumen de log,
   borrar bins al terminar el flash (D8) y los segmentos (D12); después el archiver.
+- El master como host de la UI (§7.7, D13) va cuando quiera después de F0: es chico y no depende del resto.
 - El login del master (§7.4) va con F1, no con F4: con `mode: required` en los benches, el master no puede quedar
   abierto.
 - Cada fase: PR propio, tests en host (`pytest tests/`, `tests/js/`), y lo que solo se prueba en la Pi va a
