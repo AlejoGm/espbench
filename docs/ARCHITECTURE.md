@@ -839,6 +839,57 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
 - **Seguridad**: el master escucha en 127.0.0.1 y rechaza `Host` ajeno (DNS rebinding) y escrituras/WebSocket con
   `Origin` ajeno (CSRF). El control de acceso a los benches es de Tailscale: ver `docs/security.md`.
 
+### Archivo (`master/archive.py`, spec bench-v3 §6.6, §6.7 y §7.1)
+
+El hilo `Archiver` (arranca con la app, al lado del poll del `BenchCache`) le pide a cada bench lo que expone
+`remote/server/archive.py` (§9): pull, nunca push.
+
+- **Una vuelta** cada `poll_s` (60 s), bench por bench del `BenchCache`: `manifest?since=<seq>` → los cerrados nuevos
+  a una cola → cada uno por `file`, con el sha256 verificado contra el del manifest, escrito atómico (`.part` +
+  rename, con la fecha del original) → ack (el bench los borra, D9). Un sha256 distinto no se guarda ni se ackea: se
+  reintenta 3 veces y se deja (si el archivo cambió, el bench lo rehashea con otro seq). Un 404/400 (ya no está) se
+  saca de la cola. Hasta 64 MB de cerrados por bench por vuelta; después sigue el bench siguiente.
+- **Sesión viva**: `tail` de `output.log` y `events.jsonl` de cada placa del `live` del manifest, por offset, en
+  bloques de 1 MB, cada 1 h; **enseguida** si cambia la firma de la placa en `/api/devices` (`health.boots`,
+  `panics`, `boot_loop`, `last_flash_ts`: un reset, un panic, un boot loop o un flash), como mucho una vez cada 10 min
+  por placa. El tail lleva la `session` y el `segment` anteriores: si el bench contesta `rotated`, se baja el
+  `closed_path` entero (si no está ya) y se sigue el nuevo desde 0; si ya no está, la copia parcial queda como
+  `sessions/<bench>__output_<sesión>_<n>.partial.log.gz`.
+- **Topes**: un solo hilo (un archivo por vez), 1 MB/s por transferencia; un bench con una placa flasheando, borrando
+  o corriendo tests (`state` o `test.status == running` en `/api/devices`) queda en pausa esa vuelta. Offline, se
+  saltea; un error (red, 401, archivo cortado a la mitad) → backoff 1, 2, 4… min hasta 1 h. Cola, `seq`, offsets y
+  último pull viven en `benches/<id>/state.json`: un master reiniciado retoma por offset y por seq.
+- **Dónde** (`--archive-dir`, default `/opt/esp/archive`; si no se puede escribir, el master arranca sin archivo):
+
+  ```text
+  devices/<MAC>/sessions/<bench>__output_<sesión>[_<n>].log.gz   cerrados (gzip)
+  devices/<MAC>/live/<bench>__output.log                         copia incremental del segmento en curso
+  devices/<MAC>/events/<bench>.jsonl                             eventos
+  devices/<MAC>/jobs/<bench>__<job_id>/                          job.log, result.json, firmware.elf
+  devices/<MAC>/meta.json                                        device_key, SN, nota, props; benches por los que pasó
+  benches/<id>/state.json, devices.json, properties.json         estado del archiver; snapshots diarios
+  .cache/<MAC>/                                                  sesiones descomprimidas para leer (tope 1 GB)
+  ```
+
+  `<bench>` es el nombre del bench la primera vez que se lo vio (queda en `state.json`). `<id>`: la MAC del bench.
+- **Retención** (`--archive-days`, 180): sesiones y jobs más viejos que eso (por la fecha del original), una vez por
+  día. La copia viva y los eventos no se podan.
+- **Credencial**: el valor entero del header `Authorization` en `--archive-auth-file` (se relee en cada pedido) o en
+  `ESPBENCH_ARCHIVE_AUTH`. Hoy `Bearer <api_token>`; con usuarios (F1), `Bearer benchmaster:<clave>`.
+- **`GET /api/archive/status`**: `enabled`, `dir`, `retention_days`, `size_bytes` y por bench `last_pull`,
+  `last_error`, `next_try`, `seq`, `pending` (en la cola + lo que el bench todavía no hasheó), `status`
+  (`ok`/`pulling`/`paused`/`offline`/`backoff`/`error`) y `paused` (por qué).
+- **Bench offline (§7.1)**: si el bench está offline en el cache o el pedido falla, el proxy contesta desde el archivo
+  `GET` de `api/board/{key}/events|log` y `api/device/{tty}/sessions[/<nombre>]|jobs[/<id>/log]` con la misma forma
+  que el bench, más `X-Espbench-Source: archive` y `X-Espbench-Archived-At` (el último pull). Usa `logrange` y
+  `history` del bench sobre el archivo (`ArchiveBoardLog`: un `BoardLog` con la copia viva como `output.log`, los
+  eventos del bench y las sesiones comprimidas descomprimidas a `.cache/` cuando un rango las pide). La placa se busca
+  en los `meta.json` (anda con el master recién reiniciado, sin cache). `/log` da `session_ended: true`; lo que el
+  bench ya borró por el ack, el archivo lo tiene. El monitor muestra "bench offline: historial respaldado hasta las
+  HH:MM" (`EB.archiveNotice`). Lo demás (estado, WebSocket, escrituras) sigue yendo al bench.
+- **`GET /api/board/{key}/history`**: todo lo que el archivo tiene de una placa, por bench por el que pasó (sesiones,
+  jobs, cantidad de eventos, último visto).
+
 ---
 
 ## 13. Updates del bench (`remote/infra/espbench-update`)

@@ -813,10 +813,10 @@
             if (sideTab === 'events') return loadEvents();
             if (sideTab === 'tests') return loadTests();
             if (sideTab === 'jobs') {
-                return fetch(api + '/jobs').then(function(r) { return r.json(); }).then(renderJobs)
+                return fetch(api + '/jobs').then(function(r) { archiveSource(r); return r.json(); }).then(renderJobs)
                     .catch(function(e) { $('side-jobs').innerHTML = '<div class="side-empty">Error al leer el historial</div>'; throw e; });
             }
-            return fetch(api + '/sessions').then(function(r) { return r.json(); }).then(renderSessions)
+            return fetch(api + '/sessions').then(function(r) { archiveSource(r); return r.json(); }).then(renderSessions)
                 .catch(function(e) { $('side-sessions').innerHTML = '<div class="side-empty">Error al leer las sesiones</div>'; throw e; });
         }
 
@@ -960,9 +960,28 @@
 
         function getJson(url) {
             return fetch(url).then(function(r) {
+                archiveSource(r);
                 return r.json().catch(function() { return null; })
                         .then(function(d) { return {ok: r.ok, status: r.status, body: d}; });
             });
+        }
+
+        // El bench no contesta y bench-master sirvió el historial desde su archivo (spec bench-v3 §7.1).
+        function archiveSource(r) {
+            if (r.headers.get('X-Espbench-Source') === 'archive') showArchiveNotice(r.headers.get('X-Espbench-Archived-At'));
+        }
+
+        function showArchiveNotice(iso) {
+            var el = $('archive-notice');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'archive-notice';
+                el.setAttribute('role', 'status');
+                el.style.cssText = 'margin:6px 12px;padding:6px 10px;border-radius:6px;background:var(--warn-bg);color:var(--ink)';
+                var hdr = document.querySelector('.device-header');
+                hdr.parentNode.insertBefore(el, hdr.nextSibling);
+            }
+            el.innerHTML = '<i class="ti ti-archive" aria-hidden="true"></i> ' + EB.escapeHtml(EB.archiveNotice(iso));
         }
 
         function loadEvents() {
