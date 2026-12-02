@@ -93,7 +93,8 @@ cmd_run() {
     export ESPBENCH_BENCHES_CONFIG="$ESP_BASE/meta/master-benches.json"
     args=(-m master --host "$host" --port "$port" --users-file "$ESP_BASE/meta/master-users.json")
     [ -n "$names" ] && args+=(--allow-host "$names")
-    # Clave del usuario benchmaster (rol archiver) para leer benches en mode required (spec bench-v3 §7.4)
+    # Clave del usuario benchmaster (rol archiver) para leer benches en mode required (spec bench-v3 §7.4): la usan
+    # el BenchCache y el archiver (salvo --archive-auth-file)
     [ -f "$ESP_BASE/master.key" ] && args+=(--users-key-file "$ESP_BASE/master.key")
     cd "$(repo_dir)"
     exec "$VENV/bin/python" "${args[@]}"

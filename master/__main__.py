@@ -2,11 +2,13 @@
 import argparse
 import os
 import pathlib
+import sys
 import threading
 import webbrowser
 
 import uvicorn
 
+from master import archive
 from master.app import LOCAL_HOSTS, BenchCache, create_app
 
 MASTER_USER = "benchmaster"
@@ -52,14 +54,39 @@ def main():
                     help="copia de users.json del master (la escribe `espbench users push`)")
     ap.add_argument("--users-key-file", help="clave del usuario benchmaster para leer los benches "
                                              "(o ESPBENCH_MASTER_KEY)")
+    ap.add_argument("--archive-dir", default=archive.DEFAULT_DIR,
+                    help=f"dónde guarda el archivo de los benches (default {archive.DEFAULT_DIR})")
+    ap.add_argument("--archive-days", type=int, default=archive.DEFAULT_DAYS,
+                    help=f"retención de sesiones y jobs archivados (default {archive.DEFAULT_DAYS} días)")
+    ap.add_argument("--archive-auth-file", metavar="ARCHIVO",
+                    help=f"valor del header Authorization para los benches (si no, ${archive.AUTH_ENV})")
+    ap.add_argument("--no-archive", action="store_true", help="no archivar (sigue leyendo el archivo que haya)")
     args = ap.parse_args()
     if args.open:
         url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.port}/"
         threading.Timer(1.0, webbrowser.open, args=(url,)).start()
     allowed = allowed_hosts(args.host, args.allow_host)
-    cache = BenchCache(authorization=bench_authorization(args.users_key_file))
-    uvicorn.run(create_app(cache=cache, poll_s=args.poll, allowed_hosts=allowed, users_file=args.users_file),
+    bench_auth = bench_authorization(args.users_key_file)
+    cache = BenchCache(authorization=bench_auth)
+    archiver = None if args.no_archive else make_archiver(args, cache, bench_auth)
+    uvicorn.run(create_app(cache=cache, poll_s=args.poll, allowed_hosts=allowed, users_file=args.users_file,
+                           archiver=archiver, archive_dir=args.archive_dir),
                 host=args.host, port=args.port, log_level="warning")
+
+
+def make_archiver(args, cache, authorization=None):
+    """El archiver, si se puede escribir en --archive-dir (en la máquina de un dev, /opt/esp no existe: sin archivo).
+    Lee los benches como benchmaster (`authorization`, rol archiver) salvo --archive-auth-file / ESPBENCH_ARCHIVE_AUTH."""
+    try:
+        pathlib.Path(args.archive_dir).mkdir(parents=True, exist_ok=True)
+        probe = pathlib.Path(args.archive_dir) / ".write-test"
+        probe.write_text("")
+        probe.unlink()
+    except OSError as e:
+        print(f"[bench-master] sin archivo: no se puede escribir en {args.archive_dir} ({e})", file=sys.stderr)
+        return None
+    return archive.Archiver(args.archive_dir, cache, days=args.archive_days, auth_file=args.archive_auth_file,
+                            authorization=authorization)
 
 
 if __name__ == "__main__":

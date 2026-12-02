@@ -2531,7 +2531,21 @@
             '<path class="line" d="' + d + '"/>' + dots + '</svg>'};
     }
 
+    // Aviso del monitor cuando la lectura viene del archivo de bench-master (header X-Espbench-Source: archive): el
+    // bench no contesta. `iso`: X-Espbench-Archived-At, el último pull bueno. `nowMs` para los tests.
+    function archiveNotice(iso, nowMs) {
+        var d = iso ? new Date(iso) : null;
+        if (!d || isNaN(d.getTime())) return 'bench offline: historial respaldado';
+        var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+        var now = new Date(nowMs === undefined ? Date.now() : nowMs);
+        var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() &&
+                      d.getDate() === now.getDate();
+        return 'bench offline: historial respaldado hasta ' +
+               (sameDay ? 'las ' + hm : 'el ' + pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1) + ' a las ' + hm);
+    }
+
     return {
+        archiveNotice: archiveNotice,
         fmtDur: fmtDur, secondsUntil: secondsUntil, expiresText: expiresText, lockInfo: lockInfo,
         forceConfirmText: forceConfirmText, searchMatch: searchMatch,
         propValues: propValues, PROP_CATEGORIES: PROP_CATEGORIES, avoided: avoided, avoidedBy: avoidedBy, noteInfo: noteInfo, noteHtml: noteHtml, noteCheck: noteCheck, NOTE_MAX: NOTE_MAX,

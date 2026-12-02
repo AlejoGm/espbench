@@ -49,6 +49,7 @@ sys.path.insert(0, str(REPO_DIR))
 import common  # noqa: E402
 from client import benches  # noqa: E402
 from client.benches import Bench  # noqa: E402
+from master import archive  # noqa: E402
 
 DASHBOARD_DIR = pathlib.Path(__file__).resolve().parent / "dashboard"
 SHARED_DIR = REPO_DIR / "remote" / "dashboard"   # espbench.js + style.css del dashboard de los benches
@@ -345,10 +346,13 @@ def _version() -> str:
 
 def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                http: Optional[httpx.AsyncClient] = None, ws_connect: Callable = websockets.connect,
-               allowed_hosts: Optional[Set[str]] = LOCAL_HOSTS, users_file: Optional[pathlib.Path] = None) -> FastAPI:
+               allowed_hosts: Optional[Set[str]] = LOCAL_HOSTS, users_file: Optional[pathlib.Path] = None,
+               archiver: Optional["archive.Archiver"] = None, archive_dir=None) -> FastAPI:
     """`poll_s=0` no arranca el poll (tests). `http` y `ws_connect` son inyectables para
     probar el proxy contra un bench falso. `allowed_hosts`: ver _OnlyFromThisPage. `users_file`: la copia de
-    users.json del master (PUT /api/users la escribe; sin él, el master no guarda usuarios)."""
+    users.json del master (PUT /api/users la escribe; sin él, el master no guarda usuarios).
+    `archiver`: el hilo del archivo (master/archive.py; arranca con la app). `archive_dir`: leer el archivo de los
+    benches offline sin archiver (default: el del archiver)."""
     cache = cache if cache is not None else BenchCache()
     http = http if http is not None else httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
     users = MasterUsers(users_file)
@@ -372,12 +376,16 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
     async def _startup():
         if poll_s > 0:
             app.state.poller = asyncio.create_task(_poll())
+        if archiver is not None:
+            archiver.start()
 
     @app.on_event("shutdown")
     async def _shutdown():
         task = getattr(app.state, "poller", None)
         if task:
             task.cancel()
+        if archiver is not None:
+            archiver.stop()
         await http.aclose()
 
     # ---------- API propia ----------
@@ -530,6 +538,10 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
 
     @app.api_route("/bench/{name}/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
     async def proxy(name: str, path: str, request: Request):
+        if not getattr(cache.get(name), "online", False):       # bench offline: el historial, del archivo (§7.1)
+            fallback = await app.state.archive_read(name, path, request)
+            if fallback is not None:
+                return fallback
         st = _state_or_404(name)
         url = f"{st.bench.url}/{path}"
         if request.url.query:
@@ -538,6 +550,9 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
         try:
             r = await http.request(request.method, url, headers=headers, content=await request.body())
         except httpx.HTTPError as e:
+            fallback = await app.state.archive_read(name, path, request)
+            if fallback is not None:
+                return fallback
             raise HTTPException(status_code=502, detail=f"bench '{name}' no responde: {e}")
         out = {k: v for k, v in r.headers.items() if k.lower() not in _HOP}
         loc = r.headers.get("location")
@@ -590,6 +605,8 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                 await ws.close()
             except RuntimeError:
                 pass   # el browser ya cerró
+
+    archive.install(app, cache, archiver, archive_dir)      # /api/archive/status, /api/board/{key}/history
 
     # ---------- frontend ----------
     app.mount("/shared", _NoCacheStatic(directory=str(SHARED_DIR)), name="shared")

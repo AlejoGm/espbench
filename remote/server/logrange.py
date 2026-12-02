@@ -310,13 +310,19 @@ class _Session:
 
 
 class BoardLog:
-    """Archivos de log y eventos de una placa (devices/<MAC>/)."""
+    """Archivos de log y eventos de una placa (devices/<MAC>/). Otra disposición de archivos (el archivo de
+    bench-master, que guarda las sesiones comprimidas) pasa su propio BoardLog a read_range/list_events: cambia
+    current_path, events_path y session_files()."""
 
     def __init__(self, home: pathlib.Path):
         self.home = pathlib.Path(home)
         self.current_path = self.home / "output.log"
         self.events_path = self.home / "events.jsonl"
         self._open = []
+
+    def session_files(self, sid: str) -> list:
+        """Archivos cerrados que pueden ser de la sesión `sid` (el header dice cuál es cada uno)."""
+        return [self.home / f"output_{sid}.log"] + sorted(self.home.glob(f"output_{sid}_*.log"))
 
     def close(self) -> None:
         for f in self._open:
@@ -356,7 +362,7 @@ class BoardLog:
         consider(self.current_path)
         if sid is None:
             raise RangeError("not_found", "la placa no tiene log con sesión")
-        for path in [self.home / f"output_{sid}.log"] + sorted(self.home.glob(f"output_{sid}_*.log")):
+        for path in self.session_files(sid):
             consider(path)
         want = max(found) if seg is None else seg
         if want not in found:
@@ -373,6 +379,11 @@ class BoardLog:
 
     def read_events(self) -> list:
         return events.read(self.events_path)
+
+
+def _board(home) -> BoardLog:
+    """`home`: el directorio de la placa o un BoardLog ya armado."""
+    return home if isinstance(home, BoardLog) else BoardLog(home)
 
 
 def _event_key(ev: dict):
@@ -829,7 +840,7 @@ def read_range(home, since: Optional[str] = None, until: Optional[str] = None,
     if (before is not None or after is not None) and not around:
         raise RangeError("bad_request", "before/after van con around")
 
-    with BoardLog(home) as board:
+    with _board(home) as board:
         current = board.current_session()
         evs = _Events(board, current)
         until_found = match = matcher = match_at = None
@@ -973,7 +984,7 @@ def list_events(home, types: Optional[str] = None, since: Optional[str] = None,
     unknown = [t for t in wanted if t not in events.TYPES]
     if unknown:
         raise RangeError("bad_request", f"tipos desconocidos: {', '.join(unknown)}")
-    with BoardLog(home) as board:
+    with _board(home) as board:
         current = board.current_session()
         if not since and order == "desc":
             # Lo más común (el dashboard, el CLI): los últimos N, leyendo la cola
