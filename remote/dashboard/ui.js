@@ -234,6 +234,21 @@
     window.addEventListener('focus', onSeen);
     document.addEventListener('visibilitychange', function () { if (!document.hidden) onSeen(); });
 
-    window.EBUi = {menu: menu, closeMenu: closeMenu, modal: modal, copy: copy, patch: patch,
+    /*
+     * Click en una fila con data-href (la tabla de placas): navega como un link. Con Ctrl/⌘/Shift o el botón del medio,
+     * en otra pestaña. No hace nada si el click fue en un link o botón de la fila, o si se estaba seleccionando texto.
+     * Devuelve true si se ocupó.
+     */
+    function rowLink(e) {
+        var tr = e.target.closest && e.target.closest('[data-href]');
+        if (!tr || e.target.closest('a, button, input, select, textarea, .lock, .prop-chip')) return false;
+        if (window.getSelection && String(window.getSelection())) return false;
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) window.open(tr.dataset.href, '_blank');
+        else location.href = tr.dataset.href;
+        return true;
+    }
+    document.addEventListener('auxclick', function (e) { if (e.button === 1 && e.target.closest && e.target.closest('tr[data-href]')) rowLink(e); });
+
+    window.EBUi = {menu: menu, closeMenu: closeMenu, modal: modal, copy: copy, patch: patch, rowLink: rowLink,
                    pageNotify: pageNotify, unlockSound: unlockSound};
 })();

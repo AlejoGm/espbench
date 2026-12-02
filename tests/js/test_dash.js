@@ -89,7 +89,7 @@ test('matrixLevel, matrixMatch y matrixHtml', () => {
     assert.equal(EB.matrixMatch(OK, ''), true);
     const m = EB.availabilityMatrix(ALL, CTX);
     const html = EB.matrixHtml(m, 'esp32-s3|lte');
-    assert.match(html, /<button class="mx ok on" data-cell="esp32-s3\|lte" title="ESP32-S3 × LTE: 1 libre de 2"><b>1<\/b>\/2<\/button>/);
+    assert.match(html, /<button class="mx ok on" data-cell="esp32-s3\|lte" title="ESP32-S3 × LTE: 1 libre de 2\nClick: sacar el filtro"><b>1<\/b>\/2<\/button>/);
     assert.match(html, /data-cell="esp32\|"/);
     assert.equal(EB.matrixCellLabel(m, 'esp32|'), 'ESP32 × Sin conectividad');
     assert.equal(EB.matrixHtml({rows: [], cols: [], cells: {}}), '');
@@ -143,7 +143,7 @@ test('heatmapHtml: filas link al monitor, "+N sanas", expandido y TV sin links',
     const h = EB.heatRows([dev('loop', {bench: 'pi1'}), dev('a'), dev('b')], {act: (d) => act[d.device_key], now: NOW});
     const href = (d) => '/benches/x/' + d.tty_name;
     const html = EB.heatmapHtml(h, {href, bench: true});
-    assert.match(html, /<a class="hrow" href="\/benches\/x\/tty-loop" data-tty="tty-loop" data-bench="pi1">/);
+    assert.match(html, /<a class="hrow" href="\/benches\/x\/tty-loop" aria-label="Abrir el monitor de loop" data-tty="tty-loop" data-bench="pi1">/);
     assert.match(html, /<small>pi1<\/small>/);
     assert.match(html, /<button class="heat-more" data-act="heat-expand">\+2 sanas<\/button>/);
     assert.doesNotMatch(html, /tty-a/);
@@ -202,11 +202,24 @@ test('boardTableHtml: columnas (bench solo en el master), orden marcado, link al
     const html = EB.boardTableHtml([d], {master: true, sort: {col: 'panics', dir: 'desc'}, href: () => '/benches/pi1/tty', ctx: CTX});
     assert.match(html, /<th scope="col" aria-sort="descending"><button data-sort="panics" class="on">Panics<i class="ti ti-chevron-down"/);
     assert.match(html, /data-sort="bench"/);
-    assert.match(html, /<a href="\/benches\/pi1\/tty"><b>&lt;x&gt;<\/b><\/a>/);
+    assert.match(html, /<a class="mon-link" href="\/benches\/pi1\/tty" title="Abrir el monitor \(log en vivo y consola\)"><i class="ti ti-terminal-2" aria-hidden="true"><\/i><b>&lt;x&gt;<\/b><\/a>/);
     assert.match(html, /<td class="c-chip">ESP32-S3<\/td>/);
     assert.match(html, /<td class="c-lock"><span class="lock"[^>]*><span class="uav[^"]* agent"/);
     assert.match(html, /<td class="c-flash"><span title="[^"]*"><span class="ok-mark">✓<\/span> hace 2 min /);
     assert.match(html, /<td class="c-panics"><span class="dim">0<\/span>/);
     assert.doesNotMatch(EB.boardTableHtml([d], {ctx: CTX}), /data-sort="bench"/);
     assert.match(EB.boardTableHtml([d], {ctx: CTX}), /aria-sort="ascending"><button data-sort="status"/);
+});
+
+
+test('se nota qué se puede tocar: fila de la tabla y del calor abren el monitor, KPIs filtran', () => {
+    const d = {tty_name: 'tty', bench: 'pi1', device_key: 'x', state: 'monitoring', status: 'RUNNING'};
+    const t = EB.boardTableHtml([d], {href: () => '/benches/pi1/tty'});
+    assert.match(t, /<tr data-tty="tty" data-bench="pi1" data-href="\/benches\/pi1\/tty"/);
+    assert.match(t, /class="mon-link"[^>]*><i class="ti ti-terminal-2"/);
+    const k = EB.kpiStripHtml({online: 1, total: 1, free: 1, reserved: 0, problems: 0, avoid: 0}, 'free');
+    assert.match(k, /data-kpi="free"[^>]*title="[^"]*Click: sacar el filtro"/);
+    assert.match(k, /data-kpi="online"[^>]*title="[^"]*Click: filtrar"/);
+    assert.match(k, /ti-filter-off kpi-f/);
+    assert.doesNotMatch(EB.kpiStripHtml({online: 1, total: 1, free: 1, reserved: 0, problems: 0, avoid: 0}, '', {tv: true}), /kpi-f|Click/);
 });

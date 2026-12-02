@@ -927,7 +927,7 @@ button.kpi:hover { border-color: var(--line2); }
 .mx.on { border-color: var(--ink); }
 
 .heat { display: flex; flex-direction: column; gap: 4px; background: var(--card); border-radius: var(--r-lg); padding: 16px 18px; box-shadow: var(--shadow); }
-.hrow, .heat-axis { display: grid; grid-template-columns: minmax(120px, 220px) 120px 1fr; align-items: center; gap: 12px; padding: 3px 6px; border-radius: var(--r-sm); }
+.hrow, .heat-axis { display: grid; grid-template-columns: minmax(120px, 220px) 120px 1fr 18px; align-items: center; gap: 12px; padding: 3px 6px; border-radius: var(--r-sm); }
 a.hrow:hover { background: var(--row); }
 .heat-axis { color: var(--ink3); font-size: 11.5px; padding-bottom: 0; }
 .heat-axis .hcells { justify-content: space-between; }
@@ -967,7 +967,7 @@ body.tv .app-main, body.tv .page { max-width: none; padding: 24px 32px; }
 body.tv .kpi b { font-size: 44px; }
 body.tv .kpi-l { font-size: 16px; }
 body.tv .hcells i { height: 30px; }
-body.tv .hrow, body.tv .heat-axis { grid-template-columns: minmax(160px, 300px) 150px 1fr; }
+body.tv .hrow, body.tv .heat-axis { grid-template-columns: minmax(160px, 300px) 150px 1fr 0; }
 body.tv .status { font-size: 15px; }
 body.tv a, body.tv button { pointer-events: none; }
 
@@ -1008,3 +1008,17 @@ body.tv a, body.tv button { pointer-events: none; }
 .ui-toast small { color: var(--ink2); font-size: 12px; }
 .ui-toast .icon-btn { width: 26px; height: 26px; font-size: 13px; }
 a.ui-toast:hover { border-color: var(--ink3); }
+
+/* Lo que se puede tocar tiene que parecerlo: puntero, color de link, ícono y borde al pasar el mouse */
+a, button, [data-act], [data-href], .prop-chip, .lock, .mx, .kpi[data-kpi] { cursor: pointer; }
+.btable tbody tr[data-href] { cursor: pointer; }
+.btable .mon-link { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); }
+.btable .mon-link b { color: var(--ink); }
+.btable .mon-link .ti { font-size: 15px; }
+.btable tr:hover .mon-link b, .btable .mon-link:hover b { text-decoration: underline; text-underline-offset: 3px; }
+.hgo { color: var(--ink3); display: grid; place-items: center; opacity: .5; }
+a.hrow:hover .hgo { color: var(--ink); opacity: 1; }
+.kpi-f { margin-left: auto; font-size: 13px; opacity: .35; }
+button.kpi:hover .kpi-f, .kpi.on .kpi-f { opacity: 1; }
+.mx:hover { outline: 2px solid var(--ink3); outline-offset: -2px; }
+.prop-chip:hover, .fact.lock:hover { filter: brightness(1.08); }

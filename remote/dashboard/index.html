@@ -191,6 +191,7 @@
     });
     // Orden de la tabla y las sanas del mapa de calor
     document.getElementById('boards').addEventListener('click', function(e) {
+        if (EBUi.rowLink(e)) return;      // fila de la tabla: abre el monitor
         var th = e.target.closest('[data-sort]');
         if (th) {
             sort = EB.sortToggle(sort, th.dataset.sort);

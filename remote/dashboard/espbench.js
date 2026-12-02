@@ -489,7 +489,7 @@
     function propChipsHtml(props, catalog) {
         return propChips(props, catalog).map(function (p) {
             return '<span class="prop-chip' + (p.warn ? ' prop-warn' : '') + (p.unknown ? ' prop-unknown' : '') +
-                   '" data-filter="' + escapeHtml(p.filter) + '" title="' + escapeHtml(p.title) + '">' +
+                   '" data-filter="' + escapeHtml(p.filter) + '" title="' + escapeHtml(p.title + '\nClick: filtrar por ' + p.filter) + '">' +
                    escapeHtml(p.text) + '</span>';
         }).join('');
     }
@@ -1636,7 +1636,7 @@
         var cls = 'prop-chip pc-' + p.role + (p.cat === 'chip' ? ' pc-chip' : '') + (p.warn ? ' prop-warn' : '') +
                   (p.unknown ? ' prop-unknown' : '');
         return '<span class="' + cls + '" data-filter="' + escapeHtml(p.filter) + '" title="' +
-               escapeHtml(p.text + (p.unknown ? ' (fuera del catálogo)' : '') + '\n' + p.title) + '">' +
+               escapeHtml(p.text + (p.unknown ? ' (fuera del catálogo)' : '') + '\n' + p.title + '\nClick: filtrar por ' + p.filter) + '">' +
                '<i class="ti ti-' + p.icon + '" aria-hidden="true"></i>' + escapeHtml(p.label) + '</span>';
     }
 
@@ -1869,7 +1869,7 @@
             boardMetaHtml(d, opts.catalog, opts.meta, opts.now) +
             '<div class="facts">' +
                 // De quién es (con su muñequito) primero: es lo que se busca al elegir una placa
-                (lock ? '<span class="fact lock" title="' + escapeHtml(lock.title) + '">' + avatarHtml(lock.user) + '<i class="ti ti-lock"></i>' + escapeHtml(lock.user) +
+                (lock ? '<span class="fact lock" title="' + escapeHtml(lock.title + '\nClick: ver todas las placas de ' + lock.user) + '">' + avatarHtml(lock.user) + '<i class="ti ti-lock"></i>' + escapeHtml(lock.user) +
                         (lock.reservation ? ' · ' + escapeHtml(lock.text.replace('vence en ', '')) : '') + '</span>' : '') +
                 (live && up ? '<span class="fact" title="Encendida desde el último arranque"><i class="ti ti-clock" aria-label="Encendida"></i><b>' + escapeHtml(up) + '</b></span>' : '') +
                 '<span class="fact' + (silent ? ' warn' : '') + '">' + (silent ? '<i class="ti ti-volume-off"></i>' : (live ? '<span class="live"></span>' : '')) +
@@ -2099,8 +2099,9 @@
             var kp = KPIS.filter(function (x) { return x.id === t.id; })[0];
             return '<' + tag + ' class="kpi' + (t.level ? ' ' + t.level : '') + (t.id === active ? ' on' : '') + '"' +
                    (opts.tv ? '' : ' data-kpi="' + t.id + '" aria-pressed="' + (t.id === active) + '"') +
-                   ' title="' + escapeHtml(t.title) + '"><span class="kpi-l"><i class="ti ti-' + kp.icon + '" aria-hidden="true"></i>' +
-                   escapeHtml(kp.label) + '</span><b>' + t.value + '</b></' + tag + '>';
+                   ' title="' + escapeHtml(t.title + (opts.tv ? '' : t.id === active ? '\nClick: sacar el filtro' : '\nClick: filtrar')) + '"><span class="kpi-l"><i class="ti ti-' + kp.icon + '" aria-hidden="true"></i>' +
+                   escapeHtml(kp.label) + (opts.tv ? '' : '<i class="ti ti-' + (t.id === active ? 'filter-off' : 'filter') + ' kpi-f" aria-hidden="true"></i>') +
+                   '</span><b>' + t.value + '</b></' + tag + '>';
         }).join('');
     }
 
@@ -2181,7 +2182,8 @@
                 if (!x) return '<td></td>';
                 var key = r.id + '|' + c.id;
                 return '<td><button class="mx ' + matrixLevel(x.free, x.total) + (key === active ? ' on' : '') + '" data-cell="' + escapeHtml(key) + '" title="' +
-                       escapeHtml(r.label + ' × ' + c.label + ': ' + x.free + (x.free === 1 ? ' libre' : ' libres') + ' de ' + x.total) + '"><b>' + x.free + '</b>/' + x.total + '</button></td>';
+                       escapeHtml(r.label + ' × ' + c.label + ': ' + x.free + (x.free === 1 ? ' libre' : ' libres') + ' de ' + x.total +
+                                   (key === active ? '\nClick: sacar el filtro' : '\nClick: ver solo estas')) + '"><b>' + x.free + '</b>/' + x.total + '</button></td>';
             }).join('') + '</tr>';
         }).join('') + '</tbody></table>';
     }
@@ -2241,16 +2243,19 @@
         function row(r) {
             var d = r.d, tag = opts.tv || !opts.href ? 'div' : 'a';
             return '<' + tag + ' class="hrow' + (r.healthy ? ' sana' : '') + '"' + (tag === 'a' ? ' href="' + escapeHtml(opts.href(d)) + '"' : '') +
+                   (tag === 'a' ? ' aria-label="Abrir el monitor de ' + escapeHtml(boardName(d)) + '"' : '') +
                    ' data-tty="' + escapeHtml(d.tty_name) + '"' + (d.bench ? ' data-bench="' + escapeHtml(d.bench) + '"' : '') + '>' +
                    '<span class="hname" title="' + escapeHtml([boardName(d), d.bench, d.tty_name].filter(Boolean).join(' · ')) + '"><b>' + escapeHtml(boardName(d)) + '</b>' +
                    (opts.bench && d.bench ? '<small>' + escapeHtml(d.bench) + '</small>' : '') + '</span>' +
                    '<span class="status ' + r.status.cls + '">' + escapeHtml(r.status.text) + '</span>' +
                    '<span class="hcells">' + (r.cells.length ? r.cells.map(function (c) {
                        return '<i class="' + (c.kind + (c.resv ? ' resv' : '') + (c.acked ? ' acked' : '')).trim() + '" title="' + escapeHtml(c.title) + '"></i>';
-                   }).join('') : '<em>sin actividad</em>') + '</span></' + tag + '>';
+                   }).join('') : '<em>sin actividad</em>') + '</span>' +
+                   (tag === 'a' ? '<span class="hgo" title="Abrir el monitor"><i class="ti ti-chevron-right" aria-hidden="true"></i></span>' : '<span></span>') +
+                   '</' + tag + '>';
         }
         var html = '<div class="heat-axis"><span></span><span></span><span class="hcells"><small>hace ' + escapeHtml(hoursText(h.hours || 24)) +
-                   '</small><small>ahora</small></span></div>' + h.rows.map(row).join('');
+                   '</small><small>ahora</small></span><span></span></div>' + h.rows.map(row).join('');
         if (!h.rows.length && h.healthy.length && !opts.expanded && !opts.tv) html += '<div class="heat-ok">Ninguna con problemas en el rango.</div>';
         if (h.healthy.length) {
             html += opts.expanded || !h.rows.length && opts.tv ? h.healthy.map(row).join('')
@@ -2348,10 +2353,11 @@
         }).join('') + '</tr></thead><tbody>' + devices.map(function (d) {
             var st = boardStatus(d, now, ctxCatalog(ctx, d)), lock = lockInfo(d, now), fl = flashInfo(d, now);
             var up = uptimeText(uptimeParts(d, now)), pn = boardPanics(d, ctx);
+            var href = opts.href ? opts.href(d) : 'device.html?tty=' + encodeURIComponent(d.tty_name);
             var cell = {
                 status: '<span class="status ' + st.cls + '">' + escapeHtml(st.text) + '</span>',
-                name: '<a href="' + escapeHtml(opts.href ? opts.href(d) : 'device.html?tty=' + encodeURIComponent(d.tty_name)) + '"><b>' + escapeHtml(boardName(d)) +
-                      '</b></a><small>' + escapeHtml(d.tty_name || '') + '</small>',
+                name: '<a class="mon-link" href="' + escapeHtml(href) + '" title="Abrir el monitor (log en vivo y consola)">' +
+                      '<i class="ti ti-terminal-2" aria-hidden="true"></i><b>' + escapeHtml(boardName(d)) + '</b></a><small>' + escapeHtml(d.tty_name || '') + '</small>',
                 bench: escapeHtml(d.bench || ''),
                 chip: escapeHtml(chipLabel(d, ctx) || '—'),
                 fw: '<span title="' + escapeHtml([d.fw_project, d.fw_idf ? 'ESP-IDF ' + d.fw_idf : ''].filter(Boolean).join(' · ')) + '">' + escapeHtml(d.fw_version || '—') + '</span>',
@@ -2361,7 +2367,9 @@
                 uptime: escapeHtml(up || '—'),
                 panics: pn ? '<b class="fail-mark">' + pn + '</b>' : '<span class="dim">0</span>'
             };
-            return '<tr data-tty="' + escapeHtml(d.tty_name) + '"' + (d.bench ? ' data-bench="' + escapeHtml(d.bench) + '"' : '') + ' class="st-' + st.cls + '">' +
+            // La fila entera abre el monitor (data-href, lo maneja la página); el nombre es el link visible
+            return '<tr data-tty="' + escapeHtml(d.tty_name) + '"' + (d.bench ? ' data-bench="' + escapeHtml(d.bench) + '"' : '') +
+                   ' data-href="' + escapeHtml(href) + '" class="st-' + st.cls + '">' +
                    cols.map(function (c) { return '<td class="c-' + c.id + '">' + cell[c.id] + '</td>'; }).join('') + '</tr>';
         }).join('') + '</tbody></table></div>';
     }

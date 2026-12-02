@@ -402,6 +402,7 @@
         // Acciones de las cards: copiar, renombrar, nota y propiedades, ACK, filtrar por el usuario del lock o por
         // una propiedad (chip → cat:valor). Todo va a su bench por el proxy.
         $('body').addEventListener('click', function (e) {
+            if (EBUi.rowLink(e)) return;      // fila de la tabla: abre el monitor
             var card = e.target.closest('.board');
             if (!card) return;
             var d = state.devices.filter(function (x) { return x.tty_name === card.dataset.tty && x.bench === card.dataset.bench; })[0];
