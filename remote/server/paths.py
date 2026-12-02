@@ -92,6 +92,11 @@ def wifi_state_file() -> pathlib.Path:
     return meta_dir() / "wifi_state.json"
 
 
+def wifi_degrade_file() -> pathlib.Path:
+    """Reglas de degradación del WiFi del banco (benchwifi.degrade): por MAC, con parámetros y vencimiento."""
+    return meta_dir() / "wifi_degrade.json"
+
+
 def log_categories_file() -> pathlib.Path:
     """Catálogo de categorías del log de este bench (logcat); sin el archivo, el default."""
     return meta_dir() / "log_categories.json"

@@ -534,3 +534,254 @@ def test_helper_configure_errors(helper):
 
 def test_helper_status_without_conf_reports_the_dongle(helper):
     assert helper.run("status").stdout == "available=0\ncandidate=wlx00c0ca1234\n"
+
+
+# ---------- degradación: el helper real, con tc / modprobe falsos ----------
+
+FAKES["tc"] = r'''#!/bin/bash
+echo "tc $*" >> "$FAKE/calls"
+[ -f "$FAKE/fail_flower" ] && [[ "$*" == *flower* ]] && { echo "tc: no hay cls_flower" >&2; exit 2; }
+case "$*" in
+  "qdisc add dev wlx00c0ca1234 parent "*netem*) echo "qdisc netem" >> "$FAKE/netem" ;;
+  "qdisc del dev wlx00c0ca1234 root") rm -f "$FAKE/netem" ;;
+  "qdisc show dev wlx00c0ca1234") cat "$FAKE/netem" 2>/dev/null ;;
+esac
+exit 0
+'''
+FAKES["modprobe"] = '#!/bin/bash\necho "modprobe $*" >> "$FAKE/calls"\nexit 0\n'
+
+MAC2 = "11:22:33:44:55:66"
+
+
+def tc_calls(helper):
+    return [c for c in helper.calls() if c.startswith("tc ")]
+
+
+@pytest.fixture
+def degrading(helper):
+    helper.run("setup", stdin="wlx00c0ca1234\nRedDelBanco\nclave-de-prueba\nclave-de-prueba\n\n")
+    (helper.fake / "present").touch()
+    helper.run("up")
+    return helper
+
+
+def test_helper_degrade_filters_by_mac_in_both_directions(degrading):
+    degrading.run("degrade", stdin="AA:BB:CC:DD:EE:FF 50 5 1.5 2000 300\n")
+    tc = tc_calls(degrading)
+    netem = "netem delay 50ms 5ms loss 1.5% rate 2000kbit limit 300"
+    # baja: prio en el dongle, banda 2 con el netem y un filtro por la MAC de destino
+    assert "tc qdisc add dev wlx00c0ca1234 root handle 1: prio bands 16 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" in tc
+    assert f"tc qdisc add dev wlx00c0ca1234 parent 1:2 handle 20: {netem}" in tc
+    assert "tc filter add dev wlx00c0ca1234 parent 1: protocol all prio 2 flower dst_mac aa:bb:cc:dd:ee:ff classid 1:2" in tc
+    # sube: se espeja a ifb0 por la MAC de origen y ahí va el mismo netem
+    assert ("tc filter add dev wlx00c0ca1234 parent ffff: protocol all prio 2 flower src_mac aa:bb:cc:dd:ee:ff "
+            "action mirred egress redirect dev ifb0") in tc
+    assert f"tc qdisc add dev ifb0 parent 1:2 handle 20: {netem}" in tc
+    assert "tc filter add dev ifb0 parent 1: protocol all prio 2 flower src_mac aa:bb:cc:dd:ee:ff classid 1:2" in tc
+    assert "modprobe ifb numifbs=1" in degrading.calls()
+    assert not any("u32" in c or "match ip" in c for c in tc)               # por MAC, nunca por IP (la da el DHCP)
+
+
+def test_helper_degrade_omits_unset_rate_and_limit_and_takes_several_boards(degrading):
+    degrading.run("degrade", stdin=f"{MAC.lower()} 0 0 3 0 0\n{MAC2} 100 20 0 0 0\n")
+    tc = tc_calls(degrading)
+    assert "tc qdisc add dev wlx00c0ca1234 parent 1:2 handle 20: netem delay 0ms 0ms loss 3%" in tc
+    assert "tc qdisc add dev wlx00c0ca1234 parent 1:3 handle 30: netem delay 100ms 20ms loss 0%" in tc
+    assert any("flower dst_mac 11:22:33:44:55:66 classid 1:3" in c for c in tc)
+    assert benchwifi.parse_status(degrading.run("status").stdout)["degrade_rules"] == 2
+
+
+def test_helper_degrade_replaces_everything_and_empty_input_clears(degrading):
+    degrading.run("degrade", stdin=f"{MAC.lower()} 50 0 0 0 0\n")
+    n = len(tc_calls(degrading))
+    degrading.run("degrade", stdin=f"{MAC2} 10 0 0 0 0\n")
+    second = tc_calls(degrading)[n:]
+    assert second[0] == "tc qdisc del dev wlx00c0ca1234 root"            # primero se limpia
+    assert not any("aa:bb:cc:dd:ee:ff" in c for c in second) and any("11:22:33:44:55:66" in c for c in second)
+    degrading.run("degrade", stdin="")
+    assert benchwifi.parse_status(degrading.run("status").stdout)["degrade_rules"] == 0
+
+
+def test_helper_degrade_validates_before_touching_anything(degrading):
+    before = len(tc_calls(degrading))
+    for stdin, msg in ((f"{MAC.lower()} 50 0 0 0\n", "mal formada"),
+                       ("no-es-una-mac 50 0 0 0 0\n", "MAC inválida"),
+                       (f"{MAC.lower()} 9000 0 0 0 0\n", "hasta 5000"),
+                       (f"{MAC.lower()} 0 0 80 0 0\n", "hasta 50"),
+                       (f"{MAC.lower()} 0 0 1 4 0\n", "ancho de banda"),
+                       (f"{MAC.lower()} x 0 0 0 0\n", "inválido"),
+                       ("".join(f"00:00:00:00:00:{i:02x} 10 0 0 0 0\n" for i in range(16)), "hasta 15")):
+        r = degrading.run("degrade", stdin=stdin, check=False)
+        assert r.returncode == 1 and msg in r.stderr, (stdin, r.stderr)
+    assert len(tc_calls(degrading)) == before                              # ni un tc
+
+
+def test_helper_degrade_needs_the_wifi_on_but_clearing_does_not(helper):
+    helper.run("setup", stdin="wlx00c0ca1234\nRedDelBanco\nclave-de-prueba\nclave-de-prueba\n\n")
+    r = helper.run("degrade", stdin=f"{MAC.lower()} 50 0 0 0 0\n", check=False)
+    assert r.returncode == 1 and "apagado" in r.stderr
+    helper.run("degrade", stdin="")                                          # sí se puede quitar
+
+
+def test_helper_degrade_failure_leaves_nothing_half_applied(degrading):
+    (degrading.fake / "fail_flower").touch()
+    r = degrading.run("degrade", stdin=f"{MAC.lower()} 50 0 0 0 0\n", check=False)
+    assert r.returncode == 1 and "se quitó lo parcial" in r.stderr
+    assert tc_calls(degrading)[-3:] == ["tc qdisc del dev wlx00c0ca1234 root", "tc qdisc del dev wlx00c0ca1234 ingress",
+                                        "tc qdisc del dev ifb0 root"]
+    assert benchwifi.parse_status(degrading.run("status").stdout)["degrade_rules"] == 0
+
+
+def test_helper_down_clears_the_degradation(degrading):
+    degrading.run("degrade", stdin=f"{MAC.lower()} 50 0 0 0 0\n")
+    degrading.run("down")
+    assert benchwifi.parse_status(degrading.run("status").stdout)["degrade_rules"] == 0
+
+
+# ---------- degradación: benchwifi.py con el helper falso ----------
+
+def test_degrade_set_applies_the_whole_set_and_shows_in_status(wifi):
+    board()
+    benchwifi.change("on", 3600, user="agente", now=NOW)
+    r = benchwifi.degrade("set", "aa-bb-cc-dd-ee-ff", delay_ms=50, jitter_ms=5, loss_pct=1.5, rate_kbit=2000, for_s=600,
+                          user="gus", boards={"AABBCCDDEEFF": "NVC3"}, now=NOW)
+    assert wifi.inputs[-1] == "aa:bb:cc:dd:ee:ff 50 5 1.5 2000 0\n"
+    (d,) = r["degrade"]
+    assert (d["mac"], d["board"], d["delay_ms"], d["loss_pct"], d["by"]) == (MAC, "NVC3", 50, 1.5, "gus")
+    assert d["until"] and list(r["events"]) == ["AABBCCDDEEFF"]
+    ev = wifi_events()[-1]["detail"]
+    assert (ev["action"], ev["mac"], ev["board"], ev["delay_ms"]) == ("degrade", "aa:bb:cc:dd:ee:ff", "NVC3", 50)
+    assert json.loads(paths.wifi_degrade_file().read_text())["aa:bb:cc:dd:ee:ff"]["loss_pct"] == 1.5
+
+
+def test_degrade_several_boards_replace_one_and_clear(wifi):
+    benchwifi.change("on", 3600, now=NOW)
+    benchwifi.degrade("set", MAC, delay_ms=50, now=NOW)
+    benchwifi.degrade("set", MAC2, loss_pct=2, now=NOW)
+    assert wifi.inputs[-1] == "11:22:33:44:55:66 0 0 2 0 0\naa:bb:cc:dd:ee:ff 50 0 0 0 0\n"
+    benchwifi.degrade("set", MAC, delay_ms=80, now=NOW)                    # misma MAC: reemplaza, no suma
+    assert wifi.inputs[-1] == "11:22:33:44:55:66 0 0 2 0 0\naa:bb:cc:dd:ee:ff 80 0 0 0 0\n"
+    r = benchwifi.degrade("clear", MAC2, now=NOW)
+    assert wifi.inputs[-1] == "aa:bb:cc:dd:ee:ff 80 0 0 0 0\n" and [d["mac"] for d in r["degrade"]] == [MAC]
+    r = benchwifi.degrade("clear", now=NOW)
+    assert wifi.inputs[-1] == "" and r["degrade"] == []
+
+
+def test_degrade_validation(wifi):
+    benchwifi.change("on", 3600, now=NOW)
+    for kw, msg in (({"mac": "nada"}, "mac inválida"),
+                    ({"mac": MAC}, "nada que degradar"),
+                    ({"mac": MAC, "delay_ms": 5001}, "delay_ms entre"),
+                    ({"mac": MAC, "loss_pct": 51}, "loss_pct entre"),
+                    ({"mac": MAC, "loss_pct": "x"}, "número"),
+                    ({"mac": MAC, "delay_ms": 1.5}, "entero"),
+                    ({"mac": MAC, "rate_kbit": 4}, "desde 8"),
+                    ({"mac": MAC, "delay_ms": 10, "for_s": 4 * 3600 + 1}, "for_s entre")):
+        with pytest.raises(benchwifi.WifiError) as e:
+            benchwifi.degrade("set", now=NOW, **kw)
+        assert e.value.status == 400 and msg in e.value.message, (kw, e.value.message)
+    with pytest.raises(benchwifi.WifiError) as e:
+        benchwifi.degrade("zzz", now=NOW)
+    assert e.value.status == 400
+    assert "degrade" not in wifi.calls                                       # nada llegó al helper
+
+
+def test_degrade_default_duration_is_30_min_and_needs_the_wifi_on(wifi):
+    with pytest.raises(benchwifi.WifiError) as e:                           # apagada
+        benchwifi.degrade("set", MAC, delay_ms=50, now=NOW)
+    assert (e.value.status, e.value.error) == (409, "wifi_off")
+    benchwifi.change("on", 3600, now=NOW)
+    r = benchwifi.degrade("set", MAC, delay_ms=50, now=NOW)
+    assert json.loads(paths.wifi_degrade_file().read_text())[MAC.lower()]["until"] == NOW + 1800
+    assert r["degrade"][0]["until"]
+
+
+def test_degrade_respects_the_reservation_of_that_board_only(wifi):
+    board("ttyUSB0", MAC)
+    board("ttyUSB1", MAC2)
+    benchwifi.change("on", 3600, now=NOW)
+    locks.write("ttyUSB0", locks.Lock("juan", "x", expires=int(time.time()) + 600))
+    with pytest.raises(benchwifi.WifiError) as e:
+        benchwifi.degrade("set", MAC, delay_ms=50, lock_user="agente", lock_token="t")
+    assert (e.value.status, e.value.error) == (423, "locked")
+    benchwifi.degrade("set", MAC2, delay_ms=50, lock_user="agente", lock_token="t")        # otra placa: pasa
+    r = benchwifi.degrade("set", MAC, delay_ms=50, force=True, forced_by={"by_user": "dash"}, lock_user="dash")
+    assert {d["mac"] for d in r["degrade"]} == {MAC, MAC2}
+    assert wifi_events(MAC)[-1]["detail"]["by_user"] == "dash"
+
+
+def test_degrade_helper_failure_is_reported_and_state_unchanged(wifi):
+    benchwifi.change("on", 3600, now=NOW)
+    wifi.fail = "degrade"
+    with pytest.raises(benchwifi.WifiError) as e:
+        benchwifi.degrade("set", MAC, delay_ms=50, now=NOW)
+    assert (e.value.status, e.value.error) == (502, "unexpected")
+    assert not paths.wifi_degrade_file().exists()
+
+
+def test_degrade_expires_and_reapplies_what_is_left(wifi, monkeypatch):
+    monkeypatch.setattr(benchwifi, "_schedule_degrade", lambda rules: None)
+    board()
+    benchwifi.change("on", 36000, now=NOW)
+    benchwifi.degrade("set", MAC, delay_ms=50, for_s=60, now=NOW)
+    benchwifi.degrade("set", MAC2, delay_ms=70, for_s=600, now=NOW)
+    assert benchwifi.expire_degrade_due(NOW + 30) is False
+    assert benchwifi.expire_degrade_due(NOW + 61) is True
+    assert wifi.inputs[-1] == "11:22:33:44:55:66 70 0 0 0 0\n"
+    assert list(json.loads(paths.wifi_degrade_file().read_text())) == [MAC2]
+    ev = wifi_events()[-1]["detail"]
+    assert (ev["action"], ev["reason"]) == ("degrade-off", "vencida")
+    assert benchwifi.expire_degrade_due(NOW + 700) is True and wifi.inputs[-1] == ""
+
+
+def test_turning_the_wifi_off_forgets_the_degradation(wifi):
+    benchwifi.change("on", 3600, now=NOW)
+    benchwifi.degrade("set", MAC, delay_ms=50, now=NOW)
+    r = benchwifi.change("off", now=NOW + 1)
+    assert r["degrade"] == [] and json.loads(paths.wifi_degrade_file().read_text()) == {}
+    benchwifi.change("on", 3600, now=NOW + 2)
+    assert benchwifi.status()["degrade"] == []                               # al volver a prender, limpia
+    # y el vencimiento del propio WiFi también
+    benchwifi.degrade("set", MAC, delay_ms=50, now=NOW + 3)
+    assert benchwifi.expire_due(NOW + 3 + 3600 + 5) is True
+    assert json.loads(paths.wifi_degrade_file().read_text()) == {}
+
+
+def test_resume_reapplies_the_degradation_after_an_api_restart(wifi, monkeypatch):
+    monkeypatch.setattr(benchwifi, "_schedule_degrade", lambda rules: None)
+    benchwifi.change("on", 36000, now=NOW)
+    benchwifi.degrade("set", MAC, delay_ms=50, for_s=600, now=NOW)
+    n = len(wifi.inputs)
+    benchwifi.resume(NOW + 10)
+    assert wifi.inputs[n:] == ["aa:bb:cc:dd:ee:ff 50 0 0 0 0\n"]
+    wifi.active = False                                                      # el bench reinició: NM no la levantó
+    benchwifi.resume(NOW + 20)
+    assert json.loads(paths.wifi_degrade_file().read_text()) == {}
+
+
+def test_status_warns_when_the_helper_does_not_match_the_state(wifi):
+    benchwifi.change("on", 3600, now=NOW)
+    benchwifi.degrade("set", MAC, delay_ms=50, now=NOW)
+    ok = wifi.__class__.__call__
+
+    def lying(self, args, input=None):
+        rc, out, err = ok(self, args, input)
+        return rc, out.replace("active=1\n", "active=1\ndegrade_rules=0\n") if args[0] == "status" else out, err
+    wifi.__class__.__call__ = lying
+    try:
+        assert "degrade_warning" in benchwifi.status()
+    finally:
+        wifi.__class__.__call__ = ok
+
+
+def test_api_wifi_degrade(wifi):
+    board()
+    asyncio.run(api.wifi_change(body={"action": "on", "for_s": 3600}))
+    r = asyncio.run(api.wifi_degrade(body={"action": "set", "mac": MAC, "delay_ms": 50, "loss_pct": 1, "for_s": 120,
+                                           "user": "agente"}))
+    assert r["degrade"][0]["by"] == "agente" and api.wifi_status()["degrade"][0]["delay_ms"] == 50
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(api.wifi_degrade(body={"action": "set", "mac": MAC}))
+    assert (e.value.status_code, e.value.detail["error"]) == (400, "bad_request")
+    r = asyncio.run(api.wifi_degrade(body={"action": "clear"}))
+    assert r["degrade"] == []
