@@ -15,6 +15,24 @@ Usás el **usuario y la clave de la persona que te lanzó** (`ESPBENCH_USER` + `
 - Si el entorno no tiene `ESPBENCH_KEY` (bench o usuario sin claves todavía), sigue andando el par de antes: `ESPBENCH_USER` + `ESPBENCH_LOCK_TOKEN`, **uno por agente** (`<usuario>-<tarea>` con un token propio). Si un bench contesta `auth` pidiendo usuario (`mode: required`), avisale a la persona: necesitás su clave.
 - `espbench who <dev> --json` muestra quién tiene la placa (`mine: true` = vos). `espbench mine --agents --json`: lo tuyo y lo de los agentes de tu usuario.
 
+### Sesión de agente (al empezar y al terminar)
+
+Con usuario y clave, **abrí una sesión al empezar** y **cerrala al terminar**: lo que reserves o flashees queda atado a
+ella, y si te morís sin cerrarla el banco lo suelta solo (15 min sin señal + 5 de gracia; antes le avisa a tu dueño).
+
+```bash
+eval "$(espbench agent start ota-pr123 --purpose 'OTA del PR 123')"   # exporta ESPBENCH_AGENT, ESPBENCH_SESSION, ESPBENCH_PURPOSE
+# ... reserve / flash / send / logs: cada comando ya es señal de vida
+espbench agent ping --json      # si vas a estar más de 10 min sin hablarle al banco (un build largo)
+espbench agent stop --json      # al terminar: suelta todo lo de la sesión en todos los benches
+```
+
+- `espbench agents --json`: tus sesiones (y las de los otros agentes de tu usuario) con sus placas.
+- Error `session_expired` (exit 6): tu sesión venció y el banco ya soltó sus placas. Abrí otra (`agent start`) y
+  volvé a reservar; no reintentes con la vieja.
+- Sin placa libre: `espbench pick --where chip=esp32-s3 --wait 30m --json` se pone en la cola de bench-master
+  (`ESPBENCH_MASTER`) y te reserva la primera que se libere (o `queue_timeout`, exit 4).
+
 ## Reglas
 
 - **Siempre `--json`.** Cada comando imprime un solo objeto JSON. Decidí por el **exit code** y el string `error`, nunca parseando texto.
@@ -102,9 +120,9 @@ Si el bench tiene dongle (`espbench wifi` no da `unsupported`), la red WiFi de l
 | 1 | `bad_request`, `unexpected`, `in_use`, `unsupported` | corregí el pedido (regex, anchor de tiempo, opción); `unexpected`: reportalo. `in_use`: el valor de propiedad que querés borrar lo usa alguna placa (`message` dice cuáles): no lo saques de las placas sin preguntar. `unsupported`: ese bench es anterior a notas/propiedades: avisale al usuario que lo actualice |
 | 2 | `flash_failed` | leé `error_hint` y `log_tail`; rc 2 suele ser placa que no entra en download mode: `espbench reset <dev> --bootloader` y reintentá una vez |
 | 3 | `crashed` | el firmware crasheó: mirá `crash` y `lines`, después `logs --around panic`. Es un bug del firmware, no del banco |
-| 4 | `timeout` | no apareció el `until`: mirá `lines` (¿salió otra cosa?) antes de subir el `--timeout` |
+| 4 | `timeout`, `queue_timeout` | no apareció el `until`: mirá `lines` (¿salió otra cosa?) antes de subir el `--timeout`. `queue_timeout`: `pick --wait` no consiguió placa a tiempo; avisá |
 | 5 | `busy` | la placa está flasheando o sin MAC todavía: reintentá en unos segundos |
-| 6 | `locked`, `reservation_lost`, `token_mismatch` | `locked`: otra persona tiene la placa. `espbench who <dev> --json`: con `reservation: true` es una reserva (vence sola: elegí otra placa o esperá); con `reservation: false` es el **lock permanente de su último flash** (no vence): elegí otra placa con `available: true`, o pedile al usuario que el dueño la suelte (`espbench release` del dueño, `python client/deploy.py --unlock` con su `.flashcfg.json`, o `espbench-admin unlock <tty>` en la Pi). "la tiene tu agente X": es de otro agente de tu mismo usuario; no la pises, elegí otra o pedile a la persona que la suelte. Nunca reintentes en loop. `reservation_lost`: tu reserva venció o la soltaron; `message` dice cuál. Si venció y nadie la tomó, `espbench reserve <dev> --json` y reintentá la escritura una vez; si la tiene otro, pará y avisá |
+| 6 | `locked`, `reservation_lost`, `token_mismatch`, `session_expired`, `session_mismatch` | `locked`: otra persona tiene la placa. `espbench who <dev> --json`: con `reservation: true` es una reserva (vence sola: elegí otra placa o esperá); con `reservation: false` es el **lock permanente de su último flash** (no vence): elegí otra placa con `available: true`, o pedile al usuario que el dueño la suelte (`espbench release` del dueño, `python client/deploy.py --unlock` con su `.flashcfg.json`, o `espbench-admin unlock <tty>` en la Pi). "la tiene tu agente X": es de otro agente de tu mismo usuario; no la pises, elegí otra o pedile a la persona que la suelte. Nunca reintentes en loop. `reservation_lost`: tu reserva venció o la soltaron; `message` dice cuál. Si venció y nadie la tomó, `espbench reserve <dev> --json` y reintentá la escritura una vez; si la tiene otro, pará y avisá |
 | 7 | `not_found`, `ambiguous`, `device_changed`, `session_down` | la placa no está o en su puerto hay otra: `espbench ls --json` y resolvé de nuevo. `ambiguous`: el mismo nombre en dos benches, elegí con `<dev>@<bench>`. `session_down`: el proceso de la placa en la Pi no corre: `espbench restart-session <dev> --json` y reintentá una vez |
 | 8 | `bad_anchor`, `cursor_expired` | el anchor no existe en esta sesión (`panic` sin panics) o el cursor es de una sesión borrada: usá `session` o `5m` |
 | 9 | `session_ended` | la placa se desconectó o su proceso se relanzó: `espbench ls --json`; si volvió, seguí desde `--since session` |

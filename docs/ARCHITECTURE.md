@@ -312,10 +312,19 @@ flash_auth (user/key o token + par) → validate_action → check_flashable (FSM
 
 ### Locks y reservas (`remote/server/locks.py`)
 
-`locks/<tty>` = `user:token[:expires[:mac]]`. Sin vencimiento es el lock que toma
-el flash (permanente hasta un unlock con el mismo par). Con vencimiento (epoch) es
-una **reserva** (`POST /api/device/{tty}/reserve`, §8), con la MAC de la placa
-(12 hex sin `:`, que es el separador del archivo).
+`locks/<tty>` = `user:token[:expires[:mac[:sesión[:tipo]]]]`. Con vencimiento (epoch) y sin tipo es una
+**reserva** (`POST /api/device/{tty}/reserve`, §8), con la MAC de la placa (12 hex sin `:`, que es el separador del
+archivo; vacía si hay sesión o tipo y no MAC). Sin vencimiento, el lock del flash de antes (permanente hasta un unlock
+con el mismo par; solo quedan los heredados).
+
+- **Tipo** (spec bench-v3 F2/F4): `flash` = el lock que toma el flash (**D7**: ya no es permanente; sin sesión vence
+  a las 4 h y volver a flashear lo renueva; con sesión, vive lo que la sesión, con tope de 24 h). Como el permanente
+  de antes, **no bloquea la consola** de los demás (`Lock.reservation` es false). `hold` = lock de espera de la cola
+  de bench-master (D11, §12): bloquea como una reserva; lo convierte en reserva el principal que espera (o su
+  usuario) con `/reserve`, o un flash suyo. `Lock.kind_name` (`reservation | flash | hold`) va en `/api/devices`
+  como `lock_kind`.
+- **Sesión** (F2, `sessions.py`, abajo): el lock es de una sesión de agente y **muere con ella**: `locks.read` lo
+  ignora si la sesión no existe o venció (`sessions.dead`), y el reaper lo borra. `lock_session` en `/api/devices`.
 
 - **Con usuarios** (§8, "Usuarios"): `user` es el **principal** (`alejo` o `alejo/ota-pr123`; `/` no se escapa) y
   `token` es el centinela `~auth` (`locks.AUTH_TOKEN`): `alejo/ota:~auth:<expires>:<mac>`. Un par nunca puede
@@ -344,11 +353,10 @@ una **reserva** (`POST /api/device/{tty}/reserve`, §8), con la MAC de la placa
 - **Exclusión**: todo leer-decidir-escribir (`LockStore.acquire`/`unlock`,
   `/reserve`, `/release`, `/unlock`, la limpieza al arrancar) va dentro de
   `locks.exclusive(tty)`: `flock` sobre `locks/<tty>.lck` (666).
-- **Reconexión**: `esp32_tmux.sh` borra solo los locks sin vencimiento (los del
-  flash, como siempre; misma regla que `locks.parse`: un lock viejo con `:` en el
-  token es permanente). Una reserva vigente sobrevive el replug; al arrancar,
-  `remote_esp32.py` la borra si su MAC no es la de la placa que encontró (los
-  `ttyUSB` se renumeraron).
+- **Reconexión**: `esp32_tmux.sh` borra solo los locks sin vencimiento (los heredados; misma regla que
+  `locks.parse`, con sesión y tipo: un lock viejo con `:` en el token es permanente). Una reserva, un lock del flash
+  con vencimiento (D7) o un hold sobreviven el replug; al arrancar, `remote_esp32.py` los borra si su MAC no es la de
+  la placa que encontró (los `ttyUSB` se renumeraron).
 - `user` y `token` pueden tener `:` (había `.flashcfg.json` así): en el archivo van
   escapados (`:` → `%3A`, `%` → `%25`), así `:` sigue siendo solo el separador. Un
   par sin `:` ni `%` se escribe igual que siempre, y un lock viejo con `:` literal en
@@ -427,6 +435,8 @@ boot ─────► devremote.service ────────────�
 | `GET /api/bench/cleanup?days=N`, `POST /api/bench/cleanup` `{days?}` | Liberar espacio (`cleanup.py`): vista previa (cuántas sesiones de log rotadas y flasheos de más de N días, default 14, y cuánto pesan) y borrarlos (como root, `sudo -n`). Quedan la sesión en curso y el último flasheo de cada placa |
 | `GET /api/update`, `POST /api/update` `{ref?, force?}` | Estado del último update y PIN; lanzar `espbench-update` (§13) |
 | `GET /api/version` | `{app: "espbench", version, name, id, location, auth, users, features}` (`id` = MAC de la máquina): identidad del bench para bench-master (`name` sale de `/opt/esp/bench_name` o del hostname; `location`, de `geo.location()`: `{label, city, region, country, lat, lon, tz, source: auto\|manual, ts, stale}` o `null`), si hay token de la API o usuarios (`auth`: el dashboard muestra Forzar), `users: {mode, version}` (`null` sin users.json) y `features`: lo que soporta esta API (`api.FEATURES`; la UI del master lo mira en vez de adivinar por 404, §12). Siempre abierto |
+| `GET /api/sessions[?user=]`, `POST /api/sessions/{id}/heartbeat`, `POST /api/sessions/{id}/keep`, `DELETE /api/sessions/{id}` | Sesiones de agente (F2, "Sesiones de agente" abajo): las vivas o sin señal con sus placas (`status`, `silent_s`, `stale_in`, `expires_in`); heartbeat (el principal de la sesión); Mantener (su usuario o un admin); terminar (suelta todo) |
+| `POST /api/device/{tty}/hold` `{principal, ttl_s ≤ 300, expect_mac, queue}`, `DELETE /api/device/{tty}/hold` | Lock de espera de la cola de bench-master (D11): rol `scheduler` o `admin`; 409 `locked` si la placa tiene cualquier lock; evento `hold`. El DELETE saca solo un hold |
 | `GET /api/whoami` | Quién es el pedido: `{principal, user, agent, role, auth: user\|token\|null, mode}`. Sin credencial contesta anónimo (en `required`, 401); con una que no vale, 401 |
 | `POST /api/ws-ticket` | `{ticket, expires_in: 30}`: ticket de un solo uso para `ws/device/<tty>?ticket=` (el navegador no manda Authorization en un WebSocket). Rol de lectura |
 | `GET /api/users`, `PUT /api/users` | users.json sin hashes (rol `user` o `admin`); reemplazarlo entero (`admin`; solo con `version` mayor: 409 `stale_version`). Bootstrap sin users.json: con el `api_token` si el bench lo tiene; si no, el Bearer tiene que ser un admin del archivo que llega |
@@ -494,6 +504,25 @@ boot ─────► devremote.service ────────────�
   Funcionan con la placa desconectada (los datos viven en `devices/<MAC>/`); la
   sesión "actual" de una placa desconectada es la última. Escrituras por tty, con
   `expect_mac`.
+
+### Sesiones de agente (`remote/server/sessions.py`; spec bench-v3 §5, D6 y D7)
+
+- Una sesión es "este agente está vivo": la crea el cliente (`espbench agent start`, un uuid) y cada bench la
+  registra al verla (`X-Espbench-Session` en HTTP con usuario, `session` en el flash TCP; `X-Espbench-Purpose` la
+  describe). Archivo `meta/sessions/<id>.json` (`principal`, `purpose`, `host`, `created`, `last_seen`, `lease_s`,
+  `kept_by`), con flock y temp + replace. Es de un principal: otro → 409 `session_mismatch`; una muerta no revive
+  (409 `session_expired`).
+- **Heartbeat**: todo pedido autenticado con la sesión (escrituras en `api._who`; lecturas en el middleware) y
+  `POST /api/sessions/{id}/heartbeat` (`agent ping`).
+- **Lease (D6)**: 15 min sin señal → `stale` (el master avisa al dueño: notificación y "Mantener" en Reservas, `POST
+  /api/sessions/{id}/keep`, el dueño o un admin); 5 min más de gracia → muerta: sus locks dejan de existir
+  (`locks.read`) y el **reaper** del api (tarea cada 30 s en el `lifespan`) los borra con un `release` `reason:
+  lease_expired` y borra el archivo. `DELETE /api/sessions/{id}` (`agent stop`; la sesión, su usuario o un admin)
+  suelta todo con `reason: session_end`.
+- **Locks atados**: una reserva hecha con sesión lleva la sesión (vence en su `expires` o con la sesión); el flash
+  de un agente con sesión también (D7, arriba). Renovar la de un agente desde su usuario conserva la sesión.
+- **Traspaso al liberar** (§5.5): `release {handoff_note}`: texto = la nota de la placa pasa a ser ese; `null`/`""` =
+  se borra; sin el campo, queda. Evento `note` con `handoff: true`.
 
 ### Usuarios y autenticación (`remote/server/users.py`, `auth.py`; spec bench-v3 §4)
 
@@ -831,6 +860,12 @@ espbench.py (CLI de agentes: --json, exit codes) ─┴─► espbench_lib.py �
   `espbench users add|list|push|reset|rm|role|mode` (`~/.config/espbench-users.json`, solo hashes, 600; `push` hace
   `PUT /api/users` a cada bench del discovery y a bench-master con `ESPBENCH_MASTER`; a un bench sin users.json y con
   `api_token`, el primer push va con el token si el usuario da 401).
+- **Sesión de agente** (F2): `espbench agent start <nombre> [--purpose]` genera la sesión (uuid) y la anota en
+  `ESPBENCH_STATE_DIR/agents.json`; imprime `export ESPBENCH_AGENT=… ESPBENCH_SESSION=… [ESPBENCH_PURPOSE=…]`. Con
+  `ESPBENCH_SESSION`, todo pedido lleva `X-Espbench-Session` (y el flash, `session`), y cada bench donde se usó queda
+  en `agents.json` (`hosts`). `agent ping` (heartbeat), `agent stop` (suelta todo en esos benches y en los del
+  discovery), `agents` (mis sesiones y sus placas), `release --agent <n> | --all` (el dueño suelta lo de sus agentes
+  en todos los benches), `pick --wait <D>` (la cola de bench-master, §12).
 - **Discovery** (sin host, o `host: "auto"`; `--bench <n>` lo fuerza aunque haya `ESPBENCH_HOST`): los benches de
   `client/benches.py` (§12). `ls` y `events --all` van a todos (cada placa con `bench`; un bench que no contesta va
   en `errors`, no frena al resto); un comando con `<dev>` busca la placa en todos (`benches.resolve`: device_key,
@@ -916,7 +951,28 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   `/api/version`, que dice `login`, `/api/whoami` y `/api/users`). El proxy reenvía `Authorization`,
   `X-Espbench-Agent` y el `?ticket=` del WebSocket tal cual: cada bench valida solo. El `BenchCache` lee los benches
   con el usuario `benchmaster` (rol `archiver`): `--users-key-file` (la clave, o `usuario:clave`) o
-  `ESPBENCH_MASTER_KEY`; en la sensibox, `$ESP_BASE/master.key`.
+  `ESPBENCH_MASTER_KEY`; en la sensibox, `$ESP_BASE/master.key`. El archiver lee con la misma credencial salvo
+  `--archive-auth-file` / `ESPBENCH_ARCHIVE_AUTH`.
+- **Reservas y sesiones** (F2): la página Reservas junta las sesiones de cada bench (`api/sessions` por el proxy,
+  cada 30 s) con las placas: por usuario, sus agentes con su sesión (vivo / sin señal hace N · se suelta en M,
+  "Mantener"), "Soltar todo" para el dueño (libera sus placas y las de sus agentes y termina sus sesiones), **Mis
+  placas** (lo mío y de mis agentes, con Renovar) y el traspaso de la nota al liberar. Con notificaciones prendidas,
+  `EBApp` avisa al dueño cuando un agente suyo queda sin señal y 5 min antes de que venza una reserva suya.
+
+### Cola de espera (`master/queue.py`; spec bench-v3 §7.5, D11)
+
+- En el master, en memoria: `POST /api/queue {filter: "chip:esp32-s3 conectividad:lte", ttl_s}` con el login del
+  master (principal = usuario + `X-Espbench-Agent`), `GET /api/queue` (con `position`), `GET /api/queue/{id}?wait=25`
+  (long-poll: vuelve apenas deja de esperar), `DELETE /api/queue/{id}` (el dueño o un admin; saca el hold).
+- Después de cada scan del `BenchCache`, `Queue.tick()`: a cada entrada que espera (FIFO) le busca una placa libre
+  que cumpla con el criterio de `espbench pick` (`espbench_lib.pick_order`) y le pone un **hold** de 5 min en el
+  bench (`POST /api/device/{tty}/hold`) con el usuario de rol `scheduler` (`--scheduler-key-file` /
+  `ESPBENCH_MASTER_SCHEDULER_KEY`; en la sensibox `$ESP_BASE/master-scheduler.key`). El master no reserva ni guarda
+  claves de usuarios. Estados: `waiting → held → claimed` (la reservó el que esperaba o su usuario) `| missed` (el
+  hold venció sin reclamar: la placa queda para el siguiente); `waiting → expired`.
+- El cliente la reclama con su propia clave: `espbench pick --wait <D>` (primero intenta un pick normal; sin placa
+  libre, se encola, espera por long-poll y hace `reserve` en ese bench; al vencer, sale de la cola con
+  `queue_timeout`). Reservas muestra la cola, con "Tomarla" sobre un hold propio.
 
 ### Archivo (`master/archive.py`, spec bench-v3 §6.6, §6.7 y §7.1)
 

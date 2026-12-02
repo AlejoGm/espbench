@@ -159,3 +159,16 @@ disco lleno de verdad.
 - [ ] bench-master en la sensibox con `$ESP_BASE/master.key` (clave de `benchmaster`, rol archiver): con un bench en
       `required` sigue viendo sus placas; su página pide login; el monitor de una placa por el proxy anda (log en
       vivo con ticket). `espbench users push` (con `ESPBENCH_MASTER`) llega a los benches y al master.
+
+## P7 — sesiones de agente y cola (spec bench-v3 F2 y D11)
+
+- [ ] `eval "$(espbench agent start prueba)"`, `espbench reserve <dev>`: `cat /opt/esp/locks/<tty>` termina en
+      `:<sesión>`; `/opt/esp/meta/sessions/<sesión>.json` existe (dueño `sfypi`, 666). Sin `agent ping` 15 min:
+      Reservas del master la muestra "sin señal" y (con notificaciones) avisa al dueño; "Mantener" la renueva. Sin
+      nada 20 min: el reaper suelta la placa (evento `release` `lease_expired`) y borra el archivo.
+- [ ] `espbench agent stop`: suelta la reserva en todos los benches donde se usó la sesión.
+- [ ] Flash con `deploy.py` (sin sesión): el lock queda `...:<exp>:<MAC>::flash` y vence a las 4 h; la consola del
+      dashboard de otro usuario sigue escribiendo (no bloquea); un replug no lo borra (`esp32_tmux.sh`).
+- [ ] Cola: con un usuario de rol `scheduler` y `$ESP_BASE/master-scheduler.key` en la sensibox, `espbench pick
+      --where chip=<algo ocupado> --wait 10m` espera; al liberar la placa (otro `release`), en un poll del master
+      queda `hold` a tu nombre y el CLI la reserva. Un hold que nadie reclama vence a los 5 min.
