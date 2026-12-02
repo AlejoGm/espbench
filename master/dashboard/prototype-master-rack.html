@@ -56,7 +56,7 @@
     .seg button.on { background: var(--ink); color: var(--page); }
     .bar .hint { color: var(--ink3); font-size: 12px; margin-left: auto; }
     /* racks */
-    .racks { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 16px; align-items: start; }
+    .racks { display: flex; flex-direction: column; gap: 16px; }
     .rack { background: var(--card); border-radius: 20px; padding: 14px; }
     .rack-h { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
     .rack-h .av { width: 34px; height: 34px; border-radius: 50%; background: var(--row); display: grid; place-items: center; font-size: 17px; }
@@ -66,7 +66,7 @@
     .chip.warn { color: var(--warn); }
     .icon { width: 28px; height: 28px; border-radius: 50%; border: none; background: var(--row); color: var(--ink2); display: grid; place-items: center; }
     .rows { display: flex; flex-direction: column; gap: 5px; }
-    .drawer { display: grid; grid-template-columns: 10px 128px minmax(60px, 1fr) 92px 108px; align-items: center; gap: 10px; padding: 7px 10px;
+    .drawer { display: grid; grid-template-columns: 10px 170px minmax(60px, 1fr) 120px 170px; align-items: center; gap: 14px; padding: 7px 12px;
               border-radius: 12px; background: var(--row); cursor: pointer; transition: transform .35s cubic-bezier(.3,1.6,.5,1), background .2s; }
     .drawer:hover { background: var(--row2); }
     .drawer.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
