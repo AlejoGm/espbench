@@ -3,404 +3,45 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Bench Master</title>
-    <script src="shared/theme.js"></script>
+    <title>Placas · Bench Master</title>
+    <script src="/shared/theme.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
-    <link rel="stylesheet" href="shared/style.css">
-    <script src="shared/espbench.js"></script>
-    <script src="shared/ui.js"></script>
-    <style>
-        main { max-width: 1680px; margin: 0 auto; padding: 22px 28px 48px; display: flex; flex-direction: column; gap: 20px; min-width: 0; }
-        .row1 { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 20px; }
-        .row1 > * { min-width: 0; }
-        .brow { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: var(--r-md); background: var(--row); flex-wrap: wrap; }
-        .brow.dim { opacity: .62; }
-        .brow .av { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; font-size: 18px; flex: none; background: var(--card); }
-        .brow .tx { min-width: 0; flex: 0 1 220px; }
-        .brow .t { font-weight: 700; display: flex; align-items: center; gap: 6px; }
-        .brow .s { color: var(--ink2); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .brow .mchips { flex: 1; display: flex; gap: 6px; flex-wrap: wrap; min-width: 0; }
-        .brow .mchip { height: 28px; font-size: 12px; }
-        .brow .end { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
-        .alerts-more { margin-top: 8px; border: none; background: none; color: var(--ink2); font-weight: 600; font-size: 13px; }
-        .alerts-more:hover { color: var(--ink); }
-        a.lrow:hover { border-color: var(--line2); }
-        .list { display: flex; flex-direction: column; gap: 10px; }
-        .lrow { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: var(--r-md); background: var(--row); width: 100%; border: 2px solid transparent; text-align: left; }
-        button.lrow:hover { border-color: var(--line2); }
-        .lrow.sel { border-color: var(--ink); }
-        .lrow .av { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 19px; flex: none; background: var(--card); color: var(--ink); }
-        .lrow .av.bad { background: var(--bad-bg); color: var(--bad); }
-        .lrow .av.warn { background: var(--warn-bg); color: var(--warn); }
-        .lrow .av.flash { background: var(--flash-bg); color: var(--flash); }
-        .lrow .av.off { color: var(--ink3); }
-        .lrow .t { font-weight: 700; }
-        .lrow .s { color: var(--ink2); font-size: 12.5px; }
-        .lrow .tx { min-width: 0; overflow: hidden; }
-        .lrow .tx .s, .lrow .tx .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .lrow .end { margin-left: auto; text-align: right; flex: none; }
-        .lrow.dim { opacity: .62; }
-        .notify { display: flex; align-items: center; gap: 10px; margin-top: 14px; padding: 12px 14px; border-radius: var(--r-md); border: 1px dashed var(--line2); color: var(--ink2); font-size: 13px; }
-        .notify .switch { margin-left: auto; }
-        .card .more { margin-left: auto; }
-
-        @media (max-width: 1100px) { .row1 { grid-template-columns: 1fr; } }
-        /* Celular: primero las placas; benches y alertas después */
-        @media (max-width: 760px) {
-            main { padding: 16px; }
-            .row1 { order: 3; }
-            .brow .mchips { flex-basis: 100%; order: 3; }
-        }
-    </style>
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/app.js"></script>
 </head>
 <body>
-<main aria-label="bench-master">
-        <header class="topbar">
-            <h1>Bench Master</h1>
-            <span class="when" id="when"></span>
-            <label class="search"><i class="ti ti-search" aria-hidden="true"></i>
-                <input id="search" type="search" placeholder="Buscar placa, SN, nota, @usuario o chip:esp32-s3" autocomplete="off"><kbd>/</kbd></label>
-            <button class="pill" id="rescan"><i class="ti ti-refresh" aria-hidden="true"></i>Buscar benches</button>
-            <button class="pill icon" data-theme-toggle aria-label="Cambiar tema"><i class="ti ti-moon"></i></button>
-        </header>
-
-        <section class="row1">
-            <article class="card">
-                <div class="card-h"><div><h2>Benches</h2><div class="sub">Encontrados por Tailscale y tu lista</div></div></div>
-                <div class="list" id="benches"></div>
-            </article>
-
-            <article class="card">
-                <div class="card-h"><div><h2>Alertas</h2><div class="sub">Las últimas 24 horas · click abre la placa en el evento</div></div></div>
-                <div class="list" id="alerts"></div>
-                <button class="alerts-more hidden" id="alerts-more"></button>
-                <div class="notify"><i class="ti ti-bell-ringing" aria-hidden="true"></i><span>Avisarme con una notificación del sistema</span>
-                    <button class="switch" id="notify" role="switch" aria-checked="false" aria-label="Notificaciones"></button></div>
-            </article>
-        </section>
-
-        <div class="section-h">
-            <h2>Placas</h2>
-            <div class="tabs" id="tabs"></div>
-            <label class="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar
-                <select id="group" aria-label="Agrupar las placas"></select></label>
-            <div class="seg" id="range" role="group" aria-label="Rango de las barras"><button data-h="24">24 h</button><button data-h="168">7 d</button></div>
-            <div class="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span><span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--test)"></i>Tests</span><span><i style="background:var(--warn)"></i>Reservada</span></div>
-        </div>
-        <section class="boards" id="boards"></section>
-        <div class="empty hidden" id="empty"><b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.</div>
+<!-- Placas: la grilla de todas las placas de todos los benches (inicio de la app de bench-master) -->
+<main class="app-main" aria-label="bench-master">
+    <header class="page-h">
+        <h1>Placas</h1>
+        <span class="when dim" id="when"></span>
+    </header>
+    <a class="alert-strip hidden" id="alert-strip" href="/alertas"></a>
+    <div id="boards-view"></div>
 </main>
 
 <script>
     var esc = EB.escapeHtml;
-    var benches = [], devices = [], extra = {}, filter = 'all', seenAlerts = null, showAllAlerts = false;
+    EBApp.start();
+    EBApp.boardsView(document.getElementById('boards-view'));
 
-    // Rango de las barras de las cards: 24 h o 7 d (lo mismo que en el bench). Se recuerda.
-    var RANGE_KEY = 'eb.range';
-    var hours = 24;
-    try { hours = localStorage.getItem(RANGE_KEY) === '168' ? 168 : 24; } catch (e) {}
-    function syncRange() {
-        document.querySelectorAll('#range button').forEach(function(b) { b.classList.toggle('on', +b.dataset.h === hours); });
-    }
-    syncRange();
-    document.getElementById('range').addEventListener('click', function(e) {
-        var b = e.target.closest('button[data-h]');
-        if (!b || +b.dataset.h === hours) return;
-        hours = +b.dataset.h;
-        try { localStorage.setItem(RANGE_KEY, String(hours)); } catch (e2) {}
-        syncRange();
-        loadExtra();
-    });
-    // extra[bench] = {health, activity, update, catalog}: lo que el master no pollea y se pide a cada bench por el proxy.
-    var catalog = null;   // unión de los catálogos de propiedades de los benches (EB.mergeCatalogs): colorea los chips
-
-    function getJson(url, opts) {
-        return fetch(url, opts).then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
-    }
-    function benchUrl(name, path) { return 'bench/' + encodeURIComponent(name) + '/' + path; }
-
-    // Ubicación del bench (/api/benches location: automática por IP o fijada a mano en el bench).
-    function locLabel(b) { var v = EB.locationView(b.location); return v ? v.label : null; }
-
-    // ── benches: una fila por bench (salud en chips, versión, Mantenimiento) ──
-
-    function renderBenches() {
-        document.getElementById('benches').innerHTML = benches.map(function(b) {
-            var ex = extra[b.name] || {}, n = b.device_count, u = ex.update, w = EB.wifiView(ex.wifi);
-            var sub = b.online ? [locLabel(b), n + (n === 1 ? ' placa' : ' placas'), 'v' + (b.version || '?')].filter(Boolean).join(' · ')
-                               : 'Sin respuesta desde ' + (EB.relTime(b.last_seen) || 'antes');
-            var chips = b.online ? EB.benchChips(ex.health).map(function(c) {
-                return '<span class="mchip ' + c.level + '" title="' + esc(c.label) + '"><i class="ti ti-' + c.icon + '" aria-hidden="true"></i><b>' +
-                       esc(c.value) + '</b></span>';
-            }).join('') + (w ? '<span class="mchip" title="' + esc(w.title) + '"><i class="ti ti-' + w.icon + '" aria-hidden="true"></i><b>' + esc(w.value) + '</b></span>' : '') +
-              (u && u.pin ? '<span class="mchip pin" title="Fijo en esta rama: el update automático no lo toca"><i class="ti ti-pin" aria-hidden="true"></i>' + esc(u.pin) + '</span>' : '') : '';
-            return '<div class="brow' + (b.online ? '' : ' dim') + '" data-bench="' + esc(b.name) + '">' +
-                '<div class="av"><i class="ti ti-' + (b.online ? 'server-2' : 'server-off') + '" aria-hidden="true"></i></div>' +
-                '<div class="tx"><div class="t">' + esc(b.name) + (b.online ? '' : ' <span class="status">Sin respuesta</span>') + '</div>' +
-                '<div class="s" title="' + esc(sub) + '">' + esc(sub) + '</div></div>' +
-                '<div class="mchips">' + chips + '</div>' +
-                '<div class="end"><a class="icon-btn" href="' + benchUrl(b.name, '') + '" title="Abrir el dashboard del bench"><i class="ti ti-layout-dashboard"></i></a>' +
-                (b.online ? '<button class="icon-btn" data-act="maint" title="Mantenimiento: actualizar el bench" aria-haspopup="menu"><i class="ti ti-tools"></i></button>' : '') +
-                '</div></div>';
-        }).join('') || '<div class="empty">Buscando benches…</div>';
-    }
-    document.getElementById('benches').addEventListener('click', function(e) {
-        var btn = e.target.closest('[data-act="maint"]'), row = e.target.closest('[data-bench]');
-        if (!btn || !row) return;
-        var b = benches.filter(function(x) { return x.name === row.dataset.bench; })[0];
-        if (!b) return;
-        EBUi.menu(btn, [{id: 'update', icon: 'download', label: 'Actualizar ' + b.name + '…', hint: 'Reinicia las sesiones de sus placas'}],
-                  function() { askUpdate(b); });
-    });
-
-    // ── alertas y notificaciones ──
-
-    var ALERT = {panic: ['bad', 'bolt', 'Panic en '], boot_loop: ['bad', 'repeat', 'Boot loop en '], flash: ['flash', 'upload', 'Flash en '],
-                 silent: ['warn', 'volume-off', 'Sin log: '], down: ['bad', 'server-off', 'No responde: '],
-                 tests: ['bad', 'flask', 'Tests fallaron en ']};
-
-    function collectAlerts() {
-        var out = [];
-        benches.forEach(function(b) {
-            if (!b.online) out.push({id: 'down:' + b.name, type: 'down', who: b.name, sub: 'bench', ts: b.last_seen, href: b.url});
-            var act = ((extra[b.name] || {}).activity || {}).devices || {};
-            Object.keys(act).forEach(function(tty) {
-                act[tty].recent.forEach(function(ev) {
-                    if (ev.type === 'boot_loop' && ev.detail.phase === 'end') return;
-                    var det = ev.type === 'panic' ? (ev.detail.reason || ev.detail.kind || '') : ev.type === 'flash' ? (ev.detail.user || '') : '';
-                    out.push({id: b.name + ':' + tty + ':' + ev.ts + ':' + ev.type, type: ev.type, who: act[tty].key, sub: [b.name, det].filter(Boolean).join(', '), ts: ev.ts,
-                              href: EB.eventHref(benchUrl(b.name, ''), tty, ev)});
-                });
-            });
-        });
-        devices.forEach(function(d) {
-            if (EB.silentFor(d) !== null) out.push({id: 'silent:' + d.bench + ':' + d.tty_name, type: 'silent', who: d.device_key || d.tty_name, sub: d.bench,
-                                                    ts: EB.isoLocal(d.last_log_epoch), href: EB.eventHref(benchUrl(d.bench, ''), d.tty_name)});
-            // Una corrida de tests terminada con fallas en las últimas 24 h (EB.testView: después no se muestra)
-            var tv = EB.testView(d.test);
-            if (tv && tv.status === 'done' && tv.failed) out.push({id: 'tests:' + d.bench + ':' + d.tty_name + ':' + d.test.run_id, type: 'tests',
-                                                                  who: d.device_key || d.tty_name, sub: [d.bench, tv.text].join(', '),
-                                                                  ts: EB.isoLocal(d.test.ended), href: EB.eventHref(benchUrl(d.bench, ''), d.tty_name)});
-        });
-        return out.sort(function(a, b) { return (b.ts || '').localeCompare(a.ts || ''); });
-    }
-
-    function renderAlerts() {
-        var alerts = collectAlerts();
-        var shown = showAllAlerts ? alerts : alerts.slice(0, 4);
-        document.getElementById('alerts').innerHTML = shown.map(function(a) {
-            var k = ALERT[a.type];
-            return '<a class="lrow" href="' + esc(a.href || '#') + '"><div class="av ' + k[0] + '"><i class="ti ti-' + k[1] + '" aria-hidden="true"></i></div>' +
-                '<div class="tx"><div class="t">' + esc(k[2] + a.who) + '</div><div class="s">' + esc(a.sub) + '</div></div>' +
-                '<div class="end"><div class="s">' + esc((EB.relTime(a.ts) || '').replace('hace ', '')) + '</div></div></a>';
-        }).join('') || '<div class="empty" style="padding:24px 8px">Nada que revisar.</div>';
-        var more = document.getElementById('alerts-more');
-        more.classList.toggle('hidden', alerts.length <= 4);
-        more.textContent = showAllAlerts ? 'Ver menos' : 'Ver todas (' + alerts.length + ')';
-        notifyNew(alerts);
-    }
-    document.getElementById('alerts-more').addEventListener('click', function() { showAllAlerts = !showAllAlerts; renderAlerts(); });
-
-    var notifyOn = false;
-    try { notifyOn = localStorage.getItem('eb.notify') === '1' && window.Notification && Notification.permission === 'granted'; } catch (e) {}
-    function syncNotify() { document.getElementById('notify').setAttribute('aria-checked', notifyOn ? 'true' : 'false'); }
-    document.getElementById('notify').addEventListener('click', function() {
-        if (notifyOn) { notifyOn = false; try { localStorage.setItem('eb.notify', '0'); } catch (e) {} syncNotify(); return; }
-        if (!window.Notification) { alert('Este navegador no tiene notificaciones.'); return; }
-        Notification.requestPermission().then(function(p) {
-            notifyOn = p === 'granted';
-            try { localStorage.setItem('eb.notify', notifyOn ? '1' : '0'); } catch (e) {}
-            syncNotify();
-            if (!notifyOn) alert('El navegador bloqueó las notificaciones de esta página.');
-        });
-    });
-    syncNotify();
-
-    // Avisa solo lo nuevo desde que se abrió la página (no los de antes) y nunca un flash: es normal.
-    function notifyNew(alerts) {
-        var ids = {};
-        alerts.forEach(function(a) { ids[a.id] = a; });
-        if (seenAlerts === null) { seenAlerts = ids; return; }
-        Object.keys(ids).forEach(function(id) {
-            var a = ids[id];
-            if (seenAlerts[id] || a.type === 'flash') return;
-            if (notifyOn) new Notification(ALERT[a.type][2] + a.who, {body: a.sub, tag: id});
-        });
-        seenAlerts = ids;
-    }
-
-    // ── placas ──
-
-    var TABS = [
-        ['all', 'Todas', function() { return true; }],
-        ['problems', 'Con problemas', function(d) { var c = EB.boardStatus(d).cls; return c === 'bad' || c === 'warn' || c === 'off'; }],
-        ['reserved', 'Reservadas', function(d) { var l = EB.lockInfo(d); return !!(l && l.reservation); }],
-        // estado no-tocar / roto (EB.avoided): sana pero no se elige. La pestaña aparece si hay alguna.
-        ['avoid', 'No tocar / rotas', function(d) { return EB.boardStatus(d, undefined, catalog).cls === 'avoid'; }]
-    ];
-
-    // Agrupar (EB.groupBoards): ?group= gana a la recordada en localStorage.
-    var GROUP_KEY = 'eb.group.master';
-    var groupBy = (function() {
-        var stored = null;
-        try { stored = localStorage.getItem(GROUP_KEY); } catch (e) {}
-        return EB.pickGroup(new URLSearchParams(location.search).get('group'), stored, true);
-    })();
-    document.getElementById('group').innerHTML = EB.groupOptions(true).map(function(o) {
-        return '<option value="' + o[0] + '"' + (o[0] === groupBy ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
-    }).join('');
-    document.getElementById('group').addEventListener('change', function() {
-        groupBy = this.value;
-        try { localStorage.setItem(GROUP_KEY, groupBy); } catch (e) {}
-        var u = new URL(location.href);
-        if (groupBy) u.searchParams.set('group', groupBy); else u.searchParams.delete('group');
-        history.replaceState(null, '', u.pathname + u.search + u.hash);
-        renderBoards();
-    });
-
-    function renderBoards() {
-        var q = document.getElementById('search').value;
-        var tab = TABS.filter(function(t) { return t[0] === filter; })[0];
-        document.getElementById('tabs').innerHTML = TABS.map(function(t) {
-            var n = devices.filter(t[2]).length;
-            if (t[0] === 'avoid' && !n && filter !== 'avoid') return '';
-            return '<button class="tab' + (t[0] === filter ? ' on' : '') + '" data-tab="' + t[0] + '">' + t[1] + '<b>' + n + '</b></button>';
-        }).join('');
-        // Texto libre (también la nota y los valores de las propiedades) y "cat:valor" (click en un chip).
-        var shown = devices.filter(function(d) {
-            var l = EB.lockInfo(d);
-            var text = [d.device_key, d.bench, d.bench_location, d.tty_name, d.sn, d.mac, d.hw_model, d.fw_project, d.fw_version, d.lock_user,
-                        d.note, d.note_by, EB.propsSearchText(d.props)].filter(Boolean).join(' ').toLowerCase();
-            return tab[2](d) && EB.searchMatch(q, text, d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
-        });
-        // Nota y propiedades en solo lectura: se editan en el dashboard de cada bench (su token y su catálogo).
-        // Agrupada: un encabezado por grupo; una placa con WiFi y LTE va en los dos. Por bench, la card no repite el bench.
-        document.getElementById('boards').innerHTML = EB.groupBoards(shown, groupBy, catalog).map(function(g) {
-            return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function(d) {
-                var act = (((extra[d.bench] || {}).activity || {}).devices || {})[d.tty_name];
-                var tty = encodeURIComponent(d.tty_name);
-                return EB.boardCardHtml(d, {buckets: act && act.buckets, totals: act && act.totals, acked: act && act.acked,
-                                            bench: d.bench, location: d.bench_location,
-                                            benchTag: groupBy !== 'bench', catalog: catalog,
-                                            href: benchUrl(d.bench, 'device.html?tty=' + tty), direct: d.bench_url + '/device.html?tty=' + tty,
-                                            // nota y propiedades se editan en el bench (solo lectura acá): link a su home con la placa filtrada
-                                            edit: d.bench_online !== false && d.mac ? benchUrl(d.bench, '?q=' + encodeURIComponent(d.device_key || d.mac)) : null});
-            }).join('');
-        }).join('');
-        document.getElementById('empty').classList.toggle('hidden', benches.length > 0);
-    }
-    document.getElementById('tabs').addEventListener('click', function(e) {
-        var t = e.target.closest('[data-tab]');
-        if (t) { filter = t.dataset.tab; renderBoards(); }
-    });
-    // La búsqueda va en ?q= (replaceState): "← Placas" del monitor (por el proxy) vuelve acá con el filtro puesto,
-    // y los chips del monitor llegan con ?q=cat:valor.
-    function syncQuery() {
-        var u = new URL(location.href), q = document.getElementById('search').value;
-        if (q) u.searchParams.set('q', q); else u.searchParams.delete('q');
-        history.replaceState(null, '', u.pathname + u.search + u.hash);
-    }
-    var q0 = new URLSearchParams(location.search).get('q');
-    if (q0) document.getElementById('search').value = q0;
-    document.getElementById('search').addEventListener('input', function() { syncQuery(); renderBoards(); });
-    document.addEventListener('keydown', function(e) {
-        var s = document.getElementById('search');
-        if (e.key === '/' && !/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) { e.preventDefault(); s.focus(); }
-        if (e.key === 'Escape' && document.activeElement === s) { s.value = ''; syncQuery(); renderBoards(); s.blur(); }
-    });
-    document.getElementById('boards').addEventListener('click', function(e) {
-        var chip = e.target.closest('.prop-chip');
-        if (chip) { document.getElementById('search').value = chip.dataset.filter; syncQuery(); renderBoards(); return; }
-        var card = e.target.closest('.board');
-        var act = e.target.closest('[data-act="copy"]');
-        if (!card || !act) return;
-        var d = devices.filter(function(x) { return x.tty_name === card.dataset.tty && x.bench === card.dataset.bench; })[0];
-        if (!d) return;
-        var opts = EB.copyOptions(d, d.bench, 'auto');
-        EBUi.menu(act, opts.map(function(o) {
-            return {id: o.id, label: o.label, hint: o.id === 'flash' ? o.text : '', icon: o.id === 'deploy' ? 'file-code' : o.id === 'flash' ? 'terminal-2' : 'tag'};
-        }), function(id) { EBUi.copy(opts.filter(function(o) { return o.id === id; })[0].text, act); });
-    });
-
-    // ── update de un bench (POST /api/update por el proxy) ──
-
-    function tokenKey(name) { return 'eb.apiToken:/bench/' + name + '/'; }   // la misma clave que auth.js del bench
-    function postUpdate(name, body, retried) {
-        var headers = {'Content-Type': 'application/json'}, token = '';
-        try { token = localStorage.getItem(tokenKey(name)) || ''; } catch (e) {}
-        if (token) headers.Authorization = 'Bearer ' + token;
-        return fetch(benchUrl(name, 'api/update'), {method: 'POST', headers: headers, body: JSON.stringify(body)}).then(function(r) {
-            if (r.status === 401 && !retried) {
-                var t = prompt('El bench ' + name + ' pide el token de la API:');
-                if (!t) return;
-                try { localStorage.setItem(tokenKey(name), t.trim()); } catch (e) {}
-                return postUpdate(name, body, true);
-            }
-            return r.json().then(function(d) {
-                if (r.ok) return loadExtra();
-                var msg = EB.errorText(d, r.status);
-                if (r.status === 409 && /ocupado/.test(msg) && confirm(msg + '\n\n¿Actualizar igual?')) return postUpdate(name, Object.assign({}, body, {force: true}), retried);
-                alert('Update de ' + name + ': ' + msg);
-            });
-        }).catch(function(e) { alert('Update de ' + name + ': ' + e); });
-    }
-    function askUpdate(b) {
-        var u = (extra[b.name] || {}).update || {};
-        var busy = EB.busyBoards(devices.filter(function(d) { return d.bench === b.name; }));
-        var html = '<div>Versión actual <b>' + esc(b.version || '?') + '</b>' + (u.pin ? ' · fijo en <b>' + esc(u.pin) + '</b>' : ' · sigue los releases') + '</div>' +
-                   '<label>Rama, tag o commit<input name="ref" placeholder="vacío = último release" autocomplete="off" value="' + esc(u.pin || '') + '"></label>' +
-                   '<div class="note">Con una ref queda fijo ahí. Vacío vuelve a seguir los releases.</div>' +
-                   (busy.length ? '<div class="warn-box"><b>Se reinician las sesiones de estas placas en uso:</b><ul>' +
-                                  busy.map(function(x) { return '<li><b>' + esc(x.name) + '</b>: ' + esc(x.why) + '</li>'; }).join('') + '</ul></div>'
-                                : '<div class="note">Ninguna placa en uso.</div>');
-        EBUi.modal({title: 'Actualizar ' + b.name, html: html,
-                    actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Actualizar', icon: 'download', primary: true}],
-                    onAction: function(id, m) {
-                        if (id !== 'go') return;
-                        var ref = m.body.querySelector('[name=ref]').value.trim();
-                        m.close();
-                        postUpdate(b.name, ref ? {ref: ref} : {});
-                    }});
-    }
-
-    // ── datos ──
-
-    function renderAll() { renderBenches(); renderAlerts(); renderBoards(); }
-
-    function refresh() {
-        return Promise.all([getJson('api/benches'), getJson('api/devices')]).then(function(res) {
-            benches = res[0].benches; devices = res[1];
-            renderAll();
-        }).catch(function(e) { console.error(e); });
-    }
-
-    // Salud, actividad y update de cada bench online: menos seguido que /api/devices.
-    function loadExtra() {
-        return Promise.all(benches.filter(function(b) { return b.online; }).map(function(b) {
-            var e = extra[b.name] = extra[b.name] || {};
-            return Promise.all([
-                getJson(benchUrl(b.name, 'api/bench/health')).then(function(x) { e.health = x; }, function() {}),
-                getJson(benchUrl(b.name, 'api/activity?hours=' + hours)).then(function(x) { e.activity = x; }, function() {}),
-                getJson(benchUrl(b.name, 'api/update')).then(function(x) { e.update = x; }, function() {}),
-                // WiFi del banco: solo se muestra (se prende y apaga en el dashboard del bench). Sin dongle o viejo: nada.
-                getJson(benchUrl(b.name, 'api/wifi')).then(function(x) { e.wifi = x; }, function() { delete e.wifi; }),
-                // Un bench viejo no tiene /api/properties: sin catálogo propio (no suma a la unión).
-                getJson(benchUrl(b.name, 'api/properties')).then(function(x) { e.catalog = x.categories || []; },
-                                                                function() { delete e.catalog; })
-            ]);
-        })).then(function() {
-            var cats = Object.keys(extra).sort().map(function(k) { return extra[k].catalog; }).filter(Boolean);
-            catalog = cats.length ? EB.mergeCatalogs(cats) : null;   // null: chips sin colorear, no "fuera del catálogo"
-            renderAll();
-        });
-    }
-
-    document.getElementById('rescan').addEventListener('click', function() {
-        var btn = this;
-        btn.disabled = true;
-        getJson('api/rescan', {method: 'POST'}).then(refresh).then(loadExtra).catch(function() {}).then(function() { btn.disabled = false; });
+    // Lo último que falló (sin flashes): un vistazo; la lista completa está en Alertas.
+    EBApp.on(function() {
+        var list = EBApp.alerts().filter(function(a) { return a.type !== 'flash'; });
+        var el = document.getElementById('alert-strip');
+        el.classList.toggle('hidden', !list.length);
+        if (!list.length) return;
+        var a = list[0], k = EB.ALERT_KINDS[a.type];
+        el.innerHTML = '<i class="ti ti-alert-triangle" aria-hidden="true"></i>' + list.length + (list.length === 1 ? ' alerta' : ' alertas') +
+            '<span class="last">' + esc(k[2] + a.who) + ' · ' + esc(EB.relTime(a.ts) || '') + '</span><span class="more">Ver todas</span>';
     });
 
     function tickClock() {
@@ -409,9 +50,6 @@
             d.toLocaleTimeString('es-AR', {hour: '2-digit', minute: '2-digit'});
     }
     tickClock(); setInterval(tickClock, 30000);
-    refresh().then(loadExtra);
-    setInterval(refresh, 5000);
-    setInterval(loadExtra, 30000);
 </script>
 </body>
 </html>

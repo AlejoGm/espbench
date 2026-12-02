@@ -13,6 +13,7 @@
     <script src="auth.js"></script>
     <script src="meta.js"></script>
     <script src="ui.js"></script>
+    <script src="bench.js"></script>
 </head>
 <body>
 <div class="page">
@@ -23,20 +24,8 @@
         <button class="pill icon" data-theme-toggle aria-label="Cambiar tema"><i class="ti ti-moon"></i></button>
     </header>
 
-    <section class="card bench-head">
-        <div class="bench-id">
-            <div class="av"><i class="ti ti-server-2" aria-hidden="true"></i></div>
-            <div><h2 id="bench-name">…</h2>
-                <div class="sub"><button class="bench-loc empty hidden" id="bench-loc"></button><span id="bench-sub"></span></div>
-                <div class="meta-editor" id="loc-editor"></div></div>
-        </div>
-        <div class="mchips" id="bench-chips"></div>
-        <div class="wifi-menu hidden" id="wifi-menu" role="dialog" aria-label="WiFi del banco"></div>
-        <div class="bench-acts">
-            <button class="pill sm" id="btn-maint" aria-haspopup="menu" title="Actualizar el bench, liberar espacio"><i class="ti ti-tools" aria-hidden="true"></i>Mantenimiento<i class="ti ti-chevron-down" aria-hidden="true"></i></button>
-            <span class="upd-state" id="upd-state"></span>
-        </div>
-    </section>
+    <!-- Cabecera del bench (bench.js: la misma que la página del bench en bench-master) -->
+    <section class="card bench-head" id="bench-head"></section>
 
     <div class="section-h">
         <h2>Placas</h2>
@@ -52,7 +41,7 @@
 
 <script>
     var esc = EB.escapeHtml;
-    var devices = [], activity = {}, filter = 'all', renaming = null, location_ = null, benchName = '', version = '';
+    var devices = [], activity = {}, filter = 'all', renaming = null, benchName = '', features = null;   // features: /api/version (EB.hasFeature)
 
     // Rango de las barras de las cards: 24 h o 7 d (/api/activity acepta hasta 168 h). Se recuerda.
     var RANGE_KEY = 'eb.range';
@@ -103,282 +92,15 @@
         return fetch(url).then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
     }
 
-    // ── cabecera del bench ──
-
-    function renderHealth(h) {
-        document.getElementById('bench-chips').innerHTML = EB.benchChips(h).map(function(c) {
-            return '<span class="mchip ' + c.level + '" title="' + esc(c.label) + '"><i class="ti ti-' + c.icon + '" aria-hidden="true"></i><b>' +
-                   esc(c.value) + '</b> ' + esc(c.label) + '</span>';
-        }).join('') + '<span id="wifi-slot"></span><span id="pin-chip"></span>';
-        renderPin();
-        renderWifi();
-    }
-
-    // ── WiFi del banco (api/wifi; sin dongle configurado no se muestra nada) ──
-    var wifi = null, wifiHours = 8, wifiBusy = false, wifiMode = 'menu';   // wifiMode: 'menu' o 'config' (el formulario)
-
-    function renderWifi() {
-        var slot = document.getElementById('wifi-slot');
-        if (slot) slot.innerHTML = EB.wifiChipHtml(wifi);
-        var menu = document.getElementById('wifi-menu');
-        if (!EB.wifiView(wifi)) { menu.classList.add('hidden'); return; }
-        // Con el formulario abierto no se re-renderiza: se perdería lo escrito.
-        if (!menu.classList.contains('hidden') && !wifiBusy && wifiMode === 'menu' && wifi.configured !== false)
-            menu.innerHTML = EB.wifiMenuHtml(wifi, wifiHours);
-    }
-
-    function loadWifi() {
-        return getJson('api/wifi').then(function(w) { wifi = w; renderWifi(); }, function() { wifi = null; renderWifi(); });
-    }
-
-    function wifiPost(body, path) {
-        return EBAuth.fetch(path || 'api/wifi', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
-            .then(function(r) { return r.json().then(function(d) { return [r.status, d]; }); });
-    }
-
-    function lockPair() {
-        var user = '', token = '';
-        try { user = localStorage.getItem('eb.lockUser') || ''; token = localStorage.getItem('eb.lockToken') || ''; } catch (e) {}
-        return {user: user || null, lock_user: user || null, lock_token: token || null};
-    }
-
-    // POST con la confirmación del 423 (placa reservada por otro) y el reintento con force.
-    function wifiSend(body, path) {
-        return wifiPost(body, path).then(function(res) {
-            if (res[0] !== 423) return res;
-            if (!confirm(EB.errorText(res[1], res[0]) + '\n\n¿Cambiar el WiFi igual?')) return null;
-            body.force = true;
-            return wifiPost(body, path);
-        });
-    }
-
-    function wifiSave(menu) {
-        var v = {ssid: menu.querySelector('[name=ssid]').value, password: menu.querySelector('[name=password]').value,
-                 channel: menu.querySelector('[name=channel]').value};
-        var errEl = menu.querySelector('[data-err]');
-        var err = EB.wifiConfigCheck(v, !!(wifi && wifi.configured));
-        if (err) { errEl.textContent = err; return; }
-        var body = Object.assign(lockPair(), {ssid: v.ssid, channel: +v.channel});
-        if (v.password) body.password = v.password;
-        wifiBusy = true;
-        errEl.textContent = 'Guardando…';
-        wifiSend(body, 'api/wifi/config').then(function(res) {
-            if (!res) { errEl.textContent = ''; return; }
-            if (res[0] >= 400) { errEl.textContent = EB.errorText(res[1], res[0]); return; }
-            wifi = res[1];
-            wifiMode = 'menu';
-            menu.innerHTML = EB.wifiMenuHtml(wifi, wifiHours);
-            if (wifi.warning) alert(wifi.warning);
-        }).catch(function() { errEl.textContent = 'Error de conexión'; })
-          .then(function() { wifiBusy = false; renderWifi(); });
-    }
-
-    function wifiAct(action, hours) {
-        var body = lockPair();
-        if (action === 'on') body.for_s = hours * 3600;
-        body.action = action;
-        wifiBusy = true;
-        wifiSend(body).then(function(res) {
-            if (!res) return;
-            if (res[0] >= 400) { alert('No se pudo cambiar el WiFi: ' + EB.errorText(res[1], res[0])); return; }
-            wifi = res[1];
-        }).catch(function() { alert('No se pudo cambiar el WiFi: error de conexión'); })
-          .then(function() { wifiBusy = false; renderWifi(); });
-    }
-
-    var wifiDegradeMac = null;
-
-    function wifiDegradeSave(menu) {
-        var q = function (n) { return menu.querySelector('[name=' + n + ']').value; };
-        var v = {delay_ms: q('delay_ms'), jitter_ms: q('jitter_ms'), loss_pct: q('loss_pct'), rate_kbit: q('rate_kbit')};
-        var errEl = menu.querySelector('[data-err]');
-        var err = EB.wifiDegradeCheck(v);
-        if (err) { errEl.textContent = err; return; }
-        var body = Object.assign(lockPair(), {action: 'set', mac: wifiDegradeMac, for_s: +q('for_min') * 60,
-            delay_ms: +v.delay_ms || 0, jitter_ms: +v.jitter_ms || 0, loss_pct: +v.loss_pct || 0, rate_kbit: +v.rate_kbit || 0});
-        wifiBusy = true;
-        errEl.textContent = 'Aplicando…';
-        wifiSend(body, 'api/wifi/degrade').then(function(res) {
-            if (!res) { errEl.textContent = ''; return; }
-            if (res[0] >= 400) { errEl.textContent = EB.errorText(res[1], res[0]); return; }
-            wifi = res[1];
-            wifiMode = 'menu';
-            menu.innerHTML = EB.wifiMenuHtml(wifi, wifiHours);
-        }).catch(function() { errEl.textContent = 'Error de conexión'; })
-          .then(function() { wifiBusy = false; renderWifi(); });
-    }
-
-    function wifiUndegrade(mac) {
-        wifiBusy = true;
-        wifiSend(Object.assign(lockPair(), {action: 'clear', mac: mac}), 'api/wifi/degrade').then(function(res) {
-            if (!res) return;
-            if (res[0] >= 400) { alert('No se pudo quitar la degradación: ' + EB.errorText(res[1], res[0])); return; }
-            wifi = res[1];
-        }).catch(function() { alert('No se pudo quitar la degradación: error de conexión'); })
-          .then(function() { wifiBusy = false; renderWifi(); });
-    }
-
-    document.getElementById('bench-chips').addEventListener('click', function(e) {
-        if (!e.target.closest('#wifi-chip')) return;
-        var menu = document.getElementById('wifi-menu');
-        var open = menu.classList.toggle('hidden') === false;
-        if (open) {
-            wifiHours = 8;
-            wifiMode = wifi && wifi.configured === false ? 'config' : 'menu';
-            menu.innerHTML = EB.wifiMenuHtml(wifi, wifiHours, null, wifiMode);
-            if (wifiMode === 'menu') loadWifi();
+    // ── cabecera del bench (bench.js): ubicación, salud, WiFi del banco, Mantenimiento ──
+    var bench = EBBench.mount(document.getElementById('bench-head'), {
+        devices: function() { return devices; },
+        onVersion: function(v) {
+            benchName = v.name || '';
+            document.title = (v.name || 'espbench') + ' · espbench';
+            features = v;
         }
     });
-    document.getElementById('wifi-menu').addEventListener('click', function(e) {
-        // Los botones redibujan el menú: el que se tocó queda fuera de la página y el "click afuera" de
-        // abajo lo tomaría como afuera y cerraría el menú. Un click adentro no sigue de largo.
-        e.stopPropagation();
-        var b = e.target.closest('button');
-        if (!b || wifiBusy) return;
-        if (b.dataset.pick) { wifiHours = +b.dataset.pick; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours); return; }
-        if (b.dataset.cfg) { wifiMode = 'config'; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours, null, 'config'); return; }
-        if (b.dataset.degrade) { wifiMode = 'degrade'; wifiDegradeMac = b.dataset.degrade; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours, null, 'degrade', wifiDegradeMac); return; }
-        if (b.dataset.apply) { wifiDegradeSave(this); return; }
-        if (b.dataset.undegrade) { wifiUndegrade(b.dataset.undegrade); return; }
-        if (b.dataset.cancel) { wifiMode = 'menu'; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours); return; }
-        if (b.dataset.save) { wifiSave(this); return; }
-        if (b.dataset.act) wifiAct(b.dataset.act, +(b.dataset.hours || wifiHours));
-    });
-    document.addEventListener('click', function(e) {
-        if (!e.target.closest('#wifi-menu') && !e.target.closest('#wifi-chip')) { document.getElementById('wifi-menu').classList.add('hidden'); wifiMode = 'menu'; }
-    });
-    document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape') { document.getElementById('wifi-menu').classList.add('hidden'); wifiMode = 'menu'; }
-    });
-
-    var update = null;
-    function renderPin() {
-        var el = document.getElementById('pin-chip');
-        if (el) el.outerHTML = update && update.pin ? '<span class="mchip pin" id="pin-chip" title="Fijo en esta rama: el update automático no lo toca"><i class="ti ti-pin" aria-hidden="true"></i>' + esc(update.pin) + '</span>'
-                                                  : '<span id="pin-chip"></span>';
-        var st = update && update.status, s = document.getElementById('upd-state');
-        s.className = 'upd-state';
-        if (!st) { s.textContent = ''; return; }
-        if (st.state === 'running') s.textContent = 'Actualizando…';
-        else if (st.state === 'rolled_back' || st.state === 'failed') { s.textContent = st.state === 'failed' ? 'El último update falló' : 'El último update volvió atrás'; s.className += ' bad'; s.title = st.message || ''; }
-        else if (st.warning) { s.textContent = 'Update con avisos'; s.className += ' bad'; s.title = st.warning; }
-        else s.textContent = '';
-    }
-
-    function loadBench() {
-        getJson('api/version').then(function(v) {
-            benchName = v.name || '';
-            version = v.version || '';
-            document.getElementById('bench-name').textContent = v.name || 'bench';
-            document.getElementById('bench-sub').textContent = 'Versión ' + v.version;
-            document.title = (v.name || 'espbench') + ' · espbench';
-            // Bench sin `location` en /api/version (anterior a 0.41): sin el botón.
-            if ('location' in v && !EBMeta.editing()) renderLocation(v.location);
-        }).catch(function() {});
-        getJson('api/bench/health').then(renderHealth).catch(function() {});
-        getJson('api/update').then(function(u) { update = u; renderPin(); }).catch(function() {});
-        loadWifi();
-    }
-
-    // Ubicación del bench (automática por IP, o fijada a mano): el ícono dice cuál; click → override manual.
-    function renderLocation(loc) {
-        location_ = loc || null;
-        var v = EB.locationView(location_), b = document.getElementById('bench-loc');
-        b.classList.remove('hidden');
-        b.classList.toggle('empty', !v);
-        b.classList.toggle('stale', !!(v && v.stale));
-        b.title = v ? v.title + (v.source === 'manual' ? '\nClick: cambiarla o volver a la automática' : '\nClick: fijarla a mano') : 'Sin ubicación (geolocalización desactivada o sin red): agregar una';
-        b.innerHTML = v ? '<i class="ti ti-' + v.icon + '" aria-hidden="true"></i>' + esc(v.label) +
-                          '<span class="loc-src">' + (v.source === 'manual' ? 'manual' : 'auto') + '</span><i class="ti ti-pencil loc-ed" aria-hidden="true"></i>'
-                        : '<i class="ti ti-plus" aria-hidden="true"></i>ubicación';
-    }
-    document.getElementById('bench-loc').addEventListener('click', function() {
-        if (EBMeta.editing()) return;
-        var host = document.getElementById('loc-editor'), btn = this;
-        btn.classList.add('hidden');
-        EBMeta.locationEditor(host, location_, function(changed, loc) {
-            host.innerHTML = '';
-            renderLocation(changed ? loc : location_);
-        });
-    });
-
-    // ── Mantenimiento: actualizar y liberar espacio (acciones raras y que interrumpen: van en un menú) ──
-    document.getElementById('btn-maint').addEventListener('click', function() {
-        EBUi.menu(this, [
-            {id: 'update', icon: 'download', label: 'Actualizar el bench…', hint: 'Reinicia las sesiones de las placas'},
-            {id: 'cleanup', icon: 'eraser', label: 'Liberar espacio…', hint: 'Sesiones de log y flasheos viejos'}
-        ], function(id) { if (id === 'update') askUpdate(); else askCleanup(); });
-    });
-
-    function askUpdate() {
-        var busy = EB.busyBoards(devices);
-        var html = '<div>Versión actual <b>' + esc(version || '?') + '</b>' +
-                   (update && update.pin ? ' · fijo en <b>' + esc(update.pin) + '</b>' : ' · sigue los releases') + '</div>' +
-                   '<label>Rama, tag o commit<input name="ref" placeholder="vacío = último release" autocomplete="off" value="' +
-                   esc((update && update.pin) || '') + '"></label>' +
-                   '<div class="note">Con una ref queda fijo ahí. Vacío vuelve a seguir los releases.</div>' +
-                   (busy.length ? '<div class="warn-box"><b>Se reinician las sesiones de estas placas en uso:</b><ul>' +
-                                  busy.map(function(x) { return '<li><b>' + esc(x.name) + '</b>: ' + esc(x.why) + '</li>'; }).join('') +
-                                  '</ul></div>' : '<div class="note">Ninguna placa en uso.</div>');
-        EBUi.modal({title: 'Actualizar el bench', html: html,
-                    actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Actualizar', icon: 'download', primary: true}],
-                    onAction: function(id, m) {
-                        if (id !== 'go') return;
-                        var ref = m.body.querySelector('[name=ref]').value.trim();
-                        m.busy(true);
-                        EBAuth.fetch('api/update', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                                    body: JSON.stringify(ref ? {ref: ref} : {})})
-                            .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); }); })
-                            .then(function() { m.close(); document.getElementById('upd-state').textContent = 'Actualizando…'; })
-                            .catch(function(e) { m.busy(false); m.error('No se pudo actualizar: ' + e.message); });
-                        return false;
-                    }});
-    }
-
-    // Liberar espacio (cleanup.py): días → vista previa (GET) → borrar (POST). La sesión en curso y el último
-    // flasheo de cada placa quedan siempre.
-    function askCleanup() {
-        var plan = null;
-        var html = '<label>Borrar lo que tenga más de (días)<input name="days" type="number" min="1" value="14"></label>' +
-                   '<div class="note">La sesión en curso y el último flasheo de cada placa quedan siempre.</div>' +
-                   '<div data-preview></div>';
-        var m = EBUi.modal({title: 'Liberar espacio', html: html,
-            actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'preview', label: 'Ver qué se borra', primary: true},
-                      {id: 'go', label: 'Borrar', icon: 'trash', danger: true}],
-            onAction: function(id, m) {
-                var days = parseInt(m.body.querySelector('[name=days]').value, 10);
-                if (id === 'preview') {
-                    if (!(days >= 1)) { m.error('Tiene que ser un número de días, 1 o más.'); return false; }
-                    m.error('');
-                    getJson('api/bench/cleanup?days=' + days).then(function(p) {
-                        plan = p.sessions.count || p.jobs.count ? {days: days} : null;
-                        m.body.querySelector('[data-preview]').innerHTML = plan
-                            ? '<div class="warn-box">Se borran, de más de ' + days + ' días:<ul><li>' + p.sessions.count + ' sesiones de log (' +
-                              esc(EB.fmtBytes(p.sessions.bytes)) + ')</li><li>' + p.jobs.count + ' flasheos (' + esc(EB.fmtBytes(p.jobs.bytes)) +
-                              ')</li></ul>Total <b>' + esc(EB.fmtBytes(p.total_bytes)) + '</b>. No se puede deshacer.</div>'
-                            : '<div class="note">Nada para borrar de más de ' + days + ' días.</div>';
-                        m.box.querySelector('[data-id=go]').disabled = !plan;
-                    }, function(e) { m.error('No se pudo calcular: ' + e.message); });
-                    return false;
-                }
-                if (id !== 'go' || !plan) return id === 'go' ? false : undefined;
-                m.busy(true);
-                EBAuth.fetch('api/bench/cleanup', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                                   body: JSON.stringify({days: plan.days})})
-                    .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); return d; }); })
-                    .then(function(d) {
-                        m.body.innerHTML = '<div>Liberados <b>' + esc(EB.fmtBytes(d.freed_bytes)) + '</b> (' + d.sessions.count + ' sesiones, ' +
-                                           d.jobs.count + ' flasheos).</div>' +
-                                           (d.errors && d.errors.length ? '<div class="warn-box">' + d.errors.length + ' no se pudieron borrar: ' +
-                                                                          esc(d.errors[0].error) + '</div>' : '');
-                        m.box.querySelector('.ui-modal-acts').innerHTML = '<button class="pill" data-id="cancel">Cerrar</button>';
-                        getJson('api/bench/health').then(renderHealth).catch(function() {});
-                    })
-                    .catch(function(e) { m.busy(false); m.error('No se pudo liberar espacio: ' + e.message); });
-                return false;
-            }});
-        m.box.querySelector('[data-id=go]').disabled = true;
-    }
 
     // ── placas ──
 
@@ -409,7 +131,7 @@
             return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function(d) {
                 var a = activity[d.tty_name];
                 // bench viejo (sin /api/properties): sin botones de nota ni propiedades
-                var meta = EB.metaSupported(d, EBMeta.catalogStatus()) !== false;
+                var meta = EB.metaSupported(d, EBMeta.catalogStatus(), features) !== false;
                 return EB.boardCardHtml(d, {buckets: a && a.buckets, totals: a && a.totals, acked: a && a.acked,
                                             rename: true, meta: meta, catalog: catalog});
             }).join('');
@@ -501,10 +223,9 @@
     // ?q=chip:esp32-s3 (los chips de device.html llevan acá con el filtro puesto)
     var q0 = new URLSearchParams(location.search).get('q');
     if (q0) document.getElementById('search').value = q0;
-    loadBench(); EBMeta.loadCatalog().then(loadDevices); loadActivity();
+    EBMeta.loadCatalog().then(loadDevices); loadActivity();
     setInterval(loadDevices, 5000);
     setInterval(loadActivity, 30000);
-    setInterval(loadBench, 15000);
 </script>
 </body>
 </html>

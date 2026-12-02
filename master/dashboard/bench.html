@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bench · Bench Master</title>
+    <!-- El master agrega <base href="/bench/<n>/">: lo relativo (api/...) va a este bench por el proxy -->
+    <script src="/shared/theme.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/shared/bench.js"></script>
+    <script src="/app.js"></script>
+</head>
+<body>
+<!-- Un bench: cabecera (bench.js, la misma que el dashboard de la Pi) y pestañas Resumen, Placas, WiFi, Propiedades,
+     Mantenimiento. Todo lo que se configuraba en la Pi se hace acá. -->
+<main class="app-main">
+    <header class="page-h" id="crumbs"></header>
+    <div class="banner hidden" id="banner"></div>
+    <section class="card bench-head" id="bench-head"></section>
+    <div class="tabs bench-tabs" id="btabs" role="tablist"></div>
+
+    <section data-tab="resumen" class="grid2">
+        <article class="card"><div class="card-h"><div><h2>Estado</h2><div class="sub">Lo que dice el bench de sí mismo</div></div></div>
+            <dl class="kv" id="sum-state"></dl></article>
+        <article class="card"><div class="card-h"><div><h2>Placas</h2><div class="sub">Ahora</div></div></div>
+            <div class="counts" id="sum-boards"></div></article>
+    </section>
+
+    <section data-tab="placas"><div id="boards-view"></div></section>
+
+    <section data-tab="wifi">
+        <article class="card"><div class="card-h"><div><h2>WiFi del banco</h2>
+            <div class="sub">La red que levanta el dongle USB del bench para las placas (se apaga sola al vencer)</div></div></div>
+            <div id="wifi-panel"></div></article>
+    </section>
+
+    <section data-tab="propiedades">
+        <article class="card"><div class="card-h"><div><h2>Propiedades</h2>
+            <div class="sub">El catálogo de este bench: los valores que se le pueden poner a sus placas. Un valor en uso no se borra.</div></div></div>
+            <div id="props"></div></article>
+    </section>
+
+    <section data-tab="mantenimiento" class="grid2">
+        <article class="card"><div class="card-h"><div><h2>Actualizar</h2><div class="sub">Reinicia las sesiones de las placas</div></div></div>
+            <dl class="kv" id="mt-version"></dl>
+            <div class="acts" style="margin-top:16px"><button class="pill sm" id="mt-update"><i class="ti ti-download" aria-hidden="true"></i>Actualizar el bench…</button></div></article>
+        <article class="card"><div class="card-h"><div><h2>Liberar espacio</h2><div class="sub">Sesiones de log y flasheos viejos</div></div></div>
+            <dl class="kv" id="mt-disk"></dl>
+            <div class="acts" style="margin-top:16px"><button class="pill sm" id="mt-cleanup"><i class="ti ti-eraser" aria-hidden="true"></i>Liberar espacio…</button></div></article>
+    </section>
+</main>
+
+<script>
+    var esc = EB.escapeHtml;
+    var route = EBNav.route(location.pathname) || {};
+    var name = route.bench || '';
+    var tab = EBNav.benchTab(location.search);
+    document.title = name + ' · Bench Master';
+    document.getElementById('crumbs').innerHTML = EBNav.crumbsHtml(EBNav.crumbs(route));
+
+    EBApp.start();
+    function devices() { return EBApp.state.devices.filter(function(d) { return d.bench === name; }); }
+    var bench = EBBench.mount(document.getElementById('bench-head'), {devices: devices});
+
+    // ── pestañas (?tab=) ──
+    function renderTabs() {
+        document.getElementById('btabs').innerHTML = EBNav.BENCH_TABS.map(function(t) {
+            return '<button class="tab' + (t[0] === tab ? ' on' : '') + '" role="tab" data-tab="' + t[0] + '"><i class="ti ti-' + t[2] + '" aria-hidden="true"></i>' + t[1] + '</button>';
+        }).join('');
+        document.querySelectorAll('main > section[data-tab]').forEach(function(s) { s.classList.toggle('hidden', s.dataset.tab !== tab); });
+    }
+    document.getElementById('btabs').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-tab]');
+        if (!b || b.dataset.tab === tab) return;
+        tab = b.dataset.tab;
+        var u = new URL(location.href);
+        if (tab === 'resumen') u.searchParams.delete('tab'); else u.searchParams.set('tab', tab);
+        history.replaceState(null, '', u.pathname + u.search);
+        renderTabs();
+        if (tab === 'propiedades') loadProps();
+    });
+    renderTabs();
+
+    // ── Placas: la grilla del master, solo las de este bench (edita nota, propiedades y ACK acá) ──
+    EBApp.boardsView(document.getElementById('boards-view'), {bench: name});
+
+    // ── WiFi: el mismo menú de la cabecera, como panel ──
+    bench.wifiPanel(document.getElementById('wifi-panel'));
+
+    // ── Resumen y Mantenimiento ──
+    function kv(rows) {
+        return rows.filter(function(r) { return r[1] !== null && r[1] !== undefined && r[1] !== ''; })
+                   .map(function(r) { return '<dt>' + esc(r[0]) + '</dt><dd>' + r[1] + '</dd>'; }).join('');
+    }
+
+    function render() {
+        var b = EBApp.bench(name), v = bench.version(), u = bench.update(), h = bench.health();
+        var banner = document.getElementById('banner');
+        var unknown = EBApp.state.loaded && !b;
+        banner.className = 'banner bad' + (unknown || (b && !b.online) ? '' : ' hidden');
+        banner.textContent = unknown ? 'No conozco el bench "' + name + '": no apareció por Tailscale ni en la lista de benches.'
+                           : b && !b.online ? 'El bench no responde desde ' + (EB.relTime(b.last_seen) || 'que arrancó el master') +
+                                              '. Las placas son lo último que se vio.' : '';
+        var upd = bench.updText();
+        var feats = v && v.features ? v.features.join(', ') : (v ? 'no lo dice (bench anterior a features)' : null);
+        document.getElementById('sum-state').innerHTML = kv([
+            ['Estado', b ? (b.online ? '<span class="status ok">En línea</span>' : '<span class="status bad">Sin respuesta</span>') : '…'],
+            ['Versión', v ? esc(v.version) : b ? esc(b.version || '?') : null],
+            ['Update', u ? (u.pin ? 'fijo en <b>' + esc(u.pin) + '</b>' : 'sigue los releases') + (upd ? ' · <span class="' + (upd.bad ? 'fail-mark' : '') + '">' + esc(upd.text) + '</span>' : '') : null],
+            ['Dirección', b ? '<a href="' + esc(b.url + '/') + '" title="Dashboard de respaldo en la Pi">' + esc(b.address + ':' + b.port) + ' <i class="ti ti-external-link"></i></a>' : null],
+            ['Visto', b && b.last_seen ? esc(EB.relTime(b.last_seen) || b.last_seen) : null],
+            ['Token de la API', v ? (v.auth ? 'sí (las escrituras lo piden)' : 'no') : null],
+            ['Soporta', feats ? esc(feats) : null]
+        ]);
+        var ds = devices(), cat = EBApp.extra(name).catalog || null;
+        var n = function(fn) { return ds.filter(fn).length; };
+        var counts = [
+            [ds.length, 'Placas', ''],
+            [n(function(d) { return EB.boardStatus(d, undefined, cat).cls === 'ok'; }), 'En línea', ''],
+            [n(function(d) { return EB.boardFree(d, cat); }), 'Libres', ''],
+            [n(function(d) { var l = EB.lockInfo(d); return !!(l && l.reservation); }), 'Reservadas', ''],
+            [n(function(d) { var c = EB.boardStatus(d).cls; return c === 'bad' || c === 'warn' || c === 'off'; }), 'Con problemas', '']
+        ];
+        document.getElementById('sum-boards').innerHTML = counts.map(function(c) {
+            return '<a href="' + esc(EBNav.benchHref(name, 'placas')) + '"><b>' + c[0] + '</b><span>' + c[1] + '</span></a>';
+        }).join('');
+
+        document.getElementById('mt-version').innerHTML = kv([
+            ['Versión', v ? esc(v.version) : null],
+            ['Rama', u ? (u.pin ? '<span class="mchip pin"><i class="ti ti-pin"></i>' + esc(u.pin) + '</span>' : 'sigue los releases (update automático al boot y a las 04:00)') : null],
+            ['Último update', upd ? '<span class="' + (upd.bad ? 'fail-mark' : '') + '" title="' + esc(upd.title || '') + '">' + esc(upd.text) + '</span>' : u ? 'sin novedades' : null],
+            ['Placas en uso', esc(EB.busyBoards(ds).map(function(x) { return x.name + ' (' + x.why + ')'; }).join(', ') || 'ninguna')]
+        ]);
+        var disk = EB.benchChips(h).filter(function(c) { return /disco/i.test(c.label) || c.icon === 'database'; })[0];
+        document.getElementById('mt-disk').innerHTML = kv([['Disco', disk ? '<span class="mchip ' + disk.level + '"><b>' + esc(disk.value) + '</b> ' + esc(disk.label) + '</span>' : h ? 'sin dato' : null]]);
+        var has = function(f) { return EB.hasFeature(v, f) !== false; };
+        document.getElementById('mt-update').disabled = !(b && b.online) || !has('update');
+        document.getElementById('mt-cleanup').disabled = !(b && b.online) || !has('cleanup');
+    }
+    EBApp.on(render);
+    bench.on(render);
+    document.getElementById('mt-update').addEventListener('click', function() { bench.askUpdate(); });
+    document.getElementById('mt-cleanup').addEventListener('click', function() { bench.askCleanup(); });
+
+    // ── Propiedades: el catálogo del bench (agregar y borrar valores) ──
+    function loadProps(force) {
+        if (EB.hasFeature(bench.version(), 'props') === false) {
+            document.getElementById('props').innerHTML = '<div class="empty">Este bench no tiene propiedades: actualizalo.</div>';
+            return Promise.resolve();
+        }
+        return EBMeta.loadCatalog(force).then(renderProps);
+    }
+
+    function renderProps() {
+        var host = document.getElementById('props'), cats = EBMeta.catalog();
+        if (host.querySelector('.padd input:focus')) return;      // escribiendo un valor nuevo
+        if (!cats) {
+            host.innerHTML = '<div class="empty">' + (EBMeta.catalogStatus() === 404 ? 'Este bench no tiene propiedades: actualizalo.' : 'No se pudo leer el catálogo.') + '</div>';
+            return;
+        }
+        var ds = devices();
+        host.innerHTML = cats.map(function(c) {
+            return '<div class="pcat" data-cat="' + esc(c.id) + '"><div class="pcat-h">' + esc(c.label) +
+                '<small>' + (c.multi ? 'varios valores por placa' : 'un valor por placa') + '</small></div><div class="pvals">' +
+                c.values.map(function(v) {
+                    var users = ds.filter(function(d) { return EB.propValues((d.props || {})[c.id]).indexOf(v.id) >= 0; });
+                    var title = v.id + (v.desc ? ' · ' + v.desc : '') + (v.exclude_pick ? ' · pick no la elige' : '');
+                    return '<span class="pval' + (v.warn ? ' warn' : '') + '" title="' + esc(title) + '">' + esc(v.label || v.id) +
+                        (users.length ? '<span class="n">' + users.length + '</span>' : '') +
+                        '<button data-del="' + esc(v.id) + '"' + (users.length ? ' disabled title="Lo usan: ' + esc(users.map(function(d) { return d.device_key || d.tty_name; }).join(', ')) + '"'
+                                                                              : ' title="Borrar ' + esc(v.id) + '"') +
+                        ' aria-label="Borrar ' + esc(v.id) + '"><i class="ti ti-x"></i></button></span>';
+                }).join('') +
+                '<form class="padd"><input type="text" name="v" placeholder="+ valor (ej. nb-iot)" maxlength="24" aria-label="Valor nuevo en ' + esc(c.label) + '">' +
+                (c.id === 'estado' ? '<label class="prop-opt prop-warn" title="Advertencia: pick y ls --free no eligen una placa con este estado"><input type="checkbox" name="w"> advertencia</label>' : '') +
+                '<button class="pill sm">Agregar</button><span class="err"></span></form>' +
+                '</div></div>';
+        }).join('');
+    }
+
+    function catSend(method, url, body) {
+        return EBAuth.fetch(url, {method: method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined})
+            .then(function(r) { return r.json().catch(function() { return null; }).then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); return d; }); });
+    }
+    document.getElementById('props').addEventListener('submit', function(e) {
+        e.preventDefault();
+        var f = e.target, cat = f.closest('[data-cat]').dataset.cat, err = f.querySelector('.err');
+        var label = f.v.value.trim(), id = EB.propValueId(label);
+        if (!id) { err.textContent = 'minúsculas, números, . _ - (hasta 24)'; return; }
+        var warn = !!(f.w && f.w.checked);
+        err.textContent = '';
+        catSend('POST', 'api/properties/' + encodeURIComponent(cat) + '/values', {id: id, label: label, warn: warn, exclude_pick: warn})
+            .then(function() { f.v.blur(); return loadProps(true); })
+            .catch(function(ex) { err.textContent = ex.message; });
+    });
+    document.getElementById('props').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-del]');
+        if (!b || b.disabled) return;
+        var cat = b.closest('[data-cat]').dataset.cat, val = b.dataset.del;
+        EBUi.modal({title: 'Borrar ' + cat + '=' + val, html: 'Sale del catálogo de <b>' + esc(name) + '</b>. Ninguna placa lo usa.',
+                    actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Borrar', icon: 'trash', danger: true}],
+                    onAction: function(id, m) {
+                        if (id !== 'go') return;
+                        m.busy(true);
+                        catSend('DELETE', 'api/properties/' + encodeURIComponent(cat) + '/values/' + encodeURIComponent(val))
+                            .then(function() { m.close(); return loadProps(true); })
+                            .catch(function(ex) { m.busy(false); m.error(ex.message); });
+                        return false;
+                    }});
+    });
+    if (tab === 'propiedades') loadProps();
+    EBApp.on(function() { if (tab === 'propiedades' && EBMeta.catalog()) renderProps(); });
+</script>
+</body>
+</html>
