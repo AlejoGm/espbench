@@ -937,3 +937,41 @@ def test_user_on_bench_without_users_uses_the_derived_pair(bench, board, tmp_pat
     assert locks.read("ttyUSB0").token == lib.derived_lock_token("alejo", "k3y")
     c.release(b)
     assert locks.read("ttyUSB0") is None
+
+
+# ---------- F2: sesión de agente (spec bench-v3 §5) ----------
+
+def session_client(bench, tmp_path, user, key, agent, session, state="state"):
+    env = {"ESPBENCH_USER": user, "ESPBENCH_KEY": key, "ESPBENCH_AGENT": agent, "ESPBENCH_SESSION": session,
+           "ESPBENCH_PURPOSE": "OTA del PR 123"}
+    config = lib.Config.load(host=bench.host, env=env, cwd=tmp_path, user_config=tmp_path / "no-config.json")
+    return lib.Client(config, poll_s=0.05, state_dir=tmp_path / state)
+
+
+def test_session_rides_on_every_request_and_binds_the_locks(bench, board, tmp_path):
+    from server import sessions
+    keys = bench_users(alejo="user")
+    c = session_client(bench, tmp_path, "alejo", keys["alejo"], "ota", "sess-1234-abcd")
+    assert c.config.headers()["X-Espbench-Session"] == "sess-1234-abcd"
+    c.devices()                                                     # una lectura ya la registra
+    s = sessions.get("sess-1234-abcd")
+    assert s["principal"] == "alejo/ota" and s["purpose"] == "OTA del PR 123"
+    b = c.resolve("sim-board", write=True)
+    assert c.reserve(b, 600)["session"] == "sess-1234-abcd"
+    r = c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)
+    assert r["ok"] and locks.read("ttyUSB0").session == "sess-1234-abcd"     # la reserva sigue, con su sesión
+    assert lib.agents_load(tmp_path / "state")["sess-1234-abcd"]["hosts"] == [c.config.base_url]
+    hb = c.heartbeat("sess-1234-abcd")["session"]
+    assert hb["status"] == "alive" and hb["boards"][0]["tty"] == "ttyUSB0"
+    assert c.end_session("sess-1234-abcd")["released"] == ["ttyUSB0"]
+    assert locks.read("ttyUSB0") is None
+
+
+def test_flash_without_session_is_a_4h_flash_lock(bench, board, tmp_path):
+    keys = bench_users(alejo="user")
+    c = user_client(bench, tmp_path, "alejo", keys["alejo"])
+    assert c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)["ok"]
+    lock = locks.read("ttyUSB0")
+    assert lock.kind == "flash" and lock.session is None and lock.expires > time.time() + 3.9 * 3600
+    d = c.resolve("sim-board").info
+    assert d["lock_kind"] == "flash"

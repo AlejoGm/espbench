@@ -321,6 +321,9 @@ class _Handler(BaseHTTPRequestHandler):
         path = "/" + "/".join(parts)
         if parts[:1] == ["api"] and path not in api._RequireLogin.OPEN and api._mode_required():
             api.auth.require_http(self.req, "read")
+        if parts[:1] == ["api"] and self.command in ("GET", "HEAD"):       # heartbeat de la sesión en las lecturas
+            api._RequireLogin._heartbeat({"headers": [(k.lower().encode("latin-1"), v.encode("latin-1"))
+                                                      for k, v in self.headers.items()]})
 
     def _route(self, method, parts, query, body, auth):
         req = self.req
@@ -331,6 +334,20 @@ class _Handler(BaseHTTPRequestHandler):
                 return _call(api.get_users, authorization=auth, request=req)
             if method == "PUT":
                 return _call(api.put_users, body, authorization=auth, request=req)
+        if parts[:2] == ["api", "sessions"]:
+            if method == "GET" and len(parts) == 2:
+                return _call(api.list_sessions, user=query.get("user"), authorization=auth, request=req)
+            if method == "POST" and len(parts) == 4 and parts[3] == "heartbeat":
+                return _call(api.session_heartbeat, parts[2], body, authorization=auth, request=req)
+            if method == "POST" and len(parts) == 4 and parts[3] == "keep":
+                return _call(api.session_keep, parts[2], authorization=auth, request=req)
+            if method == "DELETE" and len(parts) == 3:
+                return _call(api.session_end, parts[2], authorization=auth, request=req)
+        if parts[:2] == ["api", "device"] and len(parts) == 4 and parts[3] == "hold":
+            if method == "POST":
+                return _call(api.device_hold, parts[2], body, authorization=auth, request=req)
+            if method == "DELETE":
+                return _call(api.device_hold_drop, parts[2], authorization=auth, request=req)
         if method == "POST" and parts == ["api", "ws-ticket"]:
             return _call(api.ws_ticket, authorization=auth, request=req)
         if method == "GET" and parts == ["api", "devices"]:

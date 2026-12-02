@@ -910,3 +910,53 @@ def test_mine_with_user_and_agents(cli, monkeypatch):
     assert code == 0 and r["devices"] == []
     code, r = cli("mine", "--agents", user="alejo")
     assert [d["lock_user"] for d in r["devices"]] == ["alejo/ota"]
+
+
+# ---------- F2: agent start|ping|stop, agents, release --agent/--all ----------
+
+def test_agent_lifecycle(cli, monkeypatch):
+    from server import sessions
+    keys = _bench_users(alejo="user")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    code, r = cli("agent", "start", "ota", "--purpose", "OTA del PR 123", user="alejo")
+    assert code == 0 and r["principal"] == "alejo/ota" and "ESPBENCH_SESSION=" + r["session"] in r["export"]
+    sid = r["session"]
+    monkeypatch.setenv("ESPBENCH_AGENT", "ota")
+    monkeypatch.setenv("ESPBENCH_SESSION", sid)
+    monkeypatch.setenv("ESPBENCH_PURPOSE", "OTA del PR 123")
+    assert cli("reserve", "sim-board", user="alejo")[0] == 0
+    code, r = cli("agent", "ping", user="alejo")
+    assert code == 0 and r["benches"][0]["session"]["boards"][0]["tty"] == "ttyUSB0"
+    code, r = cli("agents", user="alejo")
+    (s,) = r["sessions"]
+    assert s["principal"] == "alejo/ota" and s["purpose"] == "OTA del PR 123" and s["status"] == "alive"
+    code, r = cli("agent", "stop", user="alejo")
+    assert code == 0 and r["benches"][0]["released"] == ["ttyUSB0"] and sessions.get(sid) is None
+    assert locks.read("ttyUSB0") is None
+
+
+def test_agent_needs_user_and_session(cli, monkeypatch):
+    code, r = cli("agent", "start", "ota")
+    assert (code, r["error"]) == (1, "bad_request")
+    keys = _bench_users(alejo="user")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.delenv("ESPBENCH_SESSION", raising=False)
+    assert cli("agent", "ping", user="alejo")[1]["error"] == "bad_request"
+    assert cli("agent", "start", "Mal Nombre", user="alejo")[1]["error"] == "bad_request"
+
+
+def test_release_agent_and_all(cli, monkeypatch, bench):
+    keys = _bench_users(alejo="user")
+    bench.add_board(tty="ttyUSB1", mac="AA:BB:CC:DD:EE:02", key="otra")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.setenv("ESPBENCH_AGENT", "a")
+    assert cli("reserve", "sim-board", user="alejo")[0] == 0
+    monkeypatch.setenv("ESPBENCH_AGENT", "b")
+    assert cli("reserve", "otra", user="alejo")[0] == 0
+    monkeypatch.delenv("ESPBENCH_AGENT")
+    code, r = cli("release", "--agent", "a", user="alejo")
+    assert code == 0 and [x["holder"] for x in r["released"]] == ["alejo/a"]
+    assert locks.read("ttyUSB0") is None and locks.read("ttyUSB1").user == "alejo/b"
+    code, r = cli("release", "--all", user="alejo")
+    assert code == 0 and [x["holder"] for x in r["released"]] == ["alejo/b"] and locks.read("ttyUSB1") is None
+    assert cli("release", user="alejo")[1]["error"] == "bad_request"

@@ -73,6 +73,7 @@ EXIT_CODES = {
     "bad_anchor": 8, "cursor_expired": 8,
     "session_ended": 9,
     "network": 10, "auth": 10, "auth_config": 10, "forbidden": 10, "stale_version": 1,
+    "session_expired": 6, "session_mismatch": 6, "queue_timeout": 4,
     "tests_failed": 11,     # espbench test: corrió, y algún test falló, se colgó o tuvo un panic
 }
 
@@ -187,6 +188,8 @@ class Config:
     user: str = ""                  # usuario del bench (users.json) — con key, reemplaza al par y al token
     key: str = ""
     agent: str = ""                 # el pedido lo hace un agente del usuario: principal user/agent
+    session: str = ""               # sesión de agente (F2, `espbench agent start`): sus locks mueren con ella
+    purpose: str = ""               # para qué es la sesión (lo muestra el master)
     lock_user: str = ""
     lock_token: str = ""
     profile: Optional[str] = None
@@ -194,10 +197,11 @@ class Config:
     flashcfg_path: Optional[pathlib.Path] = None
     sources: dict = dataclasses.field(default_factory=dict)       # campo → de dónde salió
 
-    FIELDS = ("host", "token", "user", "key", "agent", "lock_user", "lock_token")
+    FIELDS = ("host", "token", "user", "key", "agent", "session", "purpose", "lock_user", "lock_token")
     # ESPBENCH_USER es el usuario y, sin ESPBENCH_KEY, sigue siendo el lock_user de antes (con ESPBENCH_LOCK_TOKEN).
     ENV = {"host": "ESPBENCH_HOST", "token": "ESPBENCH_TOKEN", "user": "ESPBENCH_USER", "key": "ESPBENCH_KEY",
-           "agent": "ESPBENCH_AGENT", "lock_user": "ESPBENCH_USER", "lock_token": "ESPBENCH_LOCK_TOKEN"}
+           "agent": "ESPBENCH_AGENT", "session": "ESPBENCH_SESSION", "purpose": "ESPBENCH_PURPOSE",
+           "lock_user": "ESPBENCH_USER", "lock_token": "ESPBENCH_LOCK_TOKEN"}
 
     @classmethod
     def load(cls, host: Optional[str] = None, profile: Optional[str] = None, token: Optional[str] = None,
@@ -286,6 +290,10 @@ class Config:
             out["Authorization"] = auth
         if self.authenticated and self.agent:
             out["X-Espbench-Agent"] = self.agent
+        if self.authenticated and self.session:
+            out["X-Espbench-Session"] = self.session
+            if self.purpose:
+                out["X-Espbench-Purpose"] = self.purpose[:120]
         return out
 
     def creds(self) -> dict:
@@ -753,6 +761,8 @@ def flash_one(remote_cfg: dict, artifact: pathlib.Path, digest: str, size: int,
         header.update(user=user, key=key)
         if remote_cfg.get("agent"):
             header["agent"] = str(remote_cfg["agent"])
+        if remote_cfg.get("session"):
+            header["session"] = str(remote_cfg["session"])
     try:
         status("conectando...")
         s = socket.create_connection((host, port), timeout=30)
@@ -904,6 +914,36 @@ def save_users_file(doc: dict, path: Optional[pathlib.Path] = None) -> pathlib.P
     return path
 
 
+# ---------- sesiones de agente locales (agents.json, F2) ----------
+
+def agents_path(state_dir=None) -> pathlib.Path:
+    return pathlib.Path(state_dir or default_state_dir()) / "agents.json"
+
+
+def agents_load(state_dir=None) -> dict:
+    data = _read_json(agents_path(state_dir))
+    return data if isinstance(data, dict) else {}
+
+
+def agents_update(state_dir, fn) -> dict:
+    """Leer-modificar-escribir agents.json ({sesión: {agent, user, purpose, created, hosts}}) con flock."""
+    path = agents_path(state_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path.with_name(path.name + ".lck")), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        data = agents_load(state_dir)
+        fn(data)
+        tmp_fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".agents.", suffix=".tmp")
+        with os.fdopen(tmp_fd, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+        return data
+    finally:
+        os.close(fd)
+
+
 # ---------- cliente ----------
 
 class Client:
@@ -935,6 +975,8 @@ class Client:
         if data is not None:
             headers["Content-Type"] = "application/json"
         headers.update(self.config.headers())
+        if self.config.authenticated and self.config.session:
+            self._note_session_host()
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.http_timeout) as resp:
@@ -966,6 +1008,37 @@ class Client:
             return self.request("GET", "/api/version") or {}
         except EspbenchError:
             return {}
+
+    # ----- sesiones de agente (F2, spec bench-v3 §5) -----
+
+    def _note_session_host(self) -> None:
+        """agent stop / ping saben a qué benches ir: cada bench donde se usó la sesión queda en agents.json."""
+        if getattr(self, "_session_noted", None) == self.config.session:
+            return
+        self._session_noted = self.config.session
+        url, sid = self.config.base_url, self.config.session
+
+        def add(data):
+            hosts = data.setdefault(sid, {}).setdefault("hosts", [])
+            if url not in hosts:
+                hosts.append(url)
+        try:
+            agents_update(self.state_dir, add)
+        except OSError:
+            pass        # sin registro local: agent stop va a todos los benches igual
+
+    def heartbeat(self, sid: str, purpose: Optional[str] = None) -> dict:
+        return self.request("POST", f"/api/sessions/{urllib.parse.quote(sid, safe='')}/heartbeat",
+                            body={"purpose": purpose, "host": socket.gethostname()[:64]}) or {}
+
+    def end_session(self, sid: str) -> dict:
+        return self.request("DELETE", f"/api/sessions/{urllib.parse.quote(sid, safe='')}") or {}
+
+    def keep_session(self, sid: str) -> dict:
+        return self.request("POST", f"/api/sessions/{urllib.parse.quote(sid, safe='')}/keep") or {}
+
+    def sessions(self, user: Optional[str] = None) -> dict:
+        return self.request("GET", "/api/sessions", {"user": user}) or {}
 
     def whoami(self) -> dict:
         """Quién soy para este bench (GET /api/whoami): principal, rol, auth (user | token | None), mode."""
@@ -1503,7 +1576,8 @@ class Client:
             remote = {"name": board.label, "host": self.config.hostname, "port": board.port_tcp,
                       "token": self.config.token, **creds}
             if self.config.authenticated:
-                remote.update(user=self.config.user, key=self.config.key, agent=self.config.agent or None)
+                remote.update(user=self.config.user, key=self.config.key, agent=self.config.agent or None,
+                              session=self.config.session or None)
             resp = flash_one(remote, artifact, sha256_file(artifact), artifact.stat().st_size,
                              time.strftime("job_%Y%m%d_%H%M%S"), chip, baud, encrypt, erase,
                              on_status=self.log, on_line=on_line)

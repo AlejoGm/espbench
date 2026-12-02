@@ -40,6 +40,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import time
 import urllib.parse
@@ -278,6 +279,138 @@ def cmd_users(cfg: lib.Config, a, out: Out) -> int:
     if key:
         r["key"] = key
     return out.emit(r, _human_users)
+
+
+# ---------- sesiones de agente (spec bench-v3 §5.4) ----------
+
+def _session_targets(cfg: lib.Config, a, out: Out) -> list:
+    """Los benches de agent ping/stop: donde se usó la sesión (agents.json), el host fijo y, sin host, los del
+    discovery. Sin duplicados (por URL)."""
+    seen, targets = set(), []
+    rec = lib.agents_load().get(cfg.session) or {}
+    for url in rec.get("hosts") or []:
+        if url not in seen:
+            seen.add(url)
+            targets.append((url, lib.Client(dataclasses.replace(cfg, host=url, sources=dict(cfg.sources)), log=out.log)))
+    try:
+        found = _auth_targets(cfg, a, out)
+    except EspbenchError:
+        found = []
+    for name, c in found:
+        if c.config.base_url not in seen:
+            seen.add(c.config.base_url)
+            targets.append((name, c))
+    return targets
+
+
+def _human_agent(r: dict) -> None:
+    if r.get("export"):
+        print(r["export"])
+        print("# después: espbench agent ping (cada tanto) · espbench agent stop (al terminar)", file=sys.stderr)
+        return
+    if r.get("unset"):
+        print(r["unset"])
+    for b in r.get("benches") or []:
+        if b.get("ok"):
+            s = b.get("session") or {}
+            extra = f"{s.get('status')} · se suelta en {s.get('expires_in', 0) // 60} min" if s else ""
+            rel = f"liberadas: {', '.join(b['released'])}" if b.get("released") else ""
+            print(f"  {b['bench']:<24} {extra or rel or 'ok'}")
+        else:
+            print(f"  {b['bench']:<24} {b['error']}: {b.get('message') or ''}")
+
+
+def cmd_agent(cfg: lib.Config, a, out: Out) -> int:
+    """agent start <nombre> [--purpose]: crea la sesión (un id propio; cada bench la registra al verla) e imprime los
+    export. ping: heartbeat. stop: suelta todo lo de la sesión en todos los benches."""
+    import uuid
+    if not cfg.authenticated:
+        raise EspbenchError("bad_request", "las sesiones de agente son de un usuario: ESPBENCH_USER + ESPBENCH_KEY")
+    if a.op == "start":
+        import common
+        if not a.name or not common.valid_agent_name(a.name):
+            raise EspbenchError("bad_request", "agent start <nombre>: a-z, 0-9, '.', '_', '-' (hasta 48)")
+        sid = str(uuid.uuid4())
+        lib.agents_update(None, lambda d: d.__setitem__(sid, {"agent": a.name, "user": cfg.user, "purpose": a.purpose,
+                                                               "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                                               "hosts": []}))
+        export = f"export ESPBENCH_AGENT={a.name} ESPBENCH_SESSION={sid}"
+        if a.purpose:
+            export += " ESPBENCH_PURPOSE=" + shlex.quote(a.purpose)
+        return out.emit({"ok": True, "agent": a.name, "principal": f"{cfg.user}/{a.name}", "session": sid,
+                         "export": export}, _human_agent)
+    if not cfg.session:
+        raise EspbenchError("bad_request", f"agent {a.op} necesita ESPBENCH_SESSION (de `espbench agent start`)")
+    rows = []
+    for name, c in _session_targets(cfg, a, out):
+        try:
+            if a.op == "ping":
+                rows.append({"bench": name, "ok": True, "session": c.heartbeat(cfg.session, cfg.purpose or None)
+                             .get("session")})
+            else:
+                rows.append({"bench": name, "ok": True, "released": c.end_session(cfg.session).get("released") or []})
+        except EspbenchError as e:
+            rows.append({"bench": name, "ok": False, "error": e.error, "message": e.message})
+    r = {"ok": any(x["ok"] for x in rows) or not rows, "session": cfg.session, "benches": rows}
+    if a.op == "stop":
+        lib.agents_update(None, lambda d: d.pop(cfg.session, None))
+        r["unset"] = "unset ESPBENCH_SESSION ESPBENCH_PURPOSE"
+    elif rows and not r["ok"]:
+        r.update(error=rows[0]["error"], message=rows[0].get("message"))
+    return out.emit(r, _human_agent)
+
+
+def _human_agents(r: dict) -> None:
+    for s in r.get("sessions") or []:
+        boards = ", ".join(f"{b['bench']}/{b['tty']}" for b in s.get("boards") or []) or "-"
+        print(f"{s['principal']:<28} {s['status']:<6} sin señal {s['silent_s'] // 60} min · se suelta en "
+              f"{s['expires_in'] // 60} min · {boards}  {s.get('purpose') or ''}".rstrip())
+
+
+def cmd_agents(cfg: lib.Config, a, out: Out) -> int:
+    """Mis sesiones de agente (y sus placas) en todos los benches."""
+    if not cfg.authenticated:
+        raise EspbenchError("bad_request", "agents necesita ESPBENCH_USER + ESPBENCH_KEY")
+    rows, errors = [], []
+    for name, c in _auth_targets(cfg, a, out):
+        try:
+            for s in c.sessions(cfg.user).get("sessions") or []:
+                s["boards"] = [dict(b, bench=name) for b in s.get("boards") or []]
+                s["bench"] = name
+                rows.append(s)
+        except EspbenchError as e:
+            errors.append({"bench": name, "error": e.error, "message": e.message})
+    r = {"ok": True, "user": cfg.user, "sessions": rows}
+    if errors:
+        r["errors"] = errors
+    return out.emit(r, _human_agents)
+
+
+def cmd_release_agents(cfg: lib.Config, a, out: Out) -> int:
+    """release --agent <nombre> | --all: el dueño suelta lo de sus agentes en todos los benches (sin forzar)."""
+    if not cfg.authenticated:
+        raise EspbenchError("bad_request", "release --agent/--all necesita ESPBENCH_USER + ESPBENCH_KEY")
+    owner_cfg = dataclasses.replace(cfg, agent="", session="", sources=dict(cfg.sources))
+    want = (lambda u: u == f"{cfg.user}/{a.agent}") if a.agent else (lambda u: u.startswith(cfg.user + "/"))
+    released, errors = [], []
+    for name, c in _auth_targets(owner_cfg, a, out):
+        try:
+            devs = c.devices()
+        except EspbenchError as e:
+            errors.append({"bench": name, "error": e.error, "message": e.message})
+            continue
+        for d in devs:
+            if d.get("lock_user") and want(d["lock_user"]) and d.get("tty_name"):
+                try:
+                    c.request("POST", f"/api/device/{d['tty_name']}/release", body={})
+                    released.append({"bench": name, "tty": d["tty_name"], "board": d.get("device_key") or d.get("mac"),
+                                     "holder": d["lock_user"]})
+                except EspbenchError as e:
+                    errors.append({"bench": name, "tty": d["tty_name"], "error": e.error, "message": e.message})
+    r = {"ok": not errors, "released": released}
+    if errors:
+        r.update(errors=errors, error=errors[0]["error"], message=errors[0].get("message"))
+    return out.emit(r, _human_kv)
 
 
 def _all_boards(c: lib.Client, a, with_unknown: bool = False):
@@ -898,6 +1031,8 @@ def cmd_reserve(c: lib.Client, a, out: Out) -> int:
 
 
 def cmd_release(c: lib.Client, a, out: Out) -> int:
+    if not a.dev:
+        raise EspbenchError("bad_request", "release <dev> (o --agent <nombre> / --all para lo de tus agentes)")
     board = c.resolve(a.dev, write=True)
     r = c.release(board)
     return out.emit({"ok": True, "board": board.label, "message": r.get("message")}, _human_kv)
@@ -940,6 +1075,7 @@ COMMAND_GROUPS = """comandos por flujo:
   etiquetar   note, set (propiedades de una placa), props (catálogo del bench)
   reparar     ack, restart-session, wifi
   usuarios    whoami, users (add, list, push)
+  agentes     agent start|ping|stop, agents, release --agent/--all
 
 `espbench <comando> -h` para el detalle de cada uno."""
 
@@ -1079,10 +1215,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("reserve", cmd_reserve, "reserva la placa (bloquea send/reset ajenos)")
     sp.add_argument("--ttl", default="30m", help="vencimiento (default 30m)")
-    add("release", cmd_release, "suelta la reserva / el lock")
+    sp = add("release", cmd_release, "suelta la reserva / el lock (--agent/--all: lo de tus agentes)", dev=False)
+    sp.add_argument("dev", nargs="?", help="device_key, SN, MAC o tty")
+    sp.add_argument("--agent", metavar="NOMBRE", help="lo de tu agente NOMBRE, en todos los benches")
+    sp.add_argument("--all", action="store_true", help="lo de todos tus agentes, en todos los benches")
     add("restart-session", cmd_restart_session, "reiniciar sesión: relanza el proceso de la placa en la Pi")
 
     add("whoami", cmd_whoami, "quién soy (usuario/agente) y en qué benches vale la clave, con qué rol", dev=False)
+    sp = add("agent", cmd_agent, "sesión de agente: start <nombre> [--purpose], ping, stop", dev=False)
+    sp.add_argument("op", choices=("start", "ping", "stop"))
+    sp.add_argument("name", nargs="?", help="con start: el nombre del agente (ESPBENCH_AGENT)")
+    sp.add_argument("--purpose", help="con start: para qué (lo ve el dueño en el master)")
+    add("agents", cmd_agents, "mis sesiones de agente y sus placas, en todos los benches", dev=False)
     sp = add("users", cmd_users, "usuarios: users.json local del admin y push a los benches", dev=False)
     sp.add_argument("op", choices=("add", "list", "push", "reset", "rm", "role", "mode", "disable", "enable"))
     sp.add_argument("name", nargs="?", help="usuario (mode: optional|required)")
@@ -1111,7 +1255,9 @@ def main(argv=None) -> int:
     try:
         cfg = lib.Config.load(host=getattr(a, "host", None), profile=getattr(a, "profile", None),
                               device=getattr(a, "dev", None))
-        if a.fn in (cmd_benches, cmd_whoami, cmd_users):
+        if a.fn is cmd_release and (getattr(a, "agent", None) or getattr(a, "all", False)):
+            a.fn = cmd_release_agents
+        if a.fn in (cmd_benches, cmd_whoami, cmd_users, cmd_agent, cmd_agents, cmd_release_agents):
             if a.fn is cmd_users:
                 _users_args(a)
             return a.fn(cfg, a, out)
