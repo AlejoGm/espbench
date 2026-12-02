@@ -85,7 +85,7 @@
         if (!st.loaded || EBUi && document.querySelector('.ui-modal')) return;
         var users = EB.reservationsByUser(st.devices, undefined, allSessions());
         var who = me(), myOwner = who ? who.split('/')[0] : '';
-        document.getElementById('users').innerHTML = users.map(function(u) {
+        EBUi.patch(document.getElementById('users'), users.map(function(u) {
             var all = u.boards.length + u.agents.reduce(function(n, a) { return n + a.boards.length + a.sessions.length; }, 0);
             return '<section class="card ruser" data-owner="' + esc(u.owner) + '"><div class="ruser-h">' + EB.avatarHtml(u.owner) + '<b>' + esc(u.owner) + '</b><span>' +
                 u.total + (u.total === 1 ? ' placa' : ' placas') + (u.agents.length ? ' · ' + u.agents.length + (u.agents.length === 1 ? ' agente' : ' agentes') : '') +
@@ -97,13 +97,13 @@
                         a.sessions.map(function(s) { return sessionHtml(s, u.owner); }).join('') +
                         (a.boards.length ? '<div class="list">' + a.boards.map(function(x) { return rowHtml(x); }).join('') + '</div>' : '') + '</div>';
                 }).join('') + '</section>';
-        }).join('') || '<div class="empty"><b>Nadie tiene placas reservadas</b>Las reservas se hacen desde el monitor de la placa o con <code>espbench reserve</code>.</div>';
+        }).join('') || '<div class="empty"><b>Nadie tiene placas reservadas</b>Las reservas se hacen desde el monitor de la placa o con <code>espbench reserve</code>.</div>');
         // Mis placas
         var mineRows = st.devices.map(function(d) { return {d: d, lock: EB.lockInfo(d)}; })
             .filter(function(x) { return x.lock && who && mine(x.lock.user); });
         document.getElementById('mine-card').classList.toggle('hidden', !who);
-        document.getElementById('mine').innerHTML = mineRows.map(function(x) { return rowHtml(x, true); }).join('') ||
-            '<div class="dim">No tenés placas tomadas.</div>';
+        EBUi.patch(document.getElementById('mine'), mineRows.map(function(x) { return rowHtml(x, true); }).join('') ||
+            '<div class="dim">No tenés placas tomadas.</div>');
         renderQueue();
     }
     EBApp.on(render);

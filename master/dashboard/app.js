@@ -292,24 +292,24 @@
             var c = ctx(), all = searched(mine());
             var inCell = all.filter(function (d) { return EB.matrixMatch(d, cell); });
             var k = EB.boardKpis(inCell, c, master ? state.benches : null);
-            $('kpis').innerHTML = EB.kpiStripHtml(k, kpi, {benches: master, tv: tv});
+            EBUi.patch($('kpis'), EB.kpiStripHtml(k, kpi, {benches: master, tv: tv}));
             if ($('matrix')) {
                 var m = EB.availabilityMatrix(all, c);
                 $('matrix-card').classList.toggle('hidden', !m.rows.length || (m.rows.length === 1 && m.cols.length === 1 && !m.rows[0].id && !m.cols[0].id));
-                $('matrix').innerHTML = EB.matrixHtml(m, cell);
-                $('chips').innerHTML = cell ? '<span class="filter-chip">' + esc(EB.matrixCellLabel(m, cell)) +
-                                              '<button data-act="clear-cell" aria-label="Sacar el filtro"><i class="ti ti-x"></i></button></span>' : '';
+                EBUi.patch($('matrix'), EB.matrixHtml(m, cell));
+                EBUi.patch($('chips'), cell ? '<span class="filter-chip">' + esc(EB.matrixCellLabel(m, cell)) +
+                                              '<button data-act="clear-cell" aria-label="Sacar el filtro"><i class="ti ti-x"></i></button></span>' : '');
             }
             var shown = inCell.filter(function (d) { return EB.kpiMatch(d, kpi, c); });
             var body = $('body');
             var href = function (d) { return EBNav.monitorHref(d.bench, d.tty_name); };
             if (view === 'table') {
-                body.innerHTML = shown.length ? EB.boardTableHtml(EB.sortBoards(shown, sort.col, sort.dir, c), {master: master, sort: sort, href: href, ctx: c}) : '';
+                EBUi.patch(body, shown.length ? EB.boardTableHtml(EB.sortBoards(shown, sort.col, sort.dir, c), {master: master, sort: sort, href: href, ctx: c}) : '');
             } else if (view === 'heat') {
-                body.innerHTML = shown.length ? EB.heatmapHtml(EB.heatRows(shown, c), {href: href, bench: master, expanded: heatOpen, tv: tv}) : '';
+                EBUi.patch(body, shown.length ? EB.heatmapHtml(EB.heatRows(shown, c), {href: href, bench: master, expanded: heatOpen, tv: tv}) : '');
             } else {
                 // Agrupar con la unión de los catálogos; cada card con el de su bench. Por bench, la card no repite el bench.
-                body.innerHTML = '<section class="boards">' + EB.groupBoards(shown, groupBy, c.order).map(function (g) {
+                EBUi.patch(body, '<section class="boards">' + EB.groupBoards(shown, groupBy, c.order).map(function (g) {
                     return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function (d) {
                         var ex = extra(d.bench), act = actOf(d);
                         var online = d.bench_online !== false;
@@ -319,14 +319,14 @@
                                                     catalog: ex.catalog || null, meta: meta, rename: meta, href: href(d),
                                                     direct: d.bench_url ? d.bench_url + '/device.html?tty=' + encodeURIComponent(d.tty_name) : null});
                     }).join('');
-                }).join('') + '</section>';
+                }).join('') + '</section>');
             }
             var empty = $('empty'), devices = mine();
             empty.classList.toggle('hidden', shown.length > 0 || !state.loaded);
-            empty.innerHTML = !devices.length ? (master ? (state.benches.length ? '<b>No hay placas</b>Enchufá un ESP32 a un bench: aparece solo.'
+            EBUi.patch(empty, !devices.length ? (master ? (state.benches.length ? '<b>No hay placas</b>Enchufá un ESP32 a un bench: aparece solo.'
                                                                               : '<b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.')
                                                        : '<b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.')
-                                         : '<b>Ninguna placa con este filtro</b>Probá con otro, o sacá la búsqueda.';
+                                         : '<b>Ninguna placa con este filtro</b>Probá con otro, o sacá la búsqueda.');
         }
 
         function syncUrl() {

@@ -43,13 +43,13 @@
         var all = EBApp.alerts();
         var counts = {};
         all.forEach(function(a) { counts[a.type] = (counts[a.type] || 0) + 1; });
-        document.getElementById('types').innerHTML = '<button class="tab' + (type ? '' : ' on') + '" data-type="">Todas<b>' + all.length + '</b></button>' +
+        EBUi.patch(document.getElementById('types'), '<button class="tab' + (type ? '' : ' on') + '" data-type="">Todas<b>' + all.length + '</b></button>' +
             Object.keys(EB.ALERT_KINDS).filter(function(t) { return counts[t]; }).map(function(t) {
                 return '<button class="tab' + (t === type ? ' on' : '') + '" data-type="' + t + '">' + esc(EB.ALERT_KINDS[t][2].replace(/( en |: )$/, '')) + '<b>' + counts[t] + '</b></button>';
-            }).join('');
+            }).join(''));
         var shown = all.filter(function(a) { return !type || a.type === type; });
-        document.getElementById('alerts').innerHTML = shown.map(EBApp.alertRowHtml).join('') ||
-            '<div class="empty" style="padding:24px 8px">' + (st.extraLoaded ? 'Nada que revisar.' : 'Leyendo la actividad de los benches…') + '</div>';
+        EBUi.patch(document.getElementById('alerts'), shown.map(EBApp.alertRowHtml).join('') ||
+            '<div class="empty" style="padding:24px 8px">' + (st.extraLoaded ? 'Nada que revisar.' : 'Leyendo la actividad de los benches…') + '</div>');
     }
     EBApp.on(render);
     document.getElementById('types').addEventListener('click', function(e) {

@@ -112,5 +112,68 @@
         else fallback();
     }
 
-    window.EBUi = {menu: menu, closeMenu: closeMenu, modal: modal, copy: copy};
+    /*
+     * patch(el, html): como el.innerHTML = html, pero toca solo lo que cambió. Los polls vuelven a dibujar cards, filas,
+     * KPIs y la matriz cada pocos segundos: con innerHTML el elemento bajo el mouse se reemplazaba y el resaltado del
+     * hover parpadeaba (y un menú abierto quedaba anclado a un botón que ya no existía). Acá los nodos se reusan: se
+     * actualizan textos y atributos, y los hijos se emparejan por clave (data-key, id, o data-bench + data-tty de una
+     * placa) o, si no tienen, por posición. Los controles de formulario conservan su valor.
+     */
+    function nodeKey(n) {
+        if (n.nodeType !== 1) return null;
+        var k = n.getAttribute('data-key') || n.id;
+        if (k) return k;
+        var tty = n.getAttribute('data-tty');
+        return tty ? (n.getAttribute('data-bench') || '') + '/' + tty : null;
+    }
+
+    function sameNode(a, b) {
+        if (a.nodeType !== b.nodeType) return false;
+        return a.nodeType !== 1 || (a.tagName === b.tagName && nodeKey(a) === nodeKey(b));
+    }
+
+    function morph(a, b) {
+        if (a.nodeType !== 1) {
+            if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue;
+            return;
+        }
+        var i, at;
+        for (i = a.attributes.length - 1; i >= 0; i--) {
+            at = a.attributes[i];
+            if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
+        }
+        for (i = 0; i < b.attributes.length; i++) {
+            at = b.attributes[i];
+            if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
+        }
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;
+        morphChildren(a, b);
+    }
+
+    function morphChildren(from, to) {
+        var a = from.firstChild, b = to.firstChild;
+        while (b) {
+            var nextB = b.nextSibling;
+            if (a && sameNode(a, b)) {
+                morph(a, b);
+                a = a.nextSibling;
+            } else {
+                var k = nodeKey(b), found = null;
+                if (k) for (var c = a; c; c = c.nextSibling) if (sameNode(c, b)) { found = c; break; }
+                if (found) { from.insertBefore(found, a); morph(found, b); }
+                else from.insertBefore(b, a);
+            }
+            b = nextB;
+        }
+        while (a) { var n = a.nextSibling; from.removeChild(a); a = n; }
+    }
+
+    function patch(el, html) {
+        if (!el) return;
+        var t = document.createElement('template');
+        t.innerHTML = html;
+        morphChildren(el, t.content);
+    }
+
+    window.EBUi = {menu: menu, closeMenu: closeMenu, modal: modal, copy: copy, patch: patch};
 })();

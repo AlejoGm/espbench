@@ -112,7 +112,7 @@
                                               '. Las placas son lo último que se vio.' : '';
         var upd = bench.updText();
         var feats = v && v.features ? v.features.join(', ') : (v ? 'no lo dice (bench anterior a features)' : null);
-        document.getElementById('sum-state').innerHTML = kv([
+        EBUi.patch(document.getElementById('sum-state'), kv([
             ['Estado', b ? (b.online ? '<span class="status ok">En línea</span>' : '<span class="status bad">Sin respuesta</span>') : '…'],
             ['Versión', v ? esc(v.version) : b ? esc(b.version || '?') : null],
             ['Update', u ? (u.pin ? 'fijo en <b>' + esc(u.pin) + '</b>' : 'sigue los releases') + (upd ? ' · <span class="' + (upd.bad ? 'fail-mark' : '') + '">' + esc(upd.text) + '</span>' : '') : null],
@@ -120,7 +120,7 @@
             ['Visto', b && b.last_seen ? esc(EB.relTime(b.last_seen) || b.last_seen) : null],
             ['Token de la API', v ? (v.auth ? 'sí (las escrituras lo piden)' : 'no') : null],
             ['Soporta', feats ? esc(feats) : null]
-        ]);
+        ]));
         var ds = devices(), cat = EBApp.extra(name).catalog || null;
         var n = function(fn) { return ds.filter(fn).length; };
         var counts = [
@@ -130,18 +130,18 @@
             [n(function(d) { var l = EB.lockInfo(d); return !!(l && l.reservation); }), 'Reservadas', ''],
             [n(function(d) { var c = EB.boardStatus(d).cls; return c === 'bad' || c === 'warn' || c === 'off'; }), 'Con problemas', '']
         ];
-        document.getElementById('sum-boards').innerHTML = counts.map(function(c) {
+        EBUi.patch(document.getElementById('sum-boards'), counts.map(function(c) {
             return '<a href="' + esc(EBNav.benchHref(name, 'placas')) + '"><b>' + c[0] + '</b><span>' + c[1] + '</span></a>';
-        }).join('');
+        }).join(''));
 
-        document.getElementById('mt-version').innerHTML = kv([
+        EBUi.patch(document.getElementById('mt-version'), kv([
             ['Versión', v ? esc(v.version) : null],
             ['Rama', u ? (u.pin ? '<span class="mchip pin"><i class="ti ti-pin"></i>' + esc(u.pin) + '</span>' : 'sigue los releases (update automático al boot y a las 04:00)') : null],
             ['Último update', upd ? '<span class="' + (upd.bad ? 'fail-mark' : '') + '" title="' + esc(upd.title || '') + '">' + esc(upd.text) + '</span>' : u ? 'sin novedades' : null],
             ['Placas en uso', esc(EB.busyBoards(ds).map(function(x) { return x.name + ' (' + x.why + ')'; }).join(', ') || 'ninguna')]
-        ]);
+        ]));
         var disk = EB.benchChips(h).filter(function(c) { return /disco/i.test(c.label) || c.icon === 'database'; })[0];
-        document.getElementById('mt-disk').innerHTML = kv([['Disco', disk ? '<span class="mchip ' + disk.level + '"><b>' + esc(disk.value) + '</b> ' + esc(disk.label) + '</span>' : h ? 'sin dato' : null]]);
+        EBUi.patch(document.getElementById('mt-disk'), kv([['Disco', disk ? '<span class="mchip ' + disk.level + '"><b>' + esc(disk.value) + '</b> ' + esc(disk.label) + '</span>' : h ? 'sin dato' : null]]));
         var has = function(f) { return EB.hasFeature(v, f) !== false; };
         document.getElementById('mt-update').disabled = !(b && b.online) || !has('update');
         document.getElementById('mt-cleanup').disabled = !(b && b.online) || !has('cleanup');

@@ -139,24 +139,24 @@
             var l = EB.lockInfo(d);
             return EB.searchMatch(q, searchText(d), d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
         });
-        document.getElementById('kpis').innerHTML = EB.kpiStripHtml(EB.boardKpis(all, ctx), kpi, {tv: tv});
+        EBUi.patch(document.getElementById('kpis'), EB.kpiStripHtml(EB.boardKpis(all, ctx), kpi, {tv: tv}));
         var shown = all.filter(function(d) { return EB.kpiMatch(d, kpi, ctx); });
         var empty = document.getElementById('empty');
         empty.classList.toggle('hidden', shown.length > 0);
-        empty.innerHTML = devices.length ? '<b>Ninguna placa con este filtro</b>Probá con otro, o sacá la búsqueda.'
-                                         : '<b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.';
+        EBUi.patch(empty, devices.length ? '<b>Ninguna placa con este filtro</b>Probá con otro, o sacá la búsqueda.'
+                                         : '<b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.');
         var boards = document.getElementById('boards');
         var href = function(d) { return 'device.html?tty=' + encodeURIComponent(d.tty_name); };
         if (view === 'table') {
-            boards.innerHTML = shown.length ? EB.boardTableHtml(EB.sortBoards(shown, sort.col, sort.dir, ctx), {sort: sort, href: href, ctx: ctx}) : '';
+            EBUi.patch(boards, shown.length ? EB.boardTableHtml(EB.sortBoards(shown, sort.col, sort.dir, ctx), {sort: sort, href: href, ctx: ctx}) : '');
             return;
         }
         if (view === 'heat') {
-            boards.innerHTML = shown.length ? EB.heatmapHtml(EB.heatRows(shown, ctx), {href: href, expanded: heatOpen, tv: tv}) : '';
+            EBUi.patch(boards, shown.length ? EB.heatmapHtml(EB.heatRows(shown, ctx), {href: href, expanded: heatOpen, tv: tv}) : '');
             return;
         }
         // Agrupada: un encabezado por grupo (ocupa la fila de la grilla); una placa con WiFi y LTE va en los dos.
-        boards.innerHTML = '<section class="boards">' + EB.groupBoards(shown, groupBy, catalog).map(function(g) {
+        EBUi.patch(boards, '<section class="boards">' + EB.groupBoards(shown, groupBy, catalog).map(function(g) {
             return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function(d) {
                 var a = activity[d.tty_name];
                 // bench viejo (sin /api/properties): sin botones de nota ni propiedades
@@ -164,7 +164,7 @@
                 return EB.boardCardHtml(d, {buckets: a && a.buckets, totals: a && a.totals, acked: a && a.acked,
                                             rename: true, meta: meta, catalog: catalog});
             }).join('');
-        }).join('') + '</section>';
+        }).join('') + '</section>');
     }
 
     function loadDevices() {

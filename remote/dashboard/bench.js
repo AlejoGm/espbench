@@ -59,10 +59,10 @@
         // ── salud, PIN y estado del update ──
 
         function renderHealth() {
-            $('chips').innerHTML = EB.benchChips(st.health).map(function (c) {
+            EBUi.patch($('chips'), EB.benchChips(st.health).map(function (c) {
                 return '<span class="mchip ' + c.level + '" title="' + esc(c.label) + '"><i class="ti ti-' + c.icon + '" aria-hidden="true"></i><b>' +
                        esc(c.value) + '</b> ' + esc(c.label) + '</span>';
-            }).join('') + EB.wifiChipHtml(st.wifi) + pinHtml();
+            }).join('') + EB.wifiChipHtml(st.wifi) + pinHtml());
             renderUpdState();
         }
 

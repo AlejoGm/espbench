@@ -34,7 +34,7 @@
 
     function render(st) {
         if (!st.loaded) return;
-        document.getElementById('benches').innerHTML = st.benches.map(function(b) {
+        EBUi.patch(document.getElementById('benches'), st.benches.map(function(b) {
             var ex = EBApp.extra(b.name), n = b.device_count, u = ex.update, w = EB.wifiView(ex.wifi);
             var loc = EB.locationView(b.location);
             var sub = b.online ? [loc && loc.label, n + (n === 1 ? ' placa' : ' placas'), 'v' + (b.version || '?')].filter(Boolean).join(' · ')
@@ -54,7 +54,7 @@
                     '<a class="icon-btn" href="' + esc(EBNav.benchHref(b.name, 'mantenimiento')) + '" title="Mantenimiento: actualizar, liberar espacio"><i class="ti ti-tools"></i></a>' +
                     '<a class="icon-btn" href="' + esc(b.url + '/') + '" title="Dashboard de respaldo en la Pi (directo, sin el master)"><i class="ti ti-external-link"></i></a>' +
                 '</div></div>';
-        }).join('') || '<div class="empty"><b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.</div>';
+        }).join('') || '<div class="empty"><b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.</div>');
     }
     EBApp.on(render);
 
