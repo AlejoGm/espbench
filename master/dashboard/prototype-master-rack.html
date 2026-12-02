@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<!--
+  PROTOTIPO DESCARTABLE — no es producción. Rama prototype/bench-3d (spec bench-v3, D14).
+  Pregunta: ¿cómo se ve la variante "Rack" (elegida en prototype-bench2d.html) dentro del master como app única?
+  Menú lateral (D14), franja de KPIs que filtran (§7.2), un rack por bench con cada placa en una fila en vivo
+  (LED, log de los últimos 5 min, estado, dueño, flash), feed en vivo y detalle de la placa al costado.
+  Datos simulados (sin backend). Abrirlo directo o servido por bench-master en /prototype-master-rack.html.
+-->
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PROTOTIPO · master con racks</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+<style>
+    :root { --page: #0F1122; --card: #181B30; --row: #20243C; --row2: #262A46; --line: #2A2F4A; --line2: #363C5C; --ink: #EEF0FA; --ink2: #A3A8C3; --ink3: #6E7493;
+            --ok: #1FB57A; --bad: #E5484D; --flash: #7B6CF6; --test: #3CC3D8; --warn: #E39A2D; --off: #4A5072; --accent: #FF8A1F; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { min-height: 100%; background: var(--page); color: var(--ink); font: 14px/1.45 Manrope, system-ui, sans-serif; }
+    button { font: inherit; color: inherit; cursor: pointer; }
+    .app { display: grid; grid-template-columns: 210px minmax(0, 1fr) 300px; min-height: 100vh; }
+    /* menú lateral (D14) */
+    nav { border-right: 1px solid var(--line); padding: 18px 12px; display: flex; flex-direction: column; gap: 2px; position: sticky; top: 0; height: 100vh; }
+    nav .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16px; padding: 4px 8px 18px; }
+    nav .brand i { width: 34px; height: 34px; border-radius: 10px; background: var(--ink); color: var(--page); display: grid; place-items: center; font-size: 18px; }
+    nav a { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; color: var(--ink2); text-decoration: none; font-weight: 600; font-size: 13.5px; }
+    nav a.on { background: var(--row); color: var(--ink); }
+    nav a .ti { font-size: 18px; }
+    nav a .n { margin-left: auto; font-size: 11px; padding: 0 7px; border-radius: 999px; background: var(--row2); color: var(--ink2); }
+    nav a .n.bad { background: rgba(229,72,77,.2); color: #FF8D95; }
+    nav .subs a { padding: 6px 10px 6px 38px; font-size: 12.5px; }
+    nav .subs a .led { margin-left: auto; }
+    nav .sp { flex: 1; }
+    nav .me { display: flex; align-items: center; gap: 8px; padding: 10px; border-radius: 12px; background: var(--row); font-size: 12.5px; font-weight: 700; }
+    main { padding: 18px 22px 40px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+    .crumb { color: var(--ink3); font-size: 12.5px; }
+    .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .top h1 { font-size: 22px; font-weight: 800; }
+    .tag { padding: 2px 8px; border-radius: 6px; background: var(--warn); color: #3a2300; font-weight: 800; font-size: 11px; }
+    .search { margin-left: auto; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: 999px; background: var(--card); color: var(--ink3); width: 320px; }
+    .search input { flex: 1; border: none; background: none; outline: none; color: var(--ink); font: inherit; }
+    /* KPIs que filtran (§7.2) */
+    .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+    .kpi { text-align: left; border: 2px solid transparent; background: var(--card); border-radius: 16px; padding: 12px 14px; }
+    .kpi:hover { border-color: var(--line2); }
+    .kpi.on { border-color: var(--ink); }
+    .kpi p { color: var(--ink2); font-size: 12px; font-weight: 600; }
+    .kpi b { font-size: 26px; font-weight: 800; letter-spacing: -.02em; }
+    .kpi b small { font-size: 13px; color: var(--ink3); font-weight: 600; }
+    .kpi.bad { background: rgba(229,72,77,.12); } .kpi.bad b, .kpi.bad p { color: #FF8D95; }
+    .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .seg { display: inline-flex; padding: 3px; border-radius: 999px; background: var(--card); }
+    .seg button { border: none; background: none; padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 700; color: var(--ink2); }
+    .seg button.on { background: var(--ink); color: var(--page); }
+    .bar .hint { color: var(--ink3); font-size: 12px; margin-left: auto; }
+    /* racks */
+    .racks { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 16px; align-items: start; }
+    .rack { background: var(--card); border-radius: 20px; padding: 14px; }
+    .rack-h { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+    .rack-h .av { width: 34px; height: 34px; border-radius: 50%; background: var(--row); display: grid; place-items: center; font-size: 17px; }
+    .rack-h b { font-size: 15px; font-weight: 800; } .rack-h .s { color: var(--ink3); font-size: 12px; }
+    .rack-h .chips { margin-left: auto; display: flex; gap: 6px; }
+    .chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: 999px; background: var(--row); color: var(--ink2); font-size: 11.5px; font-weight: 700; }
+    .chip.warn { color: var(--warn); }
+    .icon { width: 28px; height: 28px; border-radius: 50%; border: none; background: var(--row); color: var(--ink2); display: grid; place-items: center; }
+    .rows { display: flex; flex-direction: column; gap: 5px; }
+    .drawer { display: grid; grid-template-columns: 10px 128px minmax(60px, 1fr) 92px 108px; align-items: center; gap: 10px; padding: 7px 10px;
+              border-radius: 12px; background: var(--row); cursor: pointer; transition: transform .35s cubic-bezier(.3,1.6,.5,1), background .2s; }
+    .drawer:hover { background: var(--row2); }
+    .drawer.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .drawer .nm { font-weight: 800; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .drawer .meta { color: var(--ink3); font-size: 11px; }
+    .drawer svg { width: 100%; height: 26px; display: block; }
+    .drawer .spark { fill: none; stroke-width: 1.6; stroke-linejoin: round; }
+    .drawer .area { opacity: .16; }
+    .drawer .st { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+    .drawer .prog { width: 100%; height: 3px; border-radius: 2px; background: rgba(255,255,255,.06); overflow: hidden; }
+    .drawer .prog i { display: block; height: 100%; background: var(--flash); transition: width .9s linear; }
+    .drawer .ow { min-width: 0; display: flex; justify-content: flex-end; }
+    .drawer.panic { transform: translateX(8px); animation: redpulse 1s infinite; }
+    .drawer.off { opacity: .45; }
+    .drawer.dim { opacity: .25; }
+    .pill { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; white-space: nowrap; }
+    .own { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px 2px 2px; border-radius: 999px; background: var(--page); font-size: 11px; font-weight: 700;
+           white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+    .free { color: var(--ok); font-size: 11px; font-weight: 700; }
+    .uav { position: relative; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; font-size: 11px; flex: none; }
+    .uav .bot { position: absolute; right: -5px; bottom: -4px; font-size: 8px; background: var(--card); color: var(--ink2); border-radius: 50%; padding: 1px; }
+    .led { width: 9px; height: 9px; border-radius: 50%; background: var(--off); flex: none; }
+    .led.on { box-shadow: 0 0 8px 2px currentColor; }
+    @keyframes redpulse { 0%,100% { box-shadow: inset 0 0 0 2px rgba(229,72,77,.9); } 50% { box-shadow: 0 0 22px 3px rgba(229,72,77,.35), inset 0 0 0 2px rgba(229,72,77,.9); } }
+    /* columna derecha: feed y detalle */
+    aside { border-left: 1px solid var(--line); padding: 18px 16px; position: sticky; top: 0; height: 100vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+    aside h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink3); }
+    .feed { display: flex; flex-direction: column; gap: 7px; }
+    .ev { display: flex; gap: 8px; align-items: center; font-size: 12.5px; animation: in .35s ease-out; }
+    .ev .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+    .ev .when { color: var(--ink3); font: 11px 'JetBrains Mono', monospace; margin-left: auto; flex: none; }
+    @keyframes in { from { opacity: 0; transform: translateY(-6px); } }
+    .detail { background: var(--card); border-radius: 16px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+    .detail .h { display: flex; align-items: center; gap: 8px; }
+    .detail .h b { font-size: 15px; font-weight: 800; }
+    .detail .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12px; color: var(--ink2); }
+    .detail .kv b { color: var(--ink); font-weight: 700; }
+    .detail .tail { background: #0b0c18; border-radius: 10px; padding: 8px 10px; font: 11px/1.5 'JetBrains Mono', monospace; color: #b8c2cf; height: 120px; overflow: hidden; }
+    .detail .acts { display: flex; gap: 6px; flex-wrap: wrap; }
+    .btn { height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line2); background: var(--card); font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; }
+    .btn.primary { background: var(--ink); color: var(--page); border-color: var(--ink); }
+    .empty { color: var(--ink3); font-size: 12.5px; }
+    @media (max-width: 1200px) { .app { grid-template-columns: 64px minmax(0, 1fr) 280px; } nav a span, nav .brand span, nav .subs, nav .me span { display: none; } nav a .n { display: none; } }
+    @media (max-width: 860px) { .app { grid-template-columns: 1fr; } nav { display: none; } aside { position: static; height: auto; border: none; } .kpis { grid-template-columns: repeat(2, 1fr); }
+                                .racks { grid-template-columns: 1fr; } .drawer { grid-template-columns: 10px 1fr 92px; } .drawer svg, .drawer .ow { display: none; } }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+    <nav>
+        <div class="brand"><i class="ti ti-cpu"></i><span>Bench Master</span></div>
+        <a class="on" href="#"><i class="ti ti-layout-rows"></i><span>Placas</span><span class="n" id="n-boards"></span></a>
+        <a href="#"><i class="ti ti-server-2"></i><span>Benches</span></a>
+        <div class="subs" id="nav-benches"></div>
+        <a href="#"><i class="ti ti-lock"></i><span>Reservas</span><span class="n" id="n-resv"></span></a>
+        <a href="#"><i class="ti ti-bell"></i><span>Alertas</span><span class="n bad" id="n-alerts"></span></a>
+        <a href="#"><i class="ti ti-settings"></i><span>Ajustes</span></a>
+        <div class="sp"></div>
+        <div class="me" id="me"></div>
+    </nav>
+
+    <main>
+        <div class="crumb">Placas</div>
+        <div class="top"><span class="tag">PROTOTIPO</span><h1>Placas</h1>
+            <label class="search"><i class="ti ti-search"></i><input id="q" placeholder="Buscar placa, @usuario o chip:esp32-s3"></label></div>
+        <div class="kpis" id="kpis"></div>
+        <div class="bar">
+            <div class="seg"><button class="on">Racks</button><button title="Prototipo: solo Racks">Tabla</button><button title="Prototipo: solo Racks">Cards</button></div>
+            <div class="seg" id="order"><button data-o="slot" class="on">Por slot</button><button data-o="problems">Problemas primero</button></div>
+            <span class="hint">Cada fila: LED (titila con el log) · log de los últimos 5 min · estado · dueño</span>
+        </div>
+        <section class="racks" id="racks"></section>
+    </main>
+
+    <aside>
+        <h3>Placa</h3>
+        <div class="detail" id="detail"><div class="empty">Click en una fila para ver la placa sin salir de acá.</div></div>
+        <h3>En vivo</h3>
+        <div class="feed" id="feed"></div>
+    </aside>
+</div>
+
+<script>
+// ══ Simulación (en memoria) ═══════════════════════════════════════════════
+var ICONS = ['cat','dog','fish','butterfly','pig','deer','spider','bug','ghost','alien','rocket','planet','flame','cactus',
+             'mushroom','feather','snowflake','anchor','crown','cherry','pizza','coffee'];
+var AV_COLORS = ['#FF8A5B','#3BC9DB','#B197FC','#69DB7C','#F783AC','#74C0FC','#FFD43B','#9775FA'];
+function fnv(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; }
+function avatarHtml(name) {
+    var i = name.indexOf('/'); if (i < 0) i = name.indexOf('-');
+    var owner = (i > 0 ? name.slice(0, i) : name).toLowerCase(), h = fnv(owner), c = AV_COLORS[Math.floor(h / ICONS.length) % 8];
+    return '<span class="uav" style="color:' + c + ';background:' + c + '26"><i class="ti ti-' + ICONS[h % ICONS.length] + '"></i>' + (i > 0 ? '<i class="ti ti-robot bot"></i>' : '') + '</span>';
+}
+var STATE = {ok: ['#1FB57A', 'En línea'], panic: ['#E5484D', 'Panic'], flash: ['#7B6CF6', 'Flasheando'], test: ['#3CC3D8', 'Testeando'], off: ['#4A5072', 'Caída']};
+var USERS = ['alejo', 'facu', 'nachito', 'gus', 'alejo/ota-pr123', 'facu/ci-nightly', 'gus/wifi-degrade'];
+var NAMES = ['medidor-s3', 'lte-02', 'cooler-a', 'nvc3-01', 'modem-bg95', 'c3-wifi', 'nvh1-07', 'ota-lab', 'sigma-2', 'pilot-4',
+             'visi-11', 'lte-05', 'nvc2-3', 's3-cam', 'wifi-b', 'nvc3-09', 'test-rig', 'heladera-x', 'gw-01'];
+var LOGS = ['I (12034) wifi: connected, rssi -61', 'I (12210) mqtt: published telemetry', 'I (12890) sensor: t=4.2C h=61%',
+            'W (13001) modem: weak signal (CSQ 9)', 'I (13420) ota: no update', 'I (14011) app: tick', 'D (14102) door: closed'];
+function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+var nameI = 0;
+var benches = [{name: 'sensibox', loc: 'Rosario', n: 8, disk: '51 %', temp: '48 °C'}, {name: 'bench-chile', loc: 'Santiago', n: 6, disk: '82 %', temp: '61 °C'},
+               {name: 'sensipi02', loc: 'Rosario', n: 5, disk: '34 %', temp: '55 °C'}];
+benches.forEach(function(b) {
+    b.boards = [];
+    for (var i = 0; i < b.n; i++) b.boards.push({bench: b.name, tty: 'ttyUSB' + i, name: NAMES[nameI++ % NAMES.length], slot: i,
+        chip: pick(['esp32', 'esp32-s3', 'esp32-c3']), conn: pick(['wifi', 'lte', 'wifi+lte']), fw: '1.' + (3 + i % 3) + '.' + i,
+        state: 'ok', owner: Math.random() < .35 ? pick(USERS) : null, rate: Math.random() * 6, flash: 0, until: 0, phase: Math.random(),
+        hist: Array.from({length: 60}, function() { return Math.random() * 3; }), tail: [pick(LOGS), pick(LOGS), pick(LOGS)]});
+});
+benches[0].boards[3].state = 'off';
+benches[1].boards[2].state = 'panic'; benches[1].boards[2].until = Date.now() + 9000;
+function all() { return benches.reduce(function(a, b) { return a.concat(b.boards); }, []); }
+function emit(kind, b, text) {
+    var col = {panic: '#E5484D', flash: '#7B6CF6', test: '#3CC3D8', ok: '#1FB57A', reserve: '#E39A2D', release: '#6E7493'}[kind] || '#6E7493';
+    var el = document.createElement('div');
+    el.className = 'ev';
+    el.innerHTML = '<span class="dot" style="background:' + col + '"></span><span>' + text + '</span><span class="when">' + new Date().toTimeString().slice(0, 8) + '</span>';
+    var feed = document.getElementById('feed');
+    feed.prepend(el);
+    while (feed.children.length > 12) feed.lastChild.remove();
+}
+function simTick() {
+    var now = Date.now();
+    all().forEach(function(b) {
+        if (b.state === 'panic' && now > b.until) { b.state = 'ok'; emit('ok', b, '<b>' + b.name + '</b> arrancó de nuevo'); }
+        if (b.state === 'test' && now > b.until) { b.state = 'ok'; emit('ok', b, '<b>' + b.name + '</b>: 16/16 tests pasaron'); }
+        if (b.state === 'flash') { b.flash += 0.18 + Math.random() * .08; if (b.flash >= 1) { b.state = 'ok'; b.flash = 0; emit('ok', b, '<b>' + b.name + '</b>: flash OK, ' + b.fw); } }
+        b.rate = Math.max(0, Math.min(14, b.rate + (Math.random() - .5) * 2.5));
+        b.hist.push(b.state === 'off' ? 0 : b.state === 'flash' ? 0.2 : b.state === 'panic' ? 9 + Math.random() * 4 : b.rate);
+        b.hist.shift();
+        if (b.state !== 'off' && Math.random() < 0.5) { b.tail.push(b.state === 'panic' ? "Guru Meditation Error: Core 0 panic'ed (LoadProhibited)" : pick(LOGS)); if (b.tail.length > 7) b.tail.shift(); }
+    });
+    var live = all().filter(function(b) { return b.state === 'ok'; });
+    if (!live.length) return;
+    var r = Math.random(), b = pick(live), where = ' <span style="color:#6E7493">' + b.bench + '</span>';
+    if (r < .10) { b.state = 'panic'; b.until = now + 7000; emit('panic', b, '<b>Panic</b> en ' + b.name + where); }
+    else if (r < .20) { b.owner = b.owner || pick(USERS); b.state = 'flash'; b.flash = 0; b.fw = '1.' + (4 + Math.floor(Math.random() * 3)) + '.0';
+                        emit('flash', b, avatarHtml(b.owner) + ' <b>' + b.owner + '</b> flashea ' + b.name + where); }
+    else if (r < .27) { b.state = 'test'; b.until = now + 8000; emit('test', b, '<b>' + b.name + '</b>: corriendo tests' + where); }
+    else if (r < .34 && !b.owner) { b.owner = pick(USERS); emit('reserve', b, avatarHtml(b.owner) + ' <b>' + b.owner + '</b> reservó ' + b.name); }
+    else if (r < .40 && b.owner) { emit('release', b, avatarHtml(b.owner) + ' ' + b.owner + ' liberó ' + b.name); b.owner = null; }
+}
+setInterval(simTick, 1000);
+
+// ══ Vista ═════════════════════════════════════════════════════════════════
+var filter = 'all', order = 'slot', selected = null;
+var FILTERS = [['all', 'En línea', function(b) { return b.state !== 'off'; }],
+               ['free', 'Libres', function(b) { return b.state === 'ok' && !b.owner; }],
+               ['resv', 'Reservadas', function(b) { return !!b.owner; }],
+               ['bad', 'Con problemas', function(b) { return b.state === 'panic' || b.state === 'off'; }],
+               ['down', 'Benches caídos', null]];
+function setHtml(el, html) { if (el._h !== html) { el.innerHTML = html; el._h = html; } }
+function pill(b) { var s = STATE[b.state]; return '<span class="pill" style="background:' + s[0] + '26;color:' + s[0] + '">' + s[1] + (b.state === 'flash' ? ' ' + Math.round(b.flash * 100) + '%' : '') + '</span>'; }
+function ownHtml(b) { return b.owner ? '<span class="own">' + avatarHtml(b.owner) + b.owner + '</span>' : (b.state === 'ok' ? '<span class="free">libre</span>' : ''); }
+function led(b, dt, t) {
+    b.phase += dt * (0.6 + b.rate);
+    if (b.state === 'panic') return ['#E5484D', Math.sin(t * 9) > 0];
+    if (b.state === 'flash') return ['#7B6CF6', true];
+    if (b.state === 'test') return ['#3CC3D8', (b.phase % 1) < .5];
+    if (b.state === 'off') return ['#4A5072', false];
+    return ['#1FB57A', (b.phase % 1) < .25];
+}
+function paintLed(el, b, dt, t) { var l = led(b, dt, t); el.style.background = l[1] ? l[0] : l[0] + '40'; el.style.color = l[0]; el.classList.toggle('on', l[1]); }
+
+function build() {
+    document.getElementById('nav-benches').innerHTML = benches.map(function(b) {
+        return '<a href="#"><span>' + b.name + '</span><span class="led" data-bench="' + b.name + '"></span></a>';
+    }).join('');
+    document.getElementById('me').innerHTML = avatarHtml('alejo') + '<span>alejo · admin</span>';
+    document.getElementById('racks').innerHTML = benches.map(function(bench) {
+        return '<div class="rack"><div class="rack-h"><div class="av"><i class="ti ti-server-2"></i></div><div><b>' + bench.name + '</b><div class="s">' +
+               bench.loc + ' · ' + bench.boards.length + ' placas</div></div><div class="chips"><span class="chip"><i class="ti ti-database"></i>' + bench.disk +
+               '</span><span class="chip' + (parseInt(bench.temp) > 58 ? ' warn' : '') + '"><i class="ti ti-temperature"></i>' + bench.temp + '</span>' +
+               '<button class="icon" title="Mantenimiento"><i class="ti ti-tools"></i></button></div></div><div class="rows" data-bench="' + bench.name + '">' +
+               bench.boards.map(function(b) {
+                   return '<div class="drawer" data-id="' + bench.name + '/' + b.tty + '"><span class="led"></span><div><div class="nm">' + b.name + '</div><div class="meta">' +
+                          b.chip + ' · ' + b.conn + '</div></div><svg viewBox="0 0 300 26" preserveAspectRatio="none"><path class="area"/><polyline class="spark"/></svg>' +
+                          '<div class="st"><span class="p"></span><div class="prog"><i style="width:0"></i></div></div><div class="ow"></div></div>';
+               }).join('') + '</div></div>';
+    }).join('');
+    document.querySelectorAll('.drawer').forEach(function(el) {
+        var id = el.dataset.id.split('/');
+        el._b = benches.filter(function(x) { return x.name === id[0]; })[0].boards.filter(function(x) { return x.tty === id[1]; })[0];
+        el.onclick = function() { selected = el._b; renderDetail(); };
+    });
+}
+
+function renderKpis() {
+    var bs = all();
+    document.getElementById('kpis').innerHTML = FILTERS.map(function(f) {
+        var n = f[2] ? bs.filter(f[2]).length : 0;
+        var val = f[0] === 'all' ? n + '<small> / ' + bs.length + '</small>' : n;
+        return '<button class="kpi' + (f[0] === 'bad' && n ? ' bad' : '') + (filter === f[0] ? ' on' : '') + '" data-f="' + f[0] + '"><p>' + f[1] + '</p><b>' + val + '</b></button>';
+    }).join('');
+    document.getElementById('n-boards').textContent = bs.length;
+    document.getElementById('n-resv').textContent = bs.filter(function(b) { return b.owner; }).length;
+    document.getElementById('n-alerts').textContent = bs.filter(function(b) { return b.state === 'panic'; }).length || '';
+}
+document.getElementById('kpis').addEventListener('click', function(e) {
+    var k = e.target.closest('[data-f]'); if (!k) return;
+    filter = filter === k.dataset.f ? 'all' : k.dataset.f; renderKpis();
+});
+document.getElementById('order').addEventListener('click', function(e) {
+    var o = e.target.closest('[data-o]'); if (!o) return;
+    order = o.dataset.o;
+    this.querySelectorAll('button').forEach(function(b) { b.classList.toggle('on', b.dataset.o === order); });
+});
+
+function renderDetail() {
+    var b = selected, el = document.getElementById('detail');
+    if (!b) return;
+    setHtml(el, '<div class="h"><span class="led" id="d-led"></span><b>' + b.name + '</b>' + pill(b) + '</div>' +
+        '<div class="kv"><span>Bench</span><b>' + b.bench + ' · ' + b.tty + '</b><span>Chip</span><b>' + b.chip + ' · ' + b.conn + '</b><span>Firmware</span><b>' + b.fw + '</b>' +
+        '<span>Reserva</span><b>' + (b.owner ? avatarHtml(b.owner) + ' ' + b.owner : 'libre') + '</b><span>Log</span><b>' + b.rate.toFixed(1) + ' líneas/s</b></div>' +
+        '<div class="tail">' + b.tail.map(function(l) { return '<div' + (/panic|Guru/.test(l) ? ' style="color:#FF8D95"' : /^W/.test(l) ? ' style="color:#E39A2D"' : '') + '>' +
+            l.replace(/</g, '&lt;') + '</div>'; }).join('') + '</div>' +
+        '<div class="acts"><button class="btn primary"><i class="ti ti-terminal-2"></i>Abrir monitor</button>' +
+        (b.owner ? '<button class="btn"><i class="ti ti-lock-open"></i>Liberar</button>' : '<button class="btn"><i class="ti ti-lock-plus"></i>Reservar</button>') +
+        '<button class="btn"><i class="ti ti-copy"></i>Copiar</button></div>');
+}
+setInterval(function() { if (selected) renderDetail(); }, 1000);
+
+function frame(dt, t) {
+    var f = FILTERS.filter(function(x) { return x[0] === filter; })[0];
+    var q = document.getElementById('q').value.trim().toLowerCase();
+    document.querySelectorAll('.rows').forEach(function(rows) {
+        var list = Array.prototype.slice.call(rows.children);
+        if (order === 'problems') {
+            var rank = {panic: 0, off: 1, flash: 2, test: 3, ok: 4};
+            list.sort(function(a, b) { return rank[a._b.state] - rank[b._b.state] || a._b.slot - b._b.slot; });
+        } else list.sort(function(a, b) { return a._b.slot - b._b.slot; });
+        list.forEach(function(el, i) { if (rows.children[i] !== el) rows.insertBefore(el, rows.children[i]); });
+    });
+    document.querySelectorAll('.drawer').forEach(function(el) {
+        var b = el._b, col = STATE[b.state][0];
+        var match = (!f[2] || filter === 'all' || f[2](b)) &&
+                    (!q || (b.name + ' ' + b.chip + ' ' + b.conn + ' ' + (b.owner ? '@' + b.owner : '') + ' chip:' + b.chip).toLowerCase().indexOf(q) >= 0);
+        el.className = 'drawer ' + b.state + (b === selected ? ' sel' : '') + (match ? '' : ' dim');
+        paintLed(el.querySelector('.led'), b, dt, t);
+        setHtml(el.querySelector('.p'), pill(b));
+        setHtml(el.querySelector('.ow'), ownHtml(b));
+        el.querySelector('.prog i').style.width = (b.state === 'flash' ? b.flash * 100 : 0) + '%';
+        var pts = b.hist.map(function(v, k) { return (k * 300 / 59).toFixed(1) + ',' + (25 - Math.min(v, 14) / 14 * 22).toFixed(1); });
+        var sp = el.querySelector('.spark'), ar = el.querySelector('.area');
+        sp.setAttribute('points', pts.join(' ')); sp.setAttribute('stroke', col);
+        ar.setAttribute('d', 'M0,26 L' + pts.join(' L') + ' L300,26 Z'); ar.setAttribute('fill', col);
+    });
+    document.querySelectorAll('#nav-benches .led').forEach(function(l) {
+        var bs = benches.filter(function(x) { return x.name === l.dataset.bench; })[0].boards;
+        var c = bs.some(function(b) { return b.state === 'panic'; }) ? '#E5484D' : '#1FB57A';
+        l.style.background = c;
+    });
+    var dl = document.getElementById('d-led');
+    if (dl && selected) paintLed(dl, selected, 0, t);
+}
+
+build();
+renderKpis();
+setInterval(renderKpis, 1000);
+var last = performance.now();
+requestAnimationFrame(function loop(now) {
+    var dt = Math.min((now - last) / 1000, 0.05); last = now;
+    frame(dt, now / 1000);
+    requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>
