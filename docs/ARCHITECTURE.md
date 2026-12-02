@@ -378,7 +378,7 @@ boot ─────► devremote.service ────────────�
 | `GET /api/activity?hours=24` | Por placa: reinicios, panics, flashes, boot loops y reservas por hora (hasta 168: el dashboard ofrece 24 h y 7 d), y eventos recientes notables con su `cursor` (el master abre el monitor en el evento) (`benchinfo.activity`). Lo de adentro de una corrida de tests va aparte (`test_boot`, `test_panic`; `test`/`test_fail` = casos terminados) y no avisa |
 | `GET /api/bench/cleanup?days=N`, `POST /api/bench/cleanup` `{days?}` | Liberar espacio (`cleanup.py`): vista previa (cuántas sesiones de log rotadas y flasheos de más de N días, default 14, y cuánto pesan) y borrarlos (como root, `sudo -n`). Quedan la sesión en curso y el último flasheo de cada placa |
 | `GET /api/update`, `POST /api/update` `{ref?, force?}` | Estado del último update y PIN; lanzar `espbench-update` (§13) |
-| `GET /api/version` | `{app: "espbench", version, name, id, location, auth}` (`id` = MAC de la máquina): identidad del bench para bench-master (`name` sale de `/opt/esp/bench_name` o del hostname; `location`, de `geo.location()`: `{label, city, region, country, lat, lon, tz, source: auto\|manual, ts, stale}` o `null`) y si hay token de la API |
+| `GET /api/version` | `{app: "espbench", version, name, id, location, auth, features}` (`id` = MAC de la máquina): identidad del bench para bench-master (`name` sale de `/opt/esp/bench_name` o del hostname; `location`, de `geo.location()`: `{label, city, region, country, lat, lon, tz, source: auto\|manual, ts, stale}` o `null`), si hay token de la API y `features`: lo que soporta esta API (`api.FEATURES`; la UI del master lo mira en vez de adivinar por 404, §12) |
 | `PATCH /api/bench` `{location}` | Override manual de la ubicación (texto hasta 60 caracteres, sin control ni formato Unicode Cf; `source: "manual"`); `""`/`null` lo borra y vuelve la automática. Devuelve la `location` resultante. Lo usa el header del dashboard |
 | `GET /api/devices`, `GET /api/device/{tty}`, `GET /api/device/by-key/{key}` | `DeviceRegistry` |
 | `PATCH /api/devices/{mac}` `{device_key?, note?, props?, props_add?, props_remove?, user?}` | Renombrar, nota y propiedades de la placa (`devices.json`, ver "Nota y propiedades") |
@@ -548,7 +548,7 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
   `ttyUSB` al que apunta). El estado, la MAC y el puerto salen de
   `run/<tty>.json`. Sin estado runtime, cae al esquema anterior (`tmux
   has-session`, `logs/<tty>/mac`).
-- **URLs relativas** en todo el frontend (`api/...`, `style.css`, `ws/...` vía `EB.wsUrl`): la misma página funciona servida directo (`/`) o a través del proxy de bench-master (`/bench/<nombre>/`).
+- **URLs relativas** en todo el frontend (`api/...`, `style.css`, `ws/...` vía `EB.wsUrl`): la misma página funciona servida directo (`/`) o en la app de bench-master, que la sirve con `<base href="/bench/<nombre>/">` (§12).
 - `LogStreamer` sigue el `log_path` que publica el device. Cuando el archivo rota
   (cambió el inode), lo lee desde el principio.
 - `devices.json` (MAC → nombre amigable + modelo de HW) lo comparten todos los
@@ -697,7 +697,9 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
       ├─ espbench (CLI) sin host → scan_cached (lista de benches 30 s) → ls de todos / resolve(<dev>) (§11)
       └─ master/app.py  poll cada 5 s → BenchCache
                           ├─ /api/benches, /api/devices, /api/resolve/{key}
-                          └─ /bench/<nombre>/... → proxy HTTP + WS al dashboard de ese bench
+                          ├─ /, /benches, /benches/<n>, /benches/<n>/<tty>, /reservas, /alertas, /ajustes
+                          │     la app (D14): una sola UI, servida de este clone
+                          └─ /bench/<nombre>/... → .js/.css de este clone (D13); api/ y ws/ → proxy al bench
 ```
 
 - **Identidad**: la MAC de la máquina (`id` en `/api/version`, `benchinfo.host_id`: eth0/end0/wlan0 antes que las
@@ -710,8 +712,26 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
 - **Resolve**: device_key, SN, MAC, tty, `<dev>@<bench>` o `<bench>/<tty>`. Si la key está en dos benches, error
   con los dos (`ResolveError.kind == "ambiguous"`, `hits`): no se elige uno al azar para flashear.
 - **Offline**: el bench queda en la lista con el último snapshot de sus devices (en memoria).
-- **Proxy**: sirve el frontend del propio bench (consistente con su API) bajo `/bench/<nombre>/`; por eso el
-  frontend usa URLs relativas (§8).
+- **La UI la sirve el master (D13)**: los `.js` y `.css` de `remote/dashboard/` (lista blanca: un nombre simple
+  con esa extensión que exista en el clone) salen del master aunque el bench tenga otra versión; `/bench/<n>/` y
+  `/bench/<n>/device.html?tty=` redirigen a su página de la app (con `?q=`, `?at=`, `?ev=`). Por el proxy pasan solo
+  `api/`, `ws/` y lo que no esté en la lista. Actualizar la máquina del master actualiza lo que se ve de todos los
+  benches; la Pi sigue haciendo cumplir locks y reservas, y conserva su dashboard en el 8080 como respaldo (los
+  mismos archivos, sin el menú lateral).
+- **UI nueva contra API vieja**: `/api/version` trae `features` (`props`, `ack`, `location`, `health`, `activity`,
+  `update`, `cleanup`, `wifi`, `wifi-degrade`, `test`, `logcat`, `reserve`; `api.FEATURES`, solo se agregan). La UI
+  decide con `EB.hasFeature` qué pedir y qué mostrar; un bench sin `features` (anterior) da `null` y la UI sigue como
+  antes (el 404 de `/api/properties`, `EB.metaSupported`).
+- **La app (D14)**: menú lateral (`nav.js`) con Placas (`/`, la grilla de todas), Benches (`/benches`; cada uno en
+  `/benches/<n>` con pestañas Resumen, Placas, WiFi, Propiedades y Mantenimiento), Reservas (por usuario con sus
+  agentes), Alertas y Ajustes. El monitor de una placa abre adentro (`/benches/<n>/<tty>`, el `device.html` de este
+  clone) con migas `Benches › <bench> › <placa>`. Las páginas de un bench llevan `<base href="/bench/<n>/">` (lo pone
+  el master): su código relativo (`api/...`, el WebSocket, `meta.js`, `bench.js`) va a ese bench sin cambios, y
+  `EB.basePath` mapea `/benches/<n>/...` a `/bench/<n>/` (la clave del token de `auth.js` es la misma).
+- **Escrituras desde el master**: nota, propiedades, nombre, ACK, liberar/forzar una reserva, WiFi, ubicación,
+  catálogo, update y limpieza van al bench por el proxy, por `EBAuth.fetch`, con el catálogo de ese bench
+  (`EBMeta.forBench`). Antes de F1, con el token de la API de cada bench (`eb.apiToken:/bench/<n>/`); con F1, el
+  usuario.
 - **Seguridad**: el master escucha en 127.0.0.1 y rechaza `Host` ajeno (DNS rebinding) y escrituras/WebSocket con
   `Origin` ajeno (CSRF). El control de acceso a los benches es de Tailscale: ver `docs/security.md`.
 

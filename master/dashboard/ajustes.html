@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ajustes · Bench Master</title>
+    <script src="/shared/theme.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/app.js"></script>
+</head>
+<body>
+<!-- Ajustes de este navegador: notificaciones, tema, lo que quedó guardado (par de reserva, tokens). Usuarios: F1. -->
+<main class="app-main">
+    <header class="page-h"><h1>Ajustes</h1><span class="dim">De este navegador</span></header>
+    <div class="grid2">
+        <section class="card">
+            <div class="card-h"><div><h2>Notificaciones y tema</h2></div></div>
+            <div class="setting"><i class="ti ti-bell-ringing" aria-hidden="true"></i>
+                <div class="tx"><b>Notificaciones del sistema</b><span>Panics, boot loops, placas sin log, tests con fallas y benches caídos que aparecen con una página del master abierta</span></div>
+                <button class="switch" id="notify" role="switch" aria-checked="false" aria-label="Notificaciones"></button></div>
+            <div class="setting"><i class="ti ti-moon" aria-hidden="true"></i>
+                <div class="tx"><b>Tema</b><span>Claro u oscuro (sin elegir, el del sistema)</span></div>
+                <div class="seg" id="theme" role="group" aria-label="Tema"><button data-t="light">Claro</button><button data-t="dark">Oscuro</button><button data-t="">Sistema</button></div></div>
+        </section>
+        <section class="card">
+            <div class="card-h"><div><h2>Guardado en este navegador</h2><div class="sub">Para escribir en los benches</div></div></div>
+            <div id="saved"></div>
+        </section>
+        <section class="card">
+            <div class="card-h"><div><h2>Usuarios</h2></div></div>
+            <div class="todo">Llega con F1 (spec bench-v3 §4): usuarios fijos con clave y roles, login en el master y los agentes de cada usuario.
+                Hasta entonces, cada bench con token de la API lo pide al escribir y las reservas van con un <code>lock_user</code>/<code>lock_token</code>.</div>
+        </section>
+    </div>
+</main>
+
+<script>
+    var esc = EB.escapeHtml;
+    EBApp.start();
+
+    function syncNotify() { document.getElementById('notify').setAttribute('aria-checked', EBApp.notifyOn() ? 'true' : 'false'); }
+    document.getElementById('notify').addEventListener('click', function() {
+        EBApp.setNotify(!EBApp.notifyOn()).catch(function(e) {
+            EBUi.modal({title: 'Notificaciones', html: esc(e.message), actions: [{id: 'cancel', label: 'Cerrar'}]});
+        }).then(syncNotify);
+    });
+    syncNotify();
+
+    // Tema: theme.js lo guarda en eb.theme; "Sistema" lo borra y sigue a prefers-color-scheme.
+    function themeSaved() { try { return localStorage.getItem('eb.theme') || ''; } catch (e) { return ''; } }
+    function syncTheme() {
+        var t = themeSaved();
+        document.querySelectorAll('#theme button').forEach(function(b) { b.classList.toggle('on', b.dataset.t === t); });
+    }
+    document.getElementById('theme').addEventListener('click', function(e) {
+        var b = e.target.closest('button[data-t]');
+        if (!b) return;
+        var t = b.dataset.t;
+        try { if (t) localStorage.setItem('eb.theme', t); else localStorage.removeItem('eb.theme'); } catch (e2) {}
+        document.documentElement.dataset.theme = t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        if (window.EBTheme) EBTheme.sync();
+        syncTheme();
+    });
+    syncTheme();
+
+    // Lo guardado para escribir: el par de reserva (eb.lockUser/eb.lockToken) y el token de la API de cada bench
+    // (eb.apiToken:/bench/<n>/, la clave de auth.js). Se puede olvidar.
+    function saved() {
+        var out = [];
+        try {
+            var u = localStorage.getItem('eb.lockUser');
+            if (u) out.push({keys: ['eb.lockUser', 'eb.lockToken'], label: 'Par de reserva', value: u + ' · token guardado'});
+            for (var i = 0; i < localStorage.length; i++) {
+                var k = localStorage.key(i), m = /^eb\.apiToken(?::\/bench\/([^/]+)\/)?$/.exec(k || '');
+                if (m) out.push({keys: [k], label: 'Token de la API', value: m[1] ? decodeURIComponent(m[1]) : 'sin bench (viejo)'});
+            }
+        } catch (e) {}
+        return out;
+    }
+    function renderSaved() {
+        document.getElementById('saved').innerHTML = saved().map(function(s, i) {
+            return '<div class="setting"><i class="ti ti-key" aria-hidden="true"></i><div class="tx"><b>' + esc(s.label) + '</b><span>' + esc(s.value) + '</span></div>' +
+                   '<button class="pill sm" data-i="' + i + '">Olvidar</button></div>';
+        }).join('') || '<div class="dim">Nada guardado.</div>';
+    }
+    document.getElementById('saved').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-i]');
+        if (!b) return;
+        saved()[+b.dataset.i].keys.forEach(function(k) { try { localStorage.removeItem(k); } catch (e2) {} });
+        renderSaved();
+    });
+    renderSaved();
+</script>
+</body>
+</html>
