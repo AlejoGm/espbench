@@ -148,7 +148,7 @@ def test_send_returns_cursor_before_send_and_records_event(tmux):
     assert r["cursor"] == f"c:{SID}:{size}"
     (ev,) = [e for e in api_events() if e["type"] == "send"]
     assert ev["cursor"] == r["cursor"] and ev["by"] == "api"
-    assert ev["detail"] == {"text": "help", "enter": True, "user": "alejo"}
+    assert ev["detail"] == {"text": "help", "enter": True, "user": "alejo", "auth": "pair"}
 
 
 def test_send_failed_is_not_an_event(monkeypatch):
@@ -487,7 +487,7 @@ def test_command_records_event_with_cursor(tmux):
     r = run(api.device_command("ttyUSB0", "reset", {"lock_user": "alejo"}))
     assert r["cursor"] == f"c:{SID}:{log.stat().st_size}"
     (ev,) = api_events()
-    assert ev["type"] == "command" and ev["detail"] == {"command": "reset", "user": "alejo"}
+    assert ev["type"] == "command" and ev["detail"] == {"command": "reset", "user": "alejo", "auth": "pair"}
 
 
 def test_command_cursor_is_taken_before_the_keys(monkeypatch):
@@ -617,7 +617,7 @@ def test_unlock_records_release_and_force_drops_without_the_pair():
     locks.write("ttyUSB0", locks.Lock("juan", "x"))                 # lock del flash, con el par
     assert run(api.device_unlock("ttyUSB0", {"lock_user": "juan", "lock_token": "x"}))["ok"]
     last = [e for e in api_events() if e["type"] == "release"][-1]["detail"]
-    assert last == {"user": "juan", "expires": None}
+    assert last == {"user": "juan", "expires": None, "auth": "pair"}
 
 
 def test_forced_unlock_needs_the_api_token(tmux):
@@ -645,12 +645,12 @@ def test_devremote_reset_records_event_with_who_forced(tmux):
     r = run(api.devremote_reset("ttyUSB0", {"force": True, "lock_user": "dash"}, request=req))
     assert r["ok"]
     (ev,) = [e for e in api_events() if e["type"] == "command"]
-    assert ev["detail"] == {"command": "restart-session", "user": "dash", "forced": True,
+    assert ev["detail"] == {"command": "restart-session", "user": "dash", "auth": "pair", "forced": True,
                             "by_user": "dash", "by_host": "10.0.0.3"}
     assert ev["cursor"].startswith(f"c:{SID}:")
     run(api.devremote_reset("ttyUSB0", {"lock_user": "alejo", "lock_token": "t0k"}))       # el dueño: sin forced
     assert [e for e in api_events() if e["type"] == "command"][-1]["detail"] == \
-        {"command": "restart-session", "user": "alejo"}
+        {"command": "restart-session", "user": "alejo", "auth": "pair"}
 
 
 def test_send_tmux_session_missing_is_session_down(monkeypatch):
@@ -734,7 +734,8 @@ def test_version_identifies_bench(monkeypatch):
     paths.version_file().write_text("0.13.0\n")
     monkeypatch.setattr(api.benchinfo, "this_host_id", lambda: "dc:a6:32:01:02:03")
     assert run(api.get_version()) == {"app": "espbench", "version": "0.13.0", "name": "sensipi02",
-                                      "id": "dc:a6:32:01:02:03", "location": None, "auth": False}
+                                      "id": "dc:a6:32:01:02:03", "location": None, "auth": False,
+                                      "users": None}
     paths.bench_name_file().write_text("lab-cordoba\n")
     assert run(api.get_version())["name"] == "lab-cordoba"
 
@@ -1044,3 +1045,146 @@ def test_refresh_location_failures(monkeypatch):
     with pytest.raises(HTTPException) as e:
         run(api.refresh_bench_location())
     assert err(e) == (502, "unexpected")
+
+
+# ---------- usuarios (spec bench-v3 §4.3/§4.4): principal, reglas de dueño y roles ----------
+
+def _users(mode="optional", **roles):
+    import common
+    doc = common.empty_users_doc(mode)
+    keys = {}
+    for name, role in roles.items():
+        doc, keys[name] = common.users_change(doc, "add", name, role)
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    return {n: f"Bearer {n}:{k}" for n, k in keys.items()}
+
+
+def _as(agent=None):
+    return types.SimpleNamespace(headers={"x-espbench-agent": agent} if agent else {}, client=None)
+
+
+def test_reserve_with_user_is_held_by_the_principal(tmux):
+    from server import locks
+    b = _users(alejo="user")
+    board()
+    r = run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, authorization=b["alejo"], request=_as("ota")))
+    assert r["user"] == "alejo/ota"
+    lock = locks.read("ttyUSB0")
+    assert (lock.user, lock.token) == ("alejo/ota", "~auth")
+    (ev,) = [e for e in api_events() if e["type"] == "reserve"]
+    assert ev["detail"]["user"] == "alejo/ota" and ev["detail"]["auth"] == "user"
+
+
+def test_owner_rules_table(tmux):
+    """Tabla de §4.3: el dueño y su agente escriben y liberan lo del otro (D4); entre hermanos 409; otro usuario
+    423 al escribir y 403 al liberar."""
+    from server import locks
+    b = _users(alejo="user", facu="user")
+    board()
+    run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, authorization=b["alejo"], request=_as("a")))
+    # el usuario sobre su agente: escribe y renueva sin cambiarle el dueño
+    assert run(api.device_send("ttyUSB0", {"text": "x", "require_reservation": True}, authorization=b["alejo"]))["ok"]
+    r = run(api.device_reserve("ttyUSB0", {"ttl_s": 1200}, authorization=b["alejo"]))
+    assert r["user"] == "alejo/a" and locks.read("ttyUSB0").user == "alejo/a"
+    assert [e for e in api_events() if e["type"] == "reserve"][-1]["detail"]["holder"] == "alejo/a"
+    # hermano: no escribe, no libera, no reserva
+    with pytest.raises(HTTPException) as e:
+        run(api.device_send("ttyUSB0", {"text": "x"}, authorization=b["alejo"], request=_as("b")))
+    assert err(e) == (409, "locked") and "agente" in e.value.detail["message"]
+    with pytest.raises(HTTPException) as e:
+        run(api.device_release("ttyUSB0", {}, authorization=b["alejo"], request=_as("b")))
+    assert err(e) == (409, "locked")
+    with pytest.raises(HTTPException) as e:
+        run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"], request=_as("b")))
+    assert err(e) == (409, "locked")
+    # otro usuario
+    with pytest.raises(HTTPException) as e:
+        run(api.device_send("ttyUSB0", {"text": "x"}, authorization=b["facu"]))
+    assert err(e) == (423, "locked")
+    with pytest.raises(HTTPException) as e:
+        run(api.device_release("ttyUSB0", {}, authorization=b["facu"]))
+    assert err(e) == (403, "token_mismatch")
+    with pytest.raises(HTTPException) as e:
+        run(api.device_send("ttyUSB0", {"text": "x", "force": True}, authorization=b["facu"]))
+    assert err(e) == (403, "forbidden")                     # forzar es de admin
+    # el dueño libera lo de su agente: evento con el que la tenía y quién la soltó
+    assert run(api.device_release("ttyUSB0", {}, authorization=b["alejo"]))["user"] == "alejo/a"
+    rel = [e for e in api_events() if e["type"] == "release"][-1]["detail"]
+    assert rel["user"] == "alejo/a" and rel["by_user"] == "alejo" and rel["auth"] == "user"
+    # el agente sobre una placa de su usuario: todo (D4)
+    run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, authorization=b["alejo"]))
+    assert run(api.device_command("ttyUSB0", "reset", {"require_reservation": True}, authorization=b["alejo"],
+                                  request=_as("ota")))["ok"]
+    assert run(api.device_release("ttyUSB0", {}, authorization=b["alejo"], request=_as("ota")))["ok"]
+    assert locks.read("ttyUSB0") is None
+
+
+def test_user_and_pair_do_not_own_each_other(tmux):
+    """Un par con el mismo nombre no es el usuario, y el usuario no toma un lock heredado (lo suelta un admin)."""
+    from server import locks
+    b = _users(alejo="user", jefa="admin")
+    board()
+    reserve("alejo", "t0k")
+    with pytest.raises(HTTPException) as e:
+        run(api.device_release("ttyUSB0", {}, authorization=b["alejo"]))
+    assert err(e) == (403, "token_mismatch")
+    with pytest.raises(HTTPException) as e:
+        run(api.device_release("ttyUSB0", {"lock_user": "alejo", "lock_token": "~auth"}))
+    assert err(e) == (400, "bad_request")
+    r = run(api.device_unlock("ttyUSB0", {"force": True}, authorization=b["jefa"]))
+    assert r["forced"] and locks.read("ttyUSB0") is None
+    rel = [e for e in api_events() if e["type"] == "release"][-1]["detail"]
+    assert rel["by_user"] == "jefa" and rel["user"] == "alejo" and rel["auth"] == "user"
+
+
+def test_force_unlock_by_user_needs_admin_except_own_agents(tmux):
+    from server import locks
+    b = _users(alejo="user", facu="user")
+    board()
+    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"], request=_as("ota")))
+    with pytest.raises(HTTPException) as e:
+        run(api.device_unlock("ttyUSB0", {"force": True}, authorization=b["facu"]))
+    assert err(e) == (403, "forbidden")
+    r = run(api.device_unlock("ttyUSB0", {"force": True}, authorization=b["alejo"]))    # lo de su agente
+    assert r["ok"] and r["forced"] is False and locks.read("ttyUSB0") is None
+
+
+def test_roles_per_endpoint(tmux):
+    b = _users(alejo="user", bm="archiver", jefa="admin")
+    board()
+    with pytest.raises(HTTPException) as e:
+        run(api.device_send("ttyUSB0", {"text": "x"}, authorization=b["bm"]))
+    assert err(e) == (403, "forbidden")
+    with pytest.raises(HTTPException) as e:
+        run(api.delete_property_value("chip", "esp32", authorization=b["alejo"]))
+    assert err(e) == (403, "forbidden")
+    with pytest.raises(HTTPException) as e:
+        run(api.patch_bench({"location": "Lab"}, authorization=b["alejo"]))
+    assert err(e) == (403, "forbidden")
+    assert run(api.patch_bench({"location": "Lab"}, authorization=b["jefa"]))["ok"]
+    with pytest.raises(HTTPException) as e:
+        run(api.device_send("ttyUSB0", {"text": "x"}, authorization="Bearer alejo:mal"))
+    assert err(e) == (401, "auth")
+
+
+def test_patch_device_user_is_the_principal(tmux):
+    b = _users(alejo="user")
+    board()
+    from server.device_registry import DevicesFile
+    DevicesFile().update_device_key(MAC, "placa-1")
+    r = run(api.patch_device(MAC, {"note": "probando", "user": "otro"}, authorization=b["alejo"], request=_as("ci")))
+    assert r["note_by"] == "alejo/ci"
+    (ev,) = [e for e in api_events() if e["type"] == "note"]
+    assert ev["detail"] == {"text": "probando", "user": "alejo/ci", "auth": "user"}
+
+
+def test_required_mode_pair_alone_is_not_enough(tmux):
+    b = _users("required", alejo="user")
+    board()
+    with pytest.raises(HTTPException) as e:
+        reserve()
+    assert err(e) == (401, "auth")
+    assert run(api.device_send("ttyUSB0", {"text": "x"}, authorization=b["alejo"]))["ok"]
+    set_token("s3cret")                                    # admin heredado + par
+    assert run(api.device_reserve("ttyUSB0", {"lock_user": "x", "lock_token": "y"}, authorization="Bearer s3cret"))["ok"]

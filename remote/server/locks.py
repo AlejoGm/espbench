@@ -21,6 +21,14 @@ archivo van escapados, ':' → %3A y '%' → %25, así ':' sigue siendo solo el
 separador. Un par sin ':' ni '%' queda igual que siempre. Un lock viejo con ':'
 literal en el token se sigue leyendo como permanente (token = el resto).
 
+Con usuarios (users.json, docs/specs/bench-v3.md §4.3): `user` es el principal
+(`alejo` o `alejo/ota-pr123`; '/' no necesita escape) y el token es el centinela
+`~auth` (AUTH_TOKEN): "alejo/ota:~auth:<expires>:<mac>". Un par nunca puede
+tener ese token (lo rechazan api y protocol), así que solo lo escribe un pedido
+autenticado. `relation()` dice qué es un pedido respecto del dueño del lock
+(mismo principal, el usuario sobre su agente, el agente sobre su usuario,
+agentes hermanos, otro): las reglas de quién escribe y quién libera.
+
 Lo usan los dos procesos: el del device (protocol.LockStore, remote_esp32 al
 arrancar) y el del api. Todo leer-decidir-escribir va dentro de exclusive(tty):
 flock sobre locks/<tty>.lck (aparte, porque el lock en sí se reemplaza con
@@ -38,6 +46,12 @@ import time
 from typing import Optional
 
 from server import paths
+
+AUTH_TOKEN = "~auth"
+
+# relation(): lo que deja escribir (send, flash, reset, test) y liberar/renovar sin forzar.
+SELF, OWNER, AGENT, SIBLING, MISMATCH, OTHER = "self", "owner", "agent", "sibling", "mismatch", "other"
+MINE = (SELF, OWNER, AGENT)
 
 _EXT_RE = re.compile(r"(?P<token>[^:]*):(?P<expires>\d+)(?::(?P<mac>[0-9A-Fa-f]{12}))?")
 
@@ -73,6 +87,37 @@ class Lock:
         return dt.datetime.fromtimestamp(self.expires).astimezone().isoformat(timespec="seconds")
 
 
+def owner_of(principal: str) -> str:
+    """`alejo/ota` → `alejo`."""
+    return principal.split("/", 1)[0]
+
+
+def relation(lock: "Lock", user: str, token: str) -> str:
+    """Qué es el pedido (user, token) respecto del lock (tabla de la spec bench-v3 §4.3, con D4):
+
+    - SELF: el mismo holder (mismo principal autenticado, o el mismo par).
+    - OWNER: el usuario sobre un lock de su agente (`alejo` sobre `alejo/ota`).
+    - AGENT: un agente sobre un lock de su usuario (`alejo/ota` sobre `alejo`): actúa como su usuario (D4).
+    - SIBLING: dos agentes del mismo usuario (`alejo/a` vs `alejo/b`): nada.
+    - MISMATCH: el mismo lock_user con otro lock_token (par viejo): token_mismatch, como siempre.
+    - OTHER: cualquier otro (otro usuario, o un par contra un lock autenticado y al revés).
+    """
+    if lock.user == user and lock.token == token:
+        return SELF
+    if lock.token == AUTH_TOKEN and token == AUTH_TOKEN:
+        lo, po = owner_of(lock.user), owner_of(user)
+        if lo != po:
+            return OTHER
+        if user == po:
+            return OWNER
+        if lock.user == lo:
+            return AGENT
+        return SIBLING
+    if AUTH_TOKEN in (lock.token, token):
+        return OTHER
+    return MISMATCH if lock.user == user else OTHER
+
+
 def normalize_mac(mac: Optional[str]) -> Optional[str]:
     if not mac:
         return None
@@ -80,8 +125,9 @@ def normalize_mac(mac: Optional[str]) -> Optional[str]:
 
 
 def valid_credential(value: str) -> bool:
-    """No vacío y sin saltos de línea (el archivo es una línea). ':' sí: se escapa."""
-    return bool(value) and "\n" not in value and "\r" not in value
+    """No vacío y sin saltos de línea (el archivo es una línea). ':' sí: se escapa. El centinela de los locks
+    autenticados (`~auth`) no vale como lock_token de un par."""
+    return bool(value) and "\n" not in value and "\r" not in value and value != AUTH_TOKEN
 
 
 _UNESC_RE = re.compile(r"%(25|3[Aa])")
