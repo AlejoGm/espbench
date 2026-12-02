@@ -4,7 +4,7 @@ Estado: **propuesta, decisiones tomadas** · sin implementar · 2026-12-02
 
 Sale de una charla con Alejo (2026-12-01) y de una revisión de UX del código (dashboard del bench, monitor, bench-master,
 CLI e infra). Las decisiones (D1–D12) se tomaron con Alejo el 2026-12-02: la lista está en §8 y cada una se cita donde
-aplica. D13 se sumó el 2026-12-02, en la misma charla.
+aplica. D13 y D14 se sumaron el 2026-12-02, en la misma charla.
 
 Base: `main` en 0.58.0, con bench-master corriendo como servicio en la sensibox
 ([#21 — "feat(master): run bench-master on a bench for the whole team"](https://github.com/AlejoGm/espbench/pull/21)).
@@ -603,6 +603,30 @@ El master pasa a ser **el host de lo visual**: sirve con sus propios archivos el
   yendo al bench, un archivo fuera de la lista va al proxy.
 - Se puede hacer en cualquier momento después de F0; no depende de F1–F3.
 
+### 7.8 El master como app única (D14)
+
+Hoy, para configurar un bench hay que entrar al master y saltar al dashboard de esa Pi. Con D13 el master ya sirve
+la UI: pasa a ser **una sola app con navegación propia** y nadie necesita entrar a una Pi.
+
+- **Menú lateral fijo**:
+  - **Placas**: la grilla de todas (inicio). El dashboard v3 de §7.2 es esta página.
+  - **Benches**: la lista y una página por bench con pestañas **Resumen** (salud, versión, ubicación), **Placas**
+    (las de ese bench), **WiFi del banco**, **Propiedades** (el catálogo de ese bench) y **Mantenimiento**
+    (actualizar, liberar espacio). Todo lo que hoy se configura en el dashboard de la Pi pasa acá.
+  - **Reservas**: el panel por usuario con sus agentes (§5.5, cola de §7.5).
+  - **Alertas**: la lista completa, cada una con link al evento.
+  - **Ajustes**: usuarios (F1), notificaciones, tema.
+- **El monitor abre adentro de la app**, con migas (`Benches › sensibox › lte-02`) y "volver" a donde estabas.
+- **Nota, propiedades, ACK y reservas se editan desde el master.** Deja de ser solo lectura: con F1 hay un login y las
+  escrituras van al bench por el proxy (que ya reenvía `Authorization`); el catálogo para editar una placa es el de
+  su bench. Antes de F1 vale el token de cada bench que `auth.js` ya guarda por ruta.
+- **URLs**: `/` (placas), `/benches`, `/benches/<n>`, `/benches/<n>/<tty>` (monitor), `/reservas`, `/alertas`,
+  `/ajustes`. Siguen siendo páginas HTML sin build, con un `nav.js` compartido para el menú y las migas.
+- **Código compartido**: la cabecera del bench (ubicación, WiFi, mantenimiento, liberar espacio) sale de
+  `remote/dashboard/index.html` a un módulo `bench.js`, que usan la página del bench en el master y el dashboard de
+  respaldo de la Pi (las mismas piezas sin el menú lateral).
+- Reusa F0 tal cual (modales, menú de Mantenimiento, muñequitos, rango 24 h / 7 d). Va después de D13.
+
 ---
 
 ## 8. Decisiones (Alejo, 2026-12-02)
@@ -622,6 +646,7 @@ El master pasa a ser **el host de lo visual**: sirve con sus propios archivos el
 | D11 | Cola de espera | el master pone un **lock de espera** (`hold`, 5 min) y avisa; el cliente la reclama con su clave. Rol `scheduler` que solo maneja `hold` | §7.5 |
 | D12 | Sesiones que no terminan | **partir en segmentos** por día o 50 MB | §6.2 |
 | D13 | Quién sirve la UI | **el master** (sensibox), para todos los benches; la Pi solo provee datos y hace cumplir las reglas, y guarda su dashboard como respaldo | §7.7 |
+| D14 | Cómo se navega | **el master es una app única** con menú lateral (placas, benches con su configuración, reservas, alertas, ajustes); el monitor abre adentro; nota/props/ACK/reservas se editan desde el master | §7.8 |
 
 ---
 
@@ -636,7 +661,8 @@ F1 Usuarios y auth ──► F2 Sesiones y reservas ──┐           │
 - F0 y F1 pueden ir en paralelo (tocan archivos distintos salvo `auth.js` y el badge del lock: F0 primero).
 - F3 necesita de F1 solo el rol `archiver`; puede ir antes que F2. Dentro de F3, primero: medir disco y volumen de log,
   borrar bins al terminar el flash (D8) y los segmentos (D12); después el archiver.
-- El master como host de la UI (§7.7, D13) va cuando quiera después de F0: es chico y no depende del resto.
+- El master como host de la UI (§7.7, D13) va cuando quiera después de F0: es chico y no depende del resto. La app
+  única (§7.8, D14) va después de D13; editar desde el master con usuarios necesita F1.
 - El login del master (§7.4) va con F1, no con F4: con `mode: required` en los benches, el master no puede quedar
   abierto.
 - Cada fase: PR propio, tests en host (`pytest tests/`, `tests/js/`), y lo que solo se prueba en la Pi va a
