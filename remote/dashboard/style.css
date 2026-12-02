@@ -151,8 +151,7 @@ button { cursor: pointer; }
 .wifi-menu .wm-hours button.on { border-color: var(--accent); color: var(--accent); }
 .wifi-menu .wm-go { background: var(--ink); color: var(--page); border-color: var(--ink); }
 .wifi-menu .wm-go:hover { background: var(--ink2); }
-.wifi-menu .wm-clients { display: grid; grid-template-columns: 1fr auto auto; gap: 4px 12px; border-top: 1px solid var(--line); padding-top: 8px; font-variant-numeric: tabular-nums; }
-.wifi-menu .wm-clients span:nth-child(3n+2), .wifi-menu .wm-clients span:nth-child(3n) { color: var(--ink2); }
+.wifi-menu .wm-clients { display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 4px 12px; border-top: 1px solid var(--line); padding-top: 8px; font-variant-numeric: tabular-nums; }
 .wifi-menu .wm-acts { display: flex; gap: 8px; } .wifi-menu .wm-acts button { flex: 1; }
 .wifi-menu .wm-off { color: var(--bad); }
 .wifi-menu .wm-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink2); }
@@ -826,3 +825,8 @@ body.hide-ts .terminal .ln-ts { display: none; }
 /* Visor: acciones del evento */
 .viewer-head .tool-btn.copied { color: var(--ok); }
 .bench-acts { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.wifi-menu .wm-clients span:nth-child(4n+2), .wifi-menu .wm-clients span:nth-child(4n+3) { color: var(--ink2); }
+.wifi-menu .wm-mini { height: 22px; padding: 0 8px; font-size: 11px; }
+.wifi-menu .wm-degraded { display: grid; grid-template-columns: 1fr auto auto; gap: 4px 12px; align-items: center; font-variant-numeric: tabular-nums; }
+.wifi-menu .wm-degraded span:nth-child(3n+2) { color: var(--ink2); }
+.wifi-menu .wm-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

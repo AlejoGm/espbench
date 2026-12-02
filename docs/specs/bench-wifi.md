@@ -81,6 +81,7 @@ espbench (CLI) ──► GET/POST /api/wifi ──► benchwifi.py (estado, venc
 | `POST /api/wifi/config` `{ssid, password?, channel?, ...}` | SSID, clave (vacía = la que estaba) y canal. La clave va al helper por stdin, nunca vuelve. Con la red prendida, la regla de reservas |
 | `GET /api/wifi` | `{available, configured, on, ssid, channel, until, by, since, clients: [{mac, ip, signal_dbm, connected_s, board}], error}`. Lectura abierta, como el resto; sin la clave |
 | `POST /api/wifi` `{action: on\|off, for_s?, user?, lock_user?, lock_token?, force?}` | Cambia el estado. Token de la API si existe `api_token`. 423 `locked` si una placa la tiene reservada otro (salvo `force`); 409 `unsupported` sin WiFi; 400 `bad_request` (acción, duración). Devuelve el estado y `events`: `{board: cursor}` |
+| `POST /api/wifi/degrade` `{action: set\|clear, mac, delay_ms?, jitter_ms?, loss_pct?, rate_kbit?, limit?, for_s?, user?, lock_user?, lock_token?, force?}` | `set` degrada el WiFi de UNA placa (por MAC); `clear` quita la de una MAC o, sin ella, todas. Vence a los `for_s` (default 30 min, máx 4 h). 409 `wifi_off` con el WiFi apagado, 423 `locked` si esa placa está reservada por otro (salvo `force`), 400 `bad_request`, 409 `too_many` (15). `GET /api/wifi` suma `degrade: [{mac, board, delay_ms, jitter_ms, loss_pct, rate_kbit, limit, until, by, since}]` y, si el helper no coincide con lo pedido, `degrade_warning` |
 
 ## Fases
 
@@ -88,7 +89,7 @@ espbench (CLI) ──► GET/POST /api/wifi ──► benchwifi.py (estado, venc
 |---|---|---|
 | 0 | Chequear el dongle en la sensibox (`lsusb` = `0cf3:9271`, `iw list` con `AP`) | la sensibox libre |
 | 1 | Helper (`setup`, `up`, `down`, `status`) + `benchwifi.py` + `/api/wifi` + `espbench wifi`/`on`/`off` + eventos + reservas + vencimiento | — (bench simulado) |
-| 2 | ~~`cut`, `offline`, `degrade`~~ descartada: el WiFi solo se usa para la configuración inicial, no hace falta probar su robustez | — |
+| 2 | `cut` y `offline` descartadas: el WiFi solo se usaba para la configuración inicial. `degrade` se retoma (ver "Degradar"): medir el primer encendido de CLC1 y NVC3 sobre un WiFi malo | — |
 | 3 | Dashboard: chip en el header del bench (apagada / N placas · hasta HH:MM) con menú (duración 1/4/8/12 h y Prender; placas conectadas, Extender 8 h y Apagar); bench-master lo muestra (solo lectura) | hecha |
 
 Todo se programa y testea con el bench simulado (helper falso); la sensibox solo para la prueba final.
@@ -99,3 +100,27 @@ Con un dongle USB enchufado y sin configurar (`configured: false`; una Pi sin do
 interfaces WiFi en USB que no son la salida del bench), el chip dice "WiFi · sin configurar" y el menú es el
 formulario: nombre, clave y canal. Configurada, "Configurar la red" lo abre con el nombre y el canal cargados y la
 clave vacía (vacía = la que ya estaba). `espbench-wifi configure` recibe los datos por stdin.
+
+## Degradar
+
+Para medir cómo se comporta una placa sobre un WiFi malo (latencia, pérdida, poco ancho de banda) sin tocar a las
+demás del banco. El chip del WiFi prendido lista las placas conectadas; cada una tiene "Degradar", que abre un
+formulario (latencia, jitter, pérdida, ancho de banda, duración) y, aplicada, queda en "Degradadas" con "Quitar".
+
+- **Por MAC, no por IP**: la IP la da el DHCP y cambia. El helper usa `tc` con un filtro `flower` por MAC.
+- **En los dos sentidos**: baja (AP → placa) con un `prio` de 16 bandas en la interfaz del dongle; sube (placa → AP)
+  espejando a un `ifb` con `mirred`. Cada placa degradada es una banda con su `netem`; el tráfico sin regla cae en la
+  banda 1 y no se toca. Hasta 15 placas a la vez. Latencia y pérdida valen **por sentido**: 50 ms son ~100 ms de RTT.
+- **El helper es declarativo**: `espbench-wifi degrade` recibe por stdin el set completo (`mac delay jitter loss rate
+  limit`, una por línea) y reconstruye; stdin vacío lo quita todo. Valida todo antes de tocar nada, y si un `tc` falla
+  deja limpio (media degradación, un solo sentido, es peor que ninguna). El estado y el vencimiento viven en
+  `meta/wifi_degrade.json`, en `benchwifi.py`; el helper no guarda nada.
+- **Vence solo** (default 30 min, máx 4 h, un timer en el api como el del WiFi) y **apagar el WiFi la quita**
+  (`down` limpia los qdiscs). Al arrancar el api (`resume`) se saca lo vencido y se re-aplica lo que queda.
+- **Reservas**: degradar una placa reservada por otro es 423 (salvo `force`); las demás placas no cuentan.
+- **Eventos**: `wifi` con `action: degrade` (parámetros y `until`) o `degrade-off` en el log de cada placa.
+- Si lo que cuenta el helper (`degrade_rules`, dos `netem` por placa) no coincide con el estado, `GET /api/wifi`
+  lo avisa en `degrade_warning`: lo que se ve tiene que ser lo que está aplicado.
+
+Sin probar todavía en un dongle real: hace falta `cls_flower`, `sch_netem`, `sch_prio`, `act_mirred` e `ifb` en el
+kernel de la sensibox (el AR9271 con `ath9k_htc` es una interfaz `mac80211` normal, pero no se midió).
