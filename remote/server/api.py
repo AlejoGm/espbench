@@ -64,6 +64,24 @@ def _read_first_line(path: pathlib.Path) -> str:
         return ""
 
 
+# Lo que esta API soporta (D13): bench-master sirve una sola UI para benches de versiones distintas y la UI
+# decide qué mostrar con esto en vez de adivinar por 404. Solo se agregan: un feature que sale es un cambio de API.
+FEATURES = (
+    "props",         # nota y propiedades (PATCH /api/devices/{mac}, /api/properties)
+    "ack",           # ACK de panics (PATCH /api/devices/{mac} {ack})
+    "location",      # ubicación del bench (PATCH /api/bench, /api/bench/location/refresh)
+    "health",        # /api/bench/health
+    "activity",      # /api/activity (barras por hora, hasta 168 h)
+    "update",        # /api/update (GET y POST)
+    "cleanup",       # /api/bench/cleanup
+    "wifi",          # WiFi del banco (/api/wifi, /api/wifi/config)
+    "wifi-degrade",  # /api/wifi/degrade
+    "test",          # espbench test (/api/device/{tty}/test, /api/board/{key}/test)
+    "logcat",        # /api/log-categories
+    "reserve",       # /api/device/{tty}/reserve y release
+)
+
+
 @app.get("/api/version")
 async def get_version():
     """También es la identidad del bench para bench-master: `app` dice que es un
@@ -72,7 +90,8 @@ async def get_version():
     `location`: dónde está (geo.location(): {label, city, region, country, lat, lon, tz, source
     auto|manual, ts, stale}, o None).
     `auth`: la Pi tiene token de la API (el dashboard muestra "Forzar" solo si lo
-    hay: `unlock` forzado lo exige)."""
+    hay: `unlock` forzado lo exige).
+    `features`: lo que soporta esta API (FEATURES)."""
     try:
         has_token = bool(auth.read_token())
     except auth.AuthConfigError:
@@ -84,6 +103,7 @@ async def get_version():
         "id": benchinfo.this_host_id(),
         "location": geo.location(),
         "auth": has_token,
+        "features": list(FEATURES),
     }
 
 
