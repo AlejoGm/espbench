@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<!--
+  PROTOTIPO DESCARTABLE — no es producción. Rama prototype/bench-3d (spec bench-v3, D14 + modo TV).
+  La misma idea que prototype-bench3d.html, en 2D (el 3D no convenció).
+  Pregunta: ¿cómo se ve un bench en vivo en el master / modo TV?
+  Tres variantes, ?variant=A|B|C (flechas ← → o la barra de abajo):
+    A · Banco: visto desde arriba, el hub USB y las placas enchufadas por su cable (el cable "transmite" al flashear).
+    B · Rack: una fila por placa con su log en vivo como gráfico, el progreso del flash y el dueño.
+    C · Red: todos los benches alrededor del master; los eventos viajan por las líneas.
+  Datos simulados en vivo (sin backend). Abrirlo directo o servido por bench-master en /prototype-bench2d.html.
+-->
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PROTOTIPO · bench 2D</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+<style>
+    :root { --page: #0F1122; --card: #181B30; --row: #20243C; --line: #2A2F4A; --line2: #363C5C; --ink: #EEF0FA; --ink2: #A3A8C3; --ink3: #6E7493;
+            --ok: #1FB57A; --bad: #E5484D; --flash: #7B6CF6; --test: #3CC3D8; --warn: #E39A2D; --off: #4A5072; --accent: #FF8A1F; --pcb: #123452; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { min-height: 100%; background: var(--page); color: var(--ink); font: 14px/1.45 Manrope, system-ui, sans-serif; }
+    .wrap { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; padding: 20px 20px 90px; max-width: 1500px; margin: 0 auto; }
+    header { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+    header .tag { padding: 2px 8px; border-radius: 6px; background: var(--warn); color: #3a2300; font-weight: 800; font-size: 11px; letter-spacing: .04em; align-self: center; }
+    header h1 { font-size: 20px; font-weight: 800; }
+    header .sub { color: var(--ink2); font-size: 13px; }
+    .stage { background: var(--card); border-radius: 24px; padding: 22px; min-height: 560px; position: relative; overflow: hidden; }
+    .panel { background: var(--card); border-radius: 24px; padding: 16px; align-self: start; position: sticky; top: 20px; }
+    .panel h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink3); margin: 2px 0 8px; }
+    .feed { display: flex; flex-direction: column; gap: 7px; margin-bottom: 16px; min-height: 40px; }
+    .ev { display: flex; gap: 8px; align-items: center; font-size: 12.5px; animation: in .35s ease-out; }
+    .ev .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+    .ev .when { color: var(--ink3); font: 11px 'JetBrains Mono', monospace; margin-left: auto; flex: none; }
+    @keyframes in { from { opacity: 0; transform: translateY(-6px); } }
+    pre.sel { font: 11.5px/1.5 'JetBrains Mono', monospace; color: var(--ink2); white-space: pre-wrap; }
+    .open { color: var(--flash); }
+    .legend { display: flex; gap: 14px; color: var(--ink2); font-size: 12px; flex-wrap: wrap; margin-top: 14px; }
+    .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
+    .switcher { position: fixed; z-index: 10; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px;
+                background: #fff; color: #111; border-radius: 999px; padding: 6px; box-shadow: 0 6px 24px rgba(0,0,0,.4); font-weight: 700; font-size: 13px; }
+    .switcher button { width: 32px; height: 32px; border-radius: 50%; border: none; background: #111; color: #fff; cursor: pointer; font-size: 16px; }
+    .switcher span { padding: 0 8px; white-space: nowrap; }
+    .uav { position: relative; display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 12px; flex: none; }
+    .uav .bot { position: absolute; right: -5px; bottom: -4px; font-size: 9px; background: var(--card); color: var(--ink2); border-radius: 50%; padding: 1px; }
+    .own { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px 2px 2px; border-radius: 999px; background: var(--row); font-size: 11.5px; font-weight: 700; white-space: nowrap; max-width: 100%; overflow: hidden; }
+    .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+    .led { width: 9px; height: 9px; border-radius: 50%; background: var(--off); flex: none; transition: background .08s, box-shadow .08s; }
+    .led.on { box-shadow: 0 0 8px 2px currentColor; }
+    @keyframes shake { 0%,100% { transform: translateX(0); } 20% { transform: translateX(-3px); } 40% { transform: translateX(3px); } 60% { transform: translateX(-2px); } 80% { transform: translateX(2px); } }
+    @keyframes redpulse { 0%,100% { box-shadow: 0 0 0 0 rgba(229,72,77,.0), inset 0 0 0 2px rgba(229,72,77,.9); } 50% { box-shadow: 0 0 24px 4px rgba(229,72,77,.35), inset 0 0 0 2px rgba(229,72,77,.9); } }
+    .sel-ring { outline: 2px solid var(--accent); outline-offset: 3px; }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+    /* ── A · Banco ── */
+    .bench-a { position: relative; }
+    .bench-a { min-width: calc(var(--n) * 104px); }
+    .scroll-x { overflow-x: auto; padding-top: 24px; }
+    .hub { height: 46px; border-radius: 12px; background: linear-gradient(#30355a, #262a44); display: grid; grid-template-columns: repeat(var(--n), 1fr);
+           gap: 14px; align-items: center; justify-items: center; padding: 0 10px; position: relative; z-index: 2; }
+    .hub .ttl { position: absolute; left: 16px; top: -22px; font-weight: 800; font-size: 13px; }
+    .hub .ttl small { color: var(--ink2); font-weight: 600; margin-left: 6px; }
+    .port { width: 26px; height: 14px; border-radius: 3px; background: #0b0c18; box-shadow: inset 0 0 0 2px #15172a; }
+    .cables { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+    .cables path { fill: none; stroke: #0b0c18; stroke-width: 7; stroke-linecap: round; }
+    .cables path.data { stroke-width: 3; stroke-dasharray: 2 10; animation: flow .5s linear infinite; }
+    @keyframes flow { to { stroke-dashoffset: -12; } }
+    .boards-a { display: grid; grid-template-columns: repeat(var(--n), 1fr); gap: 14px; padding: 0 10px; margin-top: 90px; position: relative; z-index: 2; }
+    .pcb { position: relative; border-radius: 12px; background: var(--pcb); padding: 12px 10px 10px; cursor: pointer; display: flex; flex-direction: column;
+           align-items: center; gap: 7px; background-image: radial-gradient(rgba(255,255,255,.06) 1px, transparent 1px); background-size: 8px 8px; }
+    .pcb .mod { width: 64px; height: 46px; border-radius: 4px; background: linear-gradient(135deg, #c8d0db, #8b95a3); position: relative; }
+    .pcb .mod::before { content: ''; position: absolute; left: 6px; right: 6px; top: -9px; height: 7px; border-radius: 2px;
+                        background: repeating-linear-gradient(90deg, #0d2236 0 4px, transparent 4px 8px); }
+    .pcb .led { position: absolute; right: 10px; top: 10px; }
+    .pcb .nm { font-weight: 800; font-size: 12.5px; }
+    .pcb .bar { width: 100%; height: 4px; border-radius: 2px; background: rgba(255,255,255,.08); overflow: hidden; }
+    .pcb .bar i { display: block; height: 100%; width: 0; background: var(--flash); transition: width .9s linear; }
+    .pcb.panic { animation: redpulse 1s infinite, shake .4s 2; }
+    .pcb.off { opacity: .45; filter: grayscale(.6); }
+    .pcb.flash { box-shadow: inset 0 0 0 2px var(--flash); }
+    .pcb.test { box-shadow: inset 0 0 0 2px var(--test); }
+    .pcb .own { margin-top: 2px; }
+
+    /* ── B · Rack ── */
+    .rack-h { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px; }
+    .rack-h b { font-size: 16px; font-weight: 800; } .rack-h span { color: var(--ink2); font-size: 12.5px; }
+    .rack { display: flex; flex-direction: column; gap: 8px; }
+    .drawer { display: grid; grid-template-columns: 14px 170px minmax(0, 1fr) 160px; align-items: center; gap: 14px; padding: 10px 14px;
+              border-radius: 14px; background: var(--row); cursor: pointer; transition: transform .35s cubic-bezier(.3,1.6,.5,1), background .2s; }
+    .drawer:hover { background: #262a46; }
+    .drawer .nm { font-weight: 800; } .drawer .meta { color: var(--ink3); font-size: 11.5px; }
+    .drawer svg { width: 100%; height: 38px; display: block; }
+    .drawer .spark { fill: none; stroke-width: 2; stroke-linejoin: round; }
+    .drawer .area { opacity: .16; }
+    .drawer .rt { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; min-width: 0; }
+    .drawer .prog { width: 100%; height: 5px; border-radius: 3px; background: rgba(255,255,255,.06); overflow: hidden; }
+    .drawer .prog i { display: block; height: 100%; background: var(--flash); transition: width .9s linear; }
+    .drawer.panic { transform: translateX(14px); animation: redpulse 1s infinite; }
+    .drawer.off { opacity: .45; }
+    .drawer .rate { font: 11px 'JetBrains Mono', monospace; color: var(--ink3); }
+
+    /* ── C · Red ── */
+    .net { position: relative; width: 100%; aspect-ratio: 16 / 10; }
+    .net svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .net .edge { stroke: var(--line2); stroke-width: 1.5; }
+    .net .bedge { stroke: var(--line); stroke-width: 1; }
+    .net .node { cursor: pointer; transition: r .3s; }
+    .net .tag { position: absolute; transform: translate(-50%, -50%); pointer-events: none; text-align: center; white-space: nowrap; }
+    .net .tag.bench { font-weight: 800; font-size: 13px; }
+    .net .tag.bench small { display: block; color: var(--ink2); font-weight: 600; font-size: 11px; }
+    .net .tag.owner { transform: translate(-50%, -160%); }
+    @media (max-width: 900px) { .wrap { grid-template-columns: 1fr; } .panel { position: static; } .drawer { grid-template-columns: 14px 1fr; } .drawer svg, .drawer .rt { grid-column: 1 / -1; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+    <header><span class="tag">PROTOTIPO 2D</span><h1 id="vname"></h1><span class="sub" id="vsub"></span></header>
+    <section class="stage" id="stage"></section>
+    <aside class="panel">
+        <h3>En vivo</h3>
+        <div class="feed" id="feed"></div>
+        <h3>Placa</h3>
+        <pre class="sel" id="sel">Click en una placa.</pre>
+        <div class="legend"><span><i style="background:var(--ok)"></i>En línea</span><span><i style="background:var(--bad)"></i>Panic</span>
+            <span><i style="background:var(--flash)"></i>Flasheando</span><span><i style="background:var(--test)"></i>Tests</span><span><i style="background:var(--off)"></i>Caída</span></div>
+    </aside>
+</div>
+<div class="switcher"><button id="prev" aria-label="Variante anterior">←</button><span id="vlabel"></span><button id="next" aria-label="Variante siguiente">→</button></div>
+
+<script>
+// ══ Simulación (la misma que el prototipo 3D; en memoria) ═════════════════
+var ICONS = ['cat','dog','fish','butterfly','pig','deer','spider','bug','ghost','alien','rocket','planet','flame','cactus',
+             'mushroom','feather','snowflake','anchor','crown','cherry','pizza','coffee'];
+var AV_COLORS = ['#FF8A5B','#3BC9DB','#B197FC','#69DB7C','#F783AC','#74C0FC','#FFD43B','#9775FA'];
+function fnv(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; }
+function avatar(name) {
+    var i = name.indexOf('/'); if (i < 0) i = name.indexOf('-');
+    var owner = (i > 0 ? name.slice(0, i) : name).toLowerCase(), h = fnv(owner);
+    return {color: AV_COLORS[Math.floor(h / ICONS.length) % 8], icon: ICONS[h % ICONS.length], agent: i > 0};
+}
+function avatarHtml(name) {
+    var a = avatar(name);
+    return '<span class="uav" style="color:' + a.color + ';background:' + a.color + '26"><i class="ti ti-' + a.icon + '"></i>' +
+           (a.agent ? '<i class="ti ti-robot bot"></i>' : '') + '</span>';
+}
+var STATE = {ok: ['#1FB57A', 'En línea'], panic: ['#E5484D', 'Panic'], flash: ['#7B6CF6', 'Flasheando'], test: ['#3CC3D8', 'Testeando'], off: ['#4A5072', 'Caída']};
+var USERS = ['alejo', 'facu', 'nachito', 'gus', 'alejo/ota-pr123', 'facu/ci-nightly', 'gus/wifi-degrade'];
+var NAMES = ['medidor-s3', 'lte-02', 'cooler-a', 'nvc3-01', 'modem-bg95', 'c3-wifi', 'nvh1-07', 'ota-lab', 'sigma-2', 'pilot-4',
+             'visi-11', 'lte-05', 'nvc2-3', 's3-cam', 'wifi-b', 'nvc3-09', 'test-rig', 'heladera-x', 'gw-01'];
+function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+var nameI = 0;
+var benches = [{name: 'sensibox', loc: 'Rosario', n: 8}, {name: 'bench-chile', loc: 'Santiago', n: 6}, {name: 'sensipi02', loc: 'Rosario', n: 5}];
+benches.forEach(function(b) {
+    b.boards = [];
+    for (var i = 0; i < b.n; i++) b.boards.push({bench: b.name, tty: 'ttyUSB' + i, name: NAMES[nameI++ % NAMES.length], slot: i,
+        chip: pick(['esp32', 'esp32-s3', 'esp32-c3']), conn: pick(['wifi', 'lte', 'wifi+lte']), fw: '1.' + (3 + i % 3) + '.' + i,
+        state: 'ok', owner: Math.random() < .35 ? pick(USERS) : null, rate: Math.random() * 6, flash: 0, until: 0, phase: Math.random(),
+        hist: Array.from({length: 60}, function() { return Math.random() * 3; })});
+});
+benches[0].boards[3].state = 'off';
+benches[1].boards[2].state = 'panic'; benches[1].boards[2].until = Date.now() + 9000;
+function all() { return benches.reduce(function(a, b) { return a.concat(b.boards); }, []); }
+var listeners = [];
+function emit(kind, b, text) {
+    var ev = {kind: kind, b: b, t: new Date()};
+    listeners.forEach(function(f) { f(ev); });
+    var col = {panic: '#E5484D', flash: '#7B6CF6', test: '#3CC3D8', ok: '#1FB57A', reserve: '#E39A2D', release: '#6E7493'}[kind] || '#6E7493';
+    var el = document.createElement('div');
+    el.className = 'ev';
+    el.innerHTML = '<span class="dot" style="background:' + col + '"></span><span>' + text + '</span><span class="when">' + ev.t.toTimeString().slice(0, 8) + '</span>';
+    var feed = document.getElementById('feed');
+    feed.prepend(el);
+    while (feed.children.length > 9) feed.lastChild.remove();
+}
+function simTick() {
+    var now = Date.now();
+    all().forEach(function(b) {
+        if (b.state === 'panic' && now > b.until) { b.state = 'ok'; emit('ok', b, '<b>' + b.name + '</b> arrancó de nuevo'); }
+        if (b.state === 'test' && now > b.until) { b.state = 'ok'; emit('ok', b, '<b>' + b.name + '</b>: 16/16 tests pasaron'); }
+        if (b.state === 'flash') { b.flash += 0.18 + Math.random() * .08; if (b.flash >= 1) { b.state = 'ok'; b.flash = 0; emit('ok', b, '<b>' + b.name + '</b>: flash OK, ' + b.fw); } }
+        b.rate = Math.max(0, Math.min(14, b.rate + (Math.random() - .5) * 2.5));
+        b.hist.push(b.state === 'off' ? 0 : b.state === 'flash' ? 0.2 : b.state === 'panic' ? 9 + Math.random() * 4 : b.rate);
+        b.hist.shift();
+    });
+    var live = all().filter(function(b) { return b.state === 'ok'; });
+    if (!live.length) return;
+    var r = Math.random(), b = pick(live);
+    if (r < .10) { b.state = 'panic'; b.until = now + 7000; emit('panic', b, '<b>Panic</b> en ' + b.name + ' <span style="color:#6E7493">(' + b.bench + ')</span>'); }
+    else if (r < .20) { b.owner = b.owner || pick(USERS); b.state = 'flash'; b.flash = 0; b.fw = '1.' + (4 + Math.floor(Math.random() * 3)) + '.0';
+                        emit('flash', b, avatarHtml(b.owner) + ' <b>' + b.owner + '</b> flashea ' + b.name); }
+    else if (r < .27) { b.state = 'test'; b.until = now + 8000; emit('test', b, '<b>' + b.name + '</b>: corriendo tests'); }
+    else if (r < .34 && !b.owner) { b.owner = pick(USERS); emit('reserve', b, avatarHtml(b.owner) + ' <b>' + b.owner + '</b> reservó ' + b.name); }
+    else if (r < .40 && b.owner) { emit('release', b, avatarHtml(b.owner) + ' ' + b.owner + ' liberó ' + b.name); b.owner = null; }
+}
+setInterval(simTick, 1000);
+
+// LED: verde que titila con el log, rojo latiendo con panic, violeta fijo flasheando, turquesa en tests, apagado caída.
+function led(b, dt, t) {
+    b.phase += dt * (0.6 + b.rate);
+    if (b.state === 'panic') return ['#E5484D', Math.sin(t * 9) > 0];
+    if (b.state === 'flash') return ['#7B6CF6', true];
+    if (b.state === 'test') return ['#3CC3D8', (b.phase % 1) < .5];
+    if (b.state === 'off') return ['#4A5072', false];
+    return ['#1FB57A', (b.phase % 1) < .25];
+}
+function paintLed(el, b, dt, t) {
+    var l = led(b, dt, t);
+    el.style.background = l[1] ? l[0] : l[0] + '40';
+    el.style.color = l[0];
+    el.classList.toggle('on', l[1]);
+}
+function pill(b) {
+    var s = STATE[b.state];
+    return '<span class="pill" style="background:' + s[0] + '26;color:' + s[0] + '">' + s[1] + (b.state === 'flash' ? ' ' + Math.round(b.flash * 100) + '%' : '') + '</span>';
+}
+function ownHtml(b) { return b.owner ? '<span class="own">' + avatarHtml(b.owner) + b.owner + '</span>' : ''; }
+function setHtml(el, html) { if (el._h !== html) { el.innerHTML = html; el._h = html; } }
+
+var selected = null;
+function select(b) { selected = b; showSel(); }
+function showSel() {
+    var b = selected;
+    if (!b) return;
+    var view = {bench: b.bench, tty: b.tty, nombre: b.name, estado: b.state, chip: b.chip, conectividad: b.conn, fw: b.fw,
+                reserva: b.owner, 'log (líneas/s)': +b.rate.toFixed(1)};
+    if (b.state === 'flash') view.flash = Math.round(b.flash * 100) + '%';
+    document.getElementById('sel').innerHTML = JSON.stringify(view, null, 2).replace(/</g, '&lt;') +
+        '\n<span class="open">→ abriría /benches/' + b.bench + '/' + b.tty + ' (el monitor, D14)</span>';
+}
+setInterval(showSel, 1000);
+
+// ══ Variantes ═════════════════════════════════════════════════════════════
+var VARIANTS = {A: 'Banco', B: 'Rack', C: 'Red'};
+var SUBS = {A: 'sensibox visto desde arriba: el hub USB y sus placas; el cable transmite al flashear',
+            B: 'sensibox: una fila por placa con su log en vivo, el flash y el dueño',
+            C: 'Todos los benches alrededor del master; los eventos viajan por las líneas'};
+var keys = Object.keys(VARIANTS);
+var variant = new URLSearchParams(location.search).get('variant') || 'A';
+if (!VARIANTS[variant]) variant = 'A';
+document.getElementById('vname').textContent = variant + ' · ' + VARIANTS[variant];
+document.getElementById('vsub').textContent = SUBS[variant];
+document.getElementById('vlabel').textContent = variant + ' (' + VARIANTS[variant] + ')';
+function go(d) {
+    var i = (keys.indexOf(variant) + d + keys.length) % keys.length;
+    var u = new URL(location.href); u.searchParams.set('variant', keys[i]); location.replace(u.href);
+}
+document.getElementById('prev').onclick = function() { go(-1); };
+document.getElementById('next').onclick = function() { go(1); };
+addEventListener('keydown', function(e) { if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1); });
+var stage = document.getElementById('stage');
+
+// ── A · Banco ──
+function variantA() {
+    var bench = benches[0];
+    stage.innerHTML = '<div class="scroll-x"><div class="bench-a" style="--n:' + bench.boards.length + '"><svg class="cables" id="cables"></svg>' +
+        '<div class="hub" id="hub"><span class="ttl">' + bench.name + '<small>' + bench.loc + ' · hub USB</small></span>' +
+        bench.boards.map(function() { return '<span class="port"></span>'; }).join('') + '</div>' +
+        '<div class="boards-a" id="boards">' + bench.boards.map(function(b, i) {
+            return '<div class="pcb" data-i="' + i + '"><span class="led"></span><div class="mod"></div><div class="nm">' + b.name + '</div>' +
+                   '<div class="st"></div><div class="bar"><i></i></div><div class="ow"></div></div>';
+        }).join('') + '</div></div></div>';
+    var root = stage.querySelector('.bench-a'), svg = root.querySelector('#cables');
+    var ports = root.querySelectorAll('.port'), cards = root.querySelectorAll('.pcb');
+    cards.forEach(function(c) { c.onclick = function() { select(bench.boards[+c.dataset.i]); }; });
+    function cables() {
+        var r0 = root.getBoundingClientRect();
+        svg.setAttribute('viewBox', '0 0 ' + r0.width + ' ' + r0.height);
+        svg.innerHTML = bench.boards.map(function(b, i) {
+            var p = ports[i].getBoundingClientRect(), c = cards[i].getBoundingClientRect();
+            var x1 = p.left + p.width / 2 - r0.left, y1 = p.bottom - r0.top, x2 = c.left + c.width / 2 - r0.left, y2 = c.top - r0.top + 4;
+            var d = 'M' + x1 + ',' + y1 + ' C' + (x1 - 14) + ',' + (y1 + 40) + ' ' + (x2 + 14) + ',' + (y2 - 40) + ' ' + x2 + ',' + y2;
+            return '<path d="' + d + '"/><path class="data" data-i="' + i + '" d="' + d + '" stroke="transparent"/>';
+        }).join('');
+    }
+    cables();
+    addEventListener('resize', cables);
+    return function(dt, t) {
+        bench.boards.forEach(function(b, i) {
+            var c = cards[i];
+            c.className = 'pcb ' + b.state + (b === selected ? ' sel-ring' : '');
+            paintLed(c.querySelector('.led'), b, dt, t);
+            setHtml(c.querySelector('.st'), pill(b));
+            setHtml(c.querySelector('.ow'), ownHtml(b));
+            c.querySelector('.bar i').style.width = (b.state === 'flash' ? b.flash * 100 : 0) + '%';
+            var data = svg.querySelector('.data[data-i="' + i + '"]');
+            if (data) data.setAttribute('stroke', b.state === 'flash' ? '#9b8cff' : b.state === 'panic' ? '#E5484D' : 'transparent');
+        });
+    };
+}
+
+// ── B · Rack ──
+function variantB() {
+    var bench = benches[0];
+    stage.innerHTML = '<div class="rack-h"><b>' + bench.name + '</b><span>' + bench.loc + ' · ' + bench.boards.length + ' placas · log de los últimos 60 s</span></div>' +
+        '<div class="rack">' + bench.boards.map(function(b, i) {
+            return '<div class="drawer" data-i="' + i + '"><span class="led"></span><div><div class="nm">' + b.name + '</div><div class="meta">' + b.chip + ' · ' + b.tty + '</div><div class="st"></div></div>' +
+                   '<svg viewBox="0 0 300 38" preserveAspectRatio="none"><path class="area"/><polyline class="spark"/></svg>' +
+                   '<div class="rt"><div class="ow"></div><span class="rate"></span><div class="prog"><i style="width:0"></i></div></div></div>';
+        }).join('') + '</div>';
+    var rows = stage.querySelectorAll('.drawer');
+    rows.forEach(function(r) { r.onclick = function() { select(bench.boards[+r.dataset.i]); }; });
+    return function(dt, t) {
+        bench.boards.forEach(function(b, i) {
+            var r = rows[i], col = STATE[b.state][0];
+            r.className = 'drawer ' + b.state + (b === selected ? ' sel-ring' : '');
+            paintLed(r.querySelector('.led'), b, dt, t);
+            setHtml(r.querySelector('.st'), pill(b));
+            setHtml(r.querySelector('.ow'), ownHtml(b));
+            r.querySelector('.rate').textContent = b.state === 'off' ? 'sin log' : b.rate.toFixed(1) + ' líneas/s';
+            r.querySelector('.prog i').style.width = (b.state === 'flash' ? b.flash * 100 : 0) + '%';
+            var pts = b.hist.map(function(v, k) { return (k * 300 / 59).toFixed(1) + ',' + (36 - Math.min(v, 14) / 14 * 32).toFixed(1); });
+            var sp = r.querySelector('.spark'), ar = r.querySelector('.area');
+            sp.setAttribute('points', pts.join(' ')); sp.setAttribute('stroke', col);
+            ar.setAttribute('d', 'M0,38 L' + pts.join(' L') + ' L300,38 Z'); ar.setAttribute('fill', col);
+        });
+    };
+}
+
+// ── C · Red ──
+function variantC() {
+    var W = 1000, H = 625, cx = W / 2, cy = H / 2;
+    var nodes = [];
+    benches.forEach(function(bench, j) {
+        var a = j / benches.length * Math.PI * 2 - Math.PI / 2;
+        bench.x = cx + Math.cos(a) * 250; bench.y = cy + Math.sin(a) * 200;
+        bench.boards.forEach(function(b, i) {
+            var a2 = a + (i - (bench.boards.length - 1) / 2) * 0.42;
+            b.x = bench.x + Math.cos(a2) * 110; b.y = bench.y + Math.sin(a2) * 100;
+            nodes.push(b);
+        });
+    });
+    stage.innerHTML = '<div class="net" id="net"><svg viewBox="0 0 ' + W + ' ' + H + '">' +
+        '<g>' + benches.map(function(bench) { return '<line class="edge" x1="' + cx + '" y1="' + cy + '" x2="' + bench.x + '" y2="' + bench.y + '"/>'; }).join('') +
+        nodes.map(function(b) { var bn = benches.filter(function(x) { return x.name === b.bench; })[0];
+            return '<line class="bedge" x1="' + bn.x + '" y1="' + bn.y + '" x2="' + b.x + '" y2="' + b.y + '"/>'; }).join('') + '</g>' +
+        '<circle cx="' + cx + '" cy="' + cy + '" r="34" fill="#181B30"/>' +
+        '<circle cx="' + cx + '" cy="' + cy + '" r="34" fill="#FF8A1F22" stroke="#FF8A1F" stroke-width="2"/>' +
+        benches.map(function(bench) { return '<circle cx="' + bench.x + '" cy="' + bench.y + '" r="24" fill="#181B30"/>'; }).join('') +
+        '<text x="' + cx + '" y="' + (cy + 5) + '" text-anchor="middle" fill="#FF8A1F" font-weight="800" font-size="13">master</text>' +
+        benches.map(function(bench, j) { return '<circle class="bnode" data-j="' + j + '" cx="' + bench.x + '" cy="' + bench.y + '" r="24" stroke-width="3"/>'; }).join('') +
+        nodes.map(function(b, k) { return '<circle class="node" data-k="' + k + '" cx="' + b.x + '" cy="' + b.y + '" r="10"/>'; }).join('') +
+        '<g id="fx"></g></svg>' +
+        benches.map(function(bench) { return '<div class="tag bench" style="left:' + (bench.x / W * 100) + '%;top:' + ((bench.y + 46) / H * 100) + '%">' +
+            bench.name + '<small>' + bench.loc + ' · ' + bench.boards.length + ' placas</small></div>'; }).join('') +
+        nodes.map(function(b, k) { return '<div class="tag owner" data-k="' + k + '" style="left:' + (b.x / W * 100) + '%;top:' + (b.y / H * 100) + '%"></div>'; }).join('') +
+        '</div>';
+    var fx = stage.querySelector('#fx'), dots = stage.querySelectorAll('.node'), bnodes = stage.querySelectorAll('.bnode'), owners = stage.querySelectorAll('.tag.owner');
+    dots.forEach(function(d) { d.onclick = function() { select(nodes[+d.dataset.k]); }; });
+    var anims = [];
+    listeners.push(function(ev) {
+        var b = ev.b, bn = benches.filter(function(x) { return x.name === b.bench; })[0];
+        if (ev.kind === 'flash' || ev.kind === 'reserve') {
+            var c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            c.setAttribute('r', 6); c.setAttribute('fill', ev.kind === 'flash' ? '#9b8cff' : '#E39A2D'); fx.appendChild(c);
+            anims.push({el: c, t: 0, pts: [[cx, cy], [bn.x, bn.y], [b.x, b.y]]});
+        }
+        if (ev.kind === 'panic') {
+            var r = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            r.setAttribute('cx', b.x); r.setAttribute('cy', b.y); r.setAttribute('fill', 'none'); r.setAttribute('stroke', '#E5484D'); r.setAttribute('stroke-width', 3);
+            fx.appendChild(r); anims.push({el: r, t: 0, ring: true});
+        }
+    });
+    return function(dt, t) {
+        nodes.forEach(function(b, k) {
+            var l = led(b, dt, t), d = dots[k];
+            d.setAttribute('fill', l[1] || b.state === 'flash' ? l[0] : l[0] + '55');
+            d.setAttribute('stroke', b === selected ? '#FF8A1F' : b.owner ? avatar(b.owner).color : 'none');
+            d.setAttribute('stroke-width', b === selected ? 4 : 3);
+            d.setAttribute('r', b.state === 'panic' ? 12 + 2 * Math.sin(t * 9) : 10);
+            setHtml(owners[k], b.owner ? avatarHtml(b.owner) : '');
+        });
+        benches.forEach(function(bench, j) {
+            var worst = bench.boards.some(function(b) { return b.state === 'panic'; }) ? '#E5484D' :
+                        bench.boards.some(function(b) { return b.state === 'flash'; }) ? '#7B6CF6' : '#1FB57A';
+            bnodes[j].setAttribute('fill', worst + '33'); bnodes[j].setAttribute('stroke', worst);
+        });
+        for (var i = anims.length - 1; i >= 0; i--) {
+            var q = anims[i]; q.t += dt;
+            if (q.ring) {
+                q.el.setAttribute('r', 10 + q.t * 50); q.el.setAttribute('opacity', Math.max(0, 1 - q.t / 1.1));
+                if (q.t > 1.1) { q.el.remove(); anims.splice(i, 1); }
+                continue;
+            }
+            var f = Math.min(1, q.t / 1.6), seg = f < .6 ? 0 : 1, u = seg ? (f - .6) / .4 : f / .6;
+            var a = q.pts[seg], b2 = q.pts[seg + 1];
+            q.el.setAttribute('cx', a[0] + (b2[0] - a[0]) * u); q.el.setAttribute('cy', a[1] + (b2[1] - a[1]) * u);
+            if (f >= 1) { q.el.remove(); anims.splice(i, 1); }
+        }
+    };
+}
+
+var update = {A: variantA, B: variantB, C: variantC}[variant]();
+var last = performance.now();
+function frame(now) {
+    var dt = Math.min((now - last) / 1000, 0.05); last = now;
+    update(dt, now / 1000);
+    requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
