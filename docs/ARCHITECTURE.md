@@ -253,7 +253,7 @@ Los sinks son pluggables (`add_sink`). Cada proceso de device tiene dos: stdout
 Una conexión TCP = un pedido (`upload_and_flash`, `pull_and_flash` o `unlock`).
 
 ```
-authenticate → validate_action → check_flashable (FSM) → LockStore
+flash_auth (user/key o token + par) → validate_action → check_flashable (FSM) → LockStore
 → ACK {phase: ready} → receive_artifact (upload|pull + SHA256) → extract_artifact
 → monitor_paused [device.start_flash · mon.stop]
       verificar MAC → run_flash (erase? + write, reintento sin --encrypt si rc=2)
@@ -279,6 +279,11 @@ authenticate → validate_action → check_flashable (FSM) → LockStore
   es lo que muestra el historial del dashboard.
 - **El lock queda por tty**, no por MAC, a propósito: `esp32_tmux.sh` lo libera
   al reconectar, y atarlo a la placa cambiaría ese comportamiento.
+- **Quién flashea** (`flash_auth`, spec bench-v3 §4.2): si el header trae `user` + `key` (y opcional `agent`), se
+  validan contra `meta/users.json` y reemplazan al `token` y al par: el lock queda a nombre del principal
+  (`alejo/ota`) con el centinela `~auth`, y el evento `flash` lleva `user` (el principal) y `auth: "user"`. Rol
+  `user` o `admin` (un `archiver` → `forbidden`). Sin `user`/`key`, el camino de siempre (token del flash + par,
+  `auth: "pair"`); en `mode: required` ese camino solo vale con el `api_token` (admin heredado).
 
 ### Locks y reservas (`remote/server/locks.py`)
 
@@ -286,6 +291,24 @@ authenticate → validate_action → check_flashable (FSM) → LockStore
 el flash (permanente hasta un unlock con el mismo par). Con vencimiento (epoch) es
 una **reserva** (`POST /api/device/{tty}/reserve`, §8), con la MAC de la placa
 (12 hex sin `:`, que es el separador del archivo).
+
+- **Con usuarios** (§8, "Usuarios"): `user` es el **principal** (`alejo` o `alejo/ota-pr123`; `/` no se escapa) y
+  `token` es el centinela `~auth` (`locks.AUTH_TOKEN`): `alejo/ota:~auth:<expires>:<mac>`. Un par nunca puede
+  usar `~auth` como token (api y protocol lo rechazan), así que solo lo escribe un pedido autenticado. Los locks
+  de antes (`user:token`) se siguen leyendo.
+- **Quién puede qué** (`locks.relation(lock, user, token)`, spec bench-v3 §4.3 con D4), sobre una placa tomada por
+  `H` y pedida por `P`:
+
+  | Relación | Escribir (send, flash, reset, test) | Liberar / renovar |
+  |---|---|---|
+  | `SELF` (`P == H`, o el mismo par) | sí | sí |
+  | `OWNER` (alejo sobre `alejo/ota`) | sí | sí, sin forzar (el lock sigue siendo del agente al renovar) |
+  | `AGENT` (`alejo/ota` sobre una de `alejo`, D4) | sí | sí |
+  | `SIBLING` (`alejo/a` vs `alejo/b`) | no: 409 `locked` "la tiene tu agente" | no |
+  | `MISMATCH` (mismo `lock_user`, otro `lock_token`) | no | no: 403 `token_mismatch` |
+  | `OTHER` (otro usuario; un par contra un lock `~auth` y al revés) | no (423/409) | solo Forzar (admin) |
+
+  `locks.MINE = (SELF, OWNER, AGENT)`. Sin cupo por usuario (D5).
 
 - Reserva y flash usan **el mismo par** `lock_user`/`lock_token`: el flash del
   dueño de la reserva pasa, y `LockStore.acquire` conserva el vencimiento y la MAC
@@ -378,7 +401,10 @@ boot ─────► devremote.service ────────────�
 | `GET /api/activity?hours=24` | Por placa: reinicios, panics, flashes, boot loops y reservas por hora (hasta 168: el dashboard ofrece 24 h y 7 d), y eventos recientes notables con su `cursor` (el master abre el monitor en el evento) (`benchinfo.activity`). Lo de adentro de una corrida de tests va aparte (`test_boot`, `test_panic`; `test`/`test_fail` = casos terminados) y no avisa |
 | `GET /api/bench/cleanup?days=N`, `POST /api/bench/cleanup` `{days?}` | Liberar espacio (`cleanup.py`): vista previa (cuántas sesiones de log rotadas y flasheos de más de N días, default 14, y cuánto pesan) y borrarlos (como root, `sudo -n`). Quedan la sesión en curso y el último flasheo de cada placa |
 | `GET /api/update`, `POST /api/update` `{ref?, force?}` | Estado del último update y PIN; lanzar `espbench-update` (§13) |
-| `GET /api/version` | `{app: "espbench", version, name, id, location, auth}` (`id` = MAC de la máquina): identidad del bench para bench-master (`name` sale de `/opt/esp/bench_name` o del hostname; `location`, de `geo.location()`: `{label, city, region, country, lat, lon, tz, source: auto\|manual, ts, stale}` o `null`) y si hay token de la API |
+| `GET /api/version` | `{app: "espbench", version, name, id, location, auth, users}` (`id` = MAC de la máquina): identidad del bench para bench-master (`name` sale de `/opt/esp/bench_name` o del hostname; `location`, de `geo.location()`: `{label, city, region, country, lat, lon, tz, source: auto\|manual, ts, stale}` o `null`), si hay token de la API o usuarios (`auth`: el dashboard muestra Forzar) y `users: {mode, version}` (`null` sin users.json). Siempre abierto |
+| `GET /api/whoami` | Quién es el pedido: `{principal, user, agent, role, auth: user\|token\|null, mode}`. Sin credencial contesta anónimo (en `required`, 401); con una que no vale, 401 |
+| `POST /api/ws-ticket` | `{ticket, expires_in: 30}`: ticket de un solo uso para `ws/device/<tty>?ticket=` (el navegador no manda Authorization en un WebSocket). Rol de lectura |
+| `GET /api/users`, `PUT /api/users` | users.json sin hashes (rol `user` o `admin`); reemplazarlo entero (`admin`; solo con `version` mayor: 409 `stale_version`). Bootstrap sin users.json: con el `api_token` si el bench lo tiene; si no, el Bearer tiene que ser un admin del archivo que llega |
 | `PATCH /api/bench` `{location}` | Override manual de la ubicación (texto hasta 60 caracteres, sin control ni formato Unicode Cf; `source: "manual"`); `""`/`null` lo borra y vuelve la automática. Devuelve la `location` resultante. Lo usa el header del dashboard |
 | `GET /api/devices`, `GET /api/device/{tty}`, `GET /api/device/by-key/{key}` | `DeviceRegistry` |
 | `PATCH /api/devices/{mac}` `{device_key?, note?, props?, props_add?, props_remove?, user?}` | Renombrar, nota y propiedades de la placa (`devices.json`, ver "Nota y propiedades") |
@@ -402,6 +428,8 @@ boot ─────► devremote.service ────────────�
 | `GET /api/log-categories` | Catálogo de categorías del log (`logcat.py`): el del bench (`meta/log_categories.json`) o el default, con `banco` y `otros` al final, `levels`, `source` y `error` si el archivo del bench está roto |
 | `GET /api/board/{key}/events?type=a,b&since=&limit=&order=&counts=` | Eventos de la placa, ordenados por (sesión, offset): los últimos `limit` (50), o los primeros desde `since` con `order=asc`; `more` si quedaron afuera; `counts=1`: además `{tipo: n}` de todos desde `since` (sin el filtro de tipo) |
 
+- **Usuarios** (`users.py`, `auth.py`; spec bench-v3 §4): ver "Usuarios y autenticación" abajo. Sin
+  `meta/users.json`, todo lo de este punto sigue igual.
 - **Token (opcional)**: si existe `/opt/esp/api_token` (`auth.py`, se lee en cada
   pedido), las escrituras (POST/PATCH) exigen `Authorization: Bearer <token>` →
   401 `auth`; las lecturas siguen abiertas. Es también el token del flash si la
@@ -441,6 +469,38 @@ boot ─────► devremote.service ────────────�
   Funcionan con la placa desconectada (los datos viven en `devices/<MAC>/`); la
   sesión "actual" de una placa desconectada es la última. Escrituras por tty, con
   `expect_mac`.
+
+### Usuarios y autenticación (`remote/server/users.py`, `auth.py`; spec bench-v3 §4)
+
+- **`meta/users.json`** (`paths.users_file()`): `{version, mode: optional|required, updated, updated_by, users:
+  {nombre: {key_sha256, role: user|admin|archiver|scheduler, name?, avatar?: {icon, color}, disabled?}}}`. El
+  formato y los cambios (alta, reset, baja, rol, modo) están en `common.py` (los comparte el CLI). Claves de 192
+  bits (`secrets.token_urlsafe(24)`) que se muestran una vez; se guarda el sha256 (D1). `users.load()` se relee si
+  cambia el mtime; roto o ilegible → falla cerrado (`mode` cuenta como `required`, la API da 500 `auth_config`).
+  Escrituras con flock (`users.json.lck`) + temp + `os.replace`, 644. Nombres: usuario `[a-z][a-z0-9-]{1,31}`,
+  agente `[a-z0-9][a-z0-9._-]{0,47}`.
+- **Credenciales**: `Authorization: Bearer <usuario>:<clave>` y opcional `X-Espbench-Agent: <agente>` → principal
+  `usuario/agente`, dueño `usuario`. El `api_token` (`Bearer <token>`) vale como **admin heredado** (principal
+  `admin-token`). Flash por TCP: `user`, `key`, `agent` en el header (§5).
+- **Modos**: sin archivo, todo como antes. `optional`: además del usuario, lo de antes (par y `api_token`) sigue
+  andando y las lecturas están abiertas. `required` (D3): todo pedido necesita usuario (o el `api_token`), también
+  leer y el WebSocket. Lo cubre el middleware `_RequireLogin` (deja abiertos `/api/version`, `/api/whoami` y lo
+  estático: el dashboard tiene el login); el WebSocket acepta `?ticket=` (`POST /api/ws-ticket`, un uso, 30 s, en
+  memoria del api) o el header Authorization.
+- **Roles** (`auth.require(source, need)`; `auth.require_http` para un handler o un router, que devuelve
+  `{"detail": {"error", "message"}}`): `read` (todos los roles), `write` (send, command, test, reserve, release,
+  unlock, devremote-reset, WiFi: `user`/`admin`), `meta` (PATCH devices, alta de valores: `user`/`admin`), `admin`
+  (borrar valores, Forzar, update, cleanup, PATCH bench, refresh de ubicación), `users_read`, `users`, `archive`
+  (`admin`/`archiver`, para F3). Sin credencial en `optional`: lectura sí; `write`/`meta`/`admin`, como antes
+  (solo si el bench no tiene `api_token`); `users`/`archive`, nunca. Un rol que no alcanza → 403 `forbidden`.
+- **Forzar** (`unlock {force}` y el `force` de las escrituras): con usuario, rol `admin`; el dueño sobre lo de sus
+  agentes no fuerza (es un release común). Sin usuario, como antes (`unlock` forzado exige el `api_token`).
+- **Eventos** (§4.10): `detail.user` es el principal (o el `lock_user` del par) y `detail.auth` dice cómo se
+  identificó: `user`, `pair` o `token` (sin nada, no va). En `release`, `user` es quien la tenía y `by_user` quien la
+  soltó si es otro; en `reserve`, `holder` si se renovó la de otro (el dueño sobre su agente).
+- **Administración**: `espbench-admin users add|list|reset|rm|role|mode|disable|enable` en la Pi
+  (`python -m server.users`, root salvo `list`); `espbench users add|list|push` desde la máquina de un admin
+  (§11). Migración: deploy en `optional`, cada uno configura `user`/`key`, después `required` (spec §4.7).
 
 ### Ubicación del bench (`remote/server/geo.py`)
 
@@ -581,8 +641,9 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
 │   ├── last_user
 │   └── jobs/<job_id>/     artefacto extraído + job.log
 ├── devices/unknown-<tty>/ log y eventos de un device sin MAC
-├── locks/<tty>            "user:token[:expires[:mac]]" (lock del flash / reserva)
-├── api_token              (opcional) token de las escrituras del API y del flash
+├── locks/<tty>            "user:token[:expires[:mac]]" (lock del flash / reserva; con usuario: "principal:~auth:...")
+├── meta/users.json        (opcional) usuarios fijos con clave y rol (§8, "Usuarios"); 644
+├── api_token              (opcional) token de las escrituras del API y del flash; con users.json, admin heredado
 └── jobs/, logs/, current_<tty>.elf   esquema anterior / devices sin MAC
 ```
 
@@ -658,6 +719,15 @@ espbench.py (CLI de agentes: --json, exit codes) ─┴─► espbench_lib.py �
   sus escrituras van con `require_reservation` → `reservation_lost` si venció o la soltó otro. `expect_mac` en
   todas las escrituras. `force` nunca.
 - **Config**: flags > env > `~/.config/espbench.json` (perfiles) > `.flashcfg.json` > **discovery**.
+- **Usuario** (spec bench-v3 §4.8): `user` + `key` (`ESPBENCH_USER`/`ESPBENCH_KEY`, perfil o `remote.user`/
+  `remote.key`) y, un agente, `ESPBENCH_AGENT`. Con ellos todo pedido va con `Authorization: Bearer user:key`
+  (+ `X-Espbench-Agent`), también las lecturas y el `/api/devices` del discovery; el flash TCP manda
+  `user`/`key`/`agent`. Además manda un par derivado de la clave (`lock_user` = principal, `lock_token` =
+  `k-<sha256>`): un bench sin users.json lo usa como el par de siempre. Sin clave, `ESPBENCH_USER` sigue siendo el
+  `lock_user` (con `ESPBENCH_LOCK_TOKEN`). `espbench whoami` (en cada bench: si la clave vale y el rol) y
+  `espbench users add|list|push|reset|rm|role|mode` (`~/.config/espbench-users.json`, solo hashes, 600; `push` hace
+  `PUT /api/users` a cada bench del discovery y a bench-master con `ESPBENCH_MASTER`; a un bench sin users.json y con
+  `api_token`, el primer push va con el token si el usuario da 401).
 - **Discovery** (sin host, o `host: "auto"`; `--bench <n>` lo fuerza aunque haya `ESPBENCH_HOST`): los benches de
   `client/benches.py` (§12). `ls` y `events --all` van a todos (cada placa con `bench`; un bench que no contesta va
   en `errors`, no frena al resto); un comando con `<dev>` busca la placa en todos (`benches.resolve`: device_key,
@@ -714,6 +784,14 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   frontend usa URLs relativas (§8).
 - **Seguridad**: el master escucha en 127.0.0.1 y rechaza `Host` ajeno (DNS rebinding) y escrituras/WebSocket con
   `Origin` ajeno (CSRF). El control de acceso a los benches es de Tailscale: ver `docs/security.md`.
+- **Usuarios** (spec bench-v3 §7.4): el master tiene su copia de users.json (`--users-file`; `PUT /api/users` la
+  escribe, la incluye `espbench users push`; sin copia, el primer PUT tiene que venir de un admin del archivo que
+  llega). Si su copia está en `required` o **algún bench** lo está (`users.mode` de su `/api/version`), su API
+  propia (`/api/devices`, `/api/benches`...) pide un usuario de esa copia (`_MasterLogin`; abiertos
+  `/api/version`, que dice `login`, `/api/whoami` y `/api/users`). El proxy reenvía `Authorization`,
+  `X-Espbench-Agent` y el `?ticket=` del WebSocket tal cual: cada bench valida solo. El `BenchCache` lee los benches
+  con el usuario `benchmaster` (rol `archiver`): `--users-key-file` (la clave, o `usuario:clave`) o
+  `ESPBENCH_MASTER_KEY`; en la sensibox, `$ESP_BASE/master.key`.
 
 ---
 

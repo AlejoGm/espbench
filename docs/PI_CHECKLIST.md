@@ -97,3 +97,17 @@ bench-master y el bench nuevo (identidad, URLs relativas, proxy, `host: auto`): 
       muestra la línea y el fan prende recién arriba de 70 °C (`vcgencmd measure_temp`).
 - [ ] `devremote --cleanup` y después `espbench logs <dev> --around <cursor de una sesión borrada>` →
       `cursor_expired` (esperado: los eventos quedan, el log no).
+
+## P4 — usuarios (spec bench-v3 F1)
+
+- [ ] `sudo espbench-admin users add <vos> --role admin` imprime la clave una vez; `meta/users.json` queda 644 y del
+      dueño de `meta/` (el api lo puede reemplazar con `PUT /api/users`). `espbench-admin users list` sin claves.
+- [ ] `mode: optional`: el dashboard muestra "Entrar"; con login, reservar desde el monitor deja
+      `🔒 <usuario>` y el evento `reserve` con `auth: user`. Un `.flashcfg.json` viejo (par) sigue flasheando.
+- [ ] `ESPBENCH_USER`/`ESPBENCH_KEY`/`ESPBENCH_AGENT=prueba` en la Mac: `espbench whoami --json` válido en el bench,
+      `espbench flash <dev> --verify` deja el lock `<usuario>/prueba:~auth` (`cat /opt/esp/locks/<tty>`).
+- [ ] `sudo espbench-admin users mode required`: sin login el dashboard pide entrar (también para leer), el log en
+      vivo conecta con ticket (`?ticket=` en la pestaña Network) y `curl :8080/api/devices` da 401.
+- [ ] bench-master en la sensibox con `$ESP_BASE/master.key` (clave de `benchmaster`, rol archiver): con un bench en
+      `required` sigue viendo sus placas; su página pide login; el monitor de una placa por el proxy anda (log en
+      vivo con ticket). `espbench users push` (con `ESPBENCH_MASTER`) llega a los benches y al master.
