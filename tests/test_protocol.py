@@ -131,6 +131,16 @@ def final(msgs):
     return msgs[-1]
 
 
+def _flash_lock(esp_base, session=None, ttl=4 * 3600):
+    """El lock del flash (D7): tipo flash, de la placa, con vencimiento (4 h sin sesión). Devuelve (user, token)."""
+    import time
+    from server import locks
+    lock = locks.parse((esp_base / "locks" / "ttyUSB0").read_text())
+    assert lock.kind == "flash" and lock.mac == "AABBCCDDEEFF" and lock.session == session
+    assert abs(lock.expires - (time.time() + ttl)) < 30 and not lock.reservation
+    return lock.user, lock.token
+
+
 # ---------- autenticación / acción / lock ----------
 
 def test_unauthorized():
@@ -203,7 +213,7 @@ def test_expired_reservation_of_other_user_does_not_block(esp_base):
     (esp_base / "locks" / "ttyUSB0").write_text("otro:xyz:1000:AABBCCDDEEFF")
     payload = make_artifact()
     assert final(request(flash_header(payload), payload))["ok"]
-    assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo:t0k"
+    assert _flash_lock(esp_base) == ("alejo", "t0k")
 
 
 def test_valid_reservation_of_other_user_blocks(esp_base):
@@ -218,7 +228,7 @@ def test_lock_token_with_colon_is_accepted_again(esp_base):
     archivo del lock va escapado). Antes: lock_credentials_required."""
     payload = make_artifact()
     assert final(request(flash_header(payload, lock_token="a:1"), payload))["ok"]
-    assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo:a%3A1"
+    assert _flash_lock(esp_base) == ("alejo", "a:1")
     assert final(request(flash_header(payload, lock_token="a:1"), payload))["ok"]      # el mismo par pasa
     assert request(flash_header(b"x", lock_token="a:2"))[0]["error"] == "token_mismatch"
     assert request(flash_header(b"x", lock_token="a\n1"))[0]["error"] == "lock_credentials_required"
@@ -249,7 +259,7 @@ def test_happy_path(esp_base):
     assert (jobdir / "job.log").exists() and done["log_file"] == str(jobdir / "job.log")
     assert (home / "current.elf").read_bytes() == b"ELF"
     assert (home / "last_user").read_text() == "alejo"
-    assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo:t0k"
+    assert _flash_lock(esp_base) == ("alejo", "t0k")
 
 
 def _artifact_with_dirs() -> bytes:
@@ -562,11 +572,13 @@ def _users(esp_base, mode="optional", **roles):
     return keys
 
 
-def _user_header(payload, user, key, agent=None, **extra):
+def _user_header(payload, user, key, agent=None, session=None, **extra):
     h = flash_header(payload, user=user, key=key, **extra)
     del h["lock_user"], h["lock_token"]
     if agent:
         h["agent"] = agent
+    if session:
+        h["session"] = session
     return h
 
 
@@ -578,7 +590,7 @@ def test_flash_with_user_takes_lock_as_principal(esp_base):
     payload = make_artifact()
     done = final(request(_user_header(payload, "alejo", keys["alejo"], agent="ota"), payload))
     assert done["ok"], done
-    assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo/ota:~auth"
+    assert _flash_lock(esp_base) == ("alejo/ota", "~auth")
     (ev,) = _flash_events(esp_base)
     assert ev["detail"]["user"] == "alejo/ota" and ev["detail"]["auth"] == "user"
 
@@ -601,7 +613,7 @@ def test_flash_owner_rules(esp_base):
     lock.write_text("alejo/a:~auth")
     payload = make_artifact()
     assert final(request(_user_header(payload, "alejo", keys["alejo"]), payload))["ok"]
-    assert lock.read_text() == "alejo/a:~auth"
+    assert _flash_lock(esp_base) == ("alejo/a", "~auth")
     msgs = request(_user_header(payload, "alejo", keys["alejo"], agent="b"), payload)
     assert msgs[0]["error"] == "device_locked" and "agente" in msgs[0]["message"]
     msgs = request(_user_header(payload, "facu", keys["facu"]), payload)
@@ -631,3 +643,53 @@ def test_unlock_by_owner_of_the_agent(esp_base):
     (esp_base / "locks" / "ttyUSB0").write_text("alejo/ota:~auth")
     assert request({"action": "unlock", "user": "alejo", "key": keys["alejo"]})[0]["ok"]
     assert not (esp_base / "locks" / "ttyUSB0").exists()
+
+
+# ---------- F2 (spec bench-v3 §5.2, D7): sesión de agente y lock del flash con vencimiento ----------
+
+def test_flash_with_session_dies_with_the_session(esp_base):
+    import time
+    from server import locks, sessions
+    keys = _users(esp_base)
+    payload = make_artifact()
+    done = final(request(_user_header(payload, "alejo", keys["alejo"], agent="ota", session="sess-0001"), payload))
+    assert done["ok"], done
+    assert _flash_lock(esp_base, session="sess-0001", ttl=24 * 3600) == ("alejo/ota", "~auth")
+    assert sessions.get("sess-0001")["principal"] == "alejo/ota"
+    later = time.time() + sessions.LEASE_S + sessions.GRACE_S + 1
+    assert locks.read("ttyUSB0", later) is None                 # sesión muerta = sin lock
+    assert sessions.reap(later)[0]["released"] == ["ttyUSB0"]
+    assert not (esp_base / "locks" / "ttyUSB0").exists()
+
+
+def test_flash_session_of_another_principal_is_rejected(esp_base):
+    from server import sessions
+    keys = _users(esp_base, alejo="user", facu="user")
+    sessions.touch("sess-0001", "facu")
+    msgs = request(_user_header(b"x", "alejo", keys["alejo"], session="sess-0001"))
+    assert msgs[0]["error"] == "session_mismatch"
+
+
+def test_flash_lock_is_renewed_by_flashing_again_and_does_not_block_the_console(esp_base):
+    """D7: 4 h desde el último flash; tipo flash: la consola de otros sigue andando (no es una reserva)."""
+    import time
+    from server import locks
+    (esp_base / "locks").mkdir()
+    old = int(time.time()) + 60
+    (esp_base / "locks" / "ttyUSB0").write_text(f"alejo:t0k:{old}:AABBCCDDEEFF::flash")
+    payload = make_artifact()
+    assert final(request(flash_header(payload), payload))["ok"]
+    lock = locks.read("ttyUSB0")
+    assert lock.expires > old + 3600 and lock.kind == "flash" and not lock.reservation
+
+
+def test_flash_claims_a_hold_of_the_waiting_principal(esp_base):
+    import time
+    keys = _users(esp_base, alejo="user", facu="user")
+    (esp_base / "locks").mkdir()
+    (esp_base / "locks" / "ttyUSB0").write_text(f"alejo:~auth:{int(time.time()) + 300}:AABBCCDDEEFF::hold")
+    payload = make_artifact()
+    msgs = request(_user_header(payload, "facu", keys["facu"]), payload)
+    assert msgs[0]["error"] == "device_locked" and "espera" in msgs[0]["message"]
+    assert final(request(_user_header(payload, "alejo", keys["alejo"]), payload))["ok"]
+    assert _flash_lock(esp_base) == ("alejo", "~auth")

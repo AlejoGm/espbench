@@ -237,6 +237,10 @@ class DeviceInfo:
     # vencido no aparece.
     lock_expires: Optional[str] = None
     lock_expires_epoch: Optional[int] = None
+    # Qué es el lock (F2/D7/D11): reservation | flash | hold; y la sesión de agente que lo tiene (si tiene). Con
+    # lock_kind "flash" lock_expires puede venir igual (D7: el del flash vence a las 4 h): no bloquea la consola.
+    lock_kind: Optional[str] = None
+    lock_session: Optional[str] = None
     # Nota y propiedades de la placa (devices.json, por MAC; board_meta). note_at: ISO con la zona de la Pi.
     note: Optional[str] = None
     note_by: Optional[str] = None
@@ -382,6 +386,8 @@ class DeviceRegistry:
             last_flash_ok=last_flash_ok,
             lock_expires=lock.expires_iso_tz() if lock else None,
             lock_expires_epoch=lock.expires if lock else None,
+            lock_kind=lock.kind_name if lock else None,
+            lock_session=lock.session if lock else None,
             note=entry.get("note"),
             note_by=entry.get("note_by"),
             note_at=entry.get("note_at"),

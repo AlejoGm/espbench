@@ -39,7 +39,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from common import recv_msg, send_msg, sha256_file
-from server import auth, locks, paths, taglog, users
+from server import auth, locks, paths, sessions, taglog, users
 from server.flash import build_esptool_cmd, find_esptool_cmd, read_mac, run_cmd
 from server.device import Device, DeviceState, InvalidTransition
 
@@ -112,6 +112,7 @@ class FlashAuth:
     user: str
     token: str
     how: str
+    session: Optional[str] = None     # sesión de agente (F2): el lock del flash muere con ella
 
 
 def flash_auth(header: dict, cfg: dict) -> FlashAuth:
@@ -136,7 +137,13 @@ def flash_auth(header: dict, cfg: dict) -> FlashAuth:
         if auth.allowed(ident, "write") is not None:
             raise RequestRejected({"ok": False, "error": "forbidden",
                                    "message": f"{ident.principal} ({ident.role}) no puede flashear"})
-        return FlashAuth(ident.principal, locks.AUTH_TOKEN, "user")
+        sid = str(header.get("session") or "").strip() or None
+        if sid:
+            try:
+                sessions.touch(sid, ident.principal)
+            except sessions.SessionError as e:
+                raise RequestRejected({"ok": False, "error": e.error, "message": e.message})
+        return FlashAuth(ident.principal, locks.AUTH_TOKEN, "user", sid)
     if users.mode() == "required":
         token = flash_token(cfg)
         if not token or not auth.same_secret(str(header.get("token") or ""), token):
@@ -177,14 +184,21 @@ def validate_action(header: dict) -> str:
 # ---------- 2. lock por device ----------
 
 class LockStore:
-    """Lock de uso de un device (locks.py): "user:token[:expires[:mac]]". Lo toma
-    quien flashea (el principal con `~auth`, o el par); lo sueltan él, su usuario
-    o su agente (locks.relation, spec bench-v3 §4.3). Si ya era suyo (una reserva),
-    conserva el vencimiento y la MAC: flashear no convierte la reserva en un lock
-    permanente. Uno vencido no existe."""
+    """Lock de uso de un device (locks.py). Lo toma quien flashea (el principal con `~auth`, o el par); lo sueltan
+    él, su usuario o su agente (locks.relation, spec bench-v3 §4.3). Si ya era suyo (una reserva), conserva el
+    vencimiento y la MAC: flashear no convierte la reserva en otra cosa. Uno vencido no existe.
 
-    def __init__(self, tty_name: str):
+    El lock del flash (D7, spec §5.2) ya no es permanente: con sesión de agente vence con la sesión (y a las 24 h
+    como tope); sin sesión (un humano con deploy.py) es de 4 h, y volver a flashear lo renueva. Es tipo `flash`:
+    no bloquea la consola de los demás, como el permanente de antes."""
+
+    FLASH_HOLD_S = 4 * 3600
+    SESSION_FLASH_S = 24 * 3600
+
+    def __init__(self, tty_name: str, mac: Optional[str] = None, now: Callable[[], float] = time.time):
         self.tty_name = tty_name
+        self.mac = locks.normalize_mac(mac)
+        self._now = now
 
     def unlock(self, user: str, token: str) -> dict:
         if not user or not token:
@@ -200,7 +214,11 @@ class LockStore:
                 locks.remove(self.tty_name)
         return {"ok": True, "message": "desbloqueado"}
 
-    def acquire(self, user: str, token: str) -> None:
+    def _flash_lock(self, user: str, token: str, session: Optional[str]) -> locks.Lock:
+        ttl = self.SESSION_FLASH_S if session else self.FLASH_HOLD_S
+        return locks.Lock(user, token, int(self._now()) + ttl, self.mac, session, locks.FLASH)
+
+    def acquire(self, user: str, token: str, session: Optional[str] = None) -> None:
         if not user or not token:
             taglog.warn(TAG, "lock_user/lock_token ausente, rechazando")
             raise RequestRejected({"ok": False, "error": "lock_credentials_required",
@@ -222,16 +240,19 @@ class LockStore:
                                            "message": f"La tiene tu agente '{lock.user}'"})
                 if rel == locks.OTHER:
                     taglog.warn(TAG, f"device bloqueado por '{lock.user}', rechazando '{user}'")
+                    what = "en espera para" if lock.hold else "bloqueado por"
                     raise RequestRejected({"ok": False, "error": "device_locked",
-                                           "message": f"Dispositivo bloqueado por '{lock.user}'"})
-                if lock.reservation:
+                                           "message": f"Dispositivo {what} '{lock.user}'"})
+                if lock.reservation and not lock.hold:
                     taglog.info(TAG, f"lock de '{lock.user}': su reserva sigue (vence {lock.expires_iso()})")
                     return
-                if rel != locks.SELF:
-                    taglog.info(TAG, f"lock de '{lock.user}': lo usa '{user}' (mismo usuario)")
+                if not lock.hold and rel != locks.SELF:
+                    # el flash de otro principal del mismo usuario: el lock sigue siendo de quien lo tenía, renovado
+                    locks.write(self.tty_name, self._flash_lock(lock.user, lock.token, lock.session))
+                    taglog.info(TAG, f"lock de '{lock.user}': lo usa '{user}' (mismo usuario), renovado")
                     return
-            locks.write(self.tty_name, locks.Lock(user, token))
-        taglog.info(TAG, f"lock adquirido por '{user}'")
+            locks.write(self.tty_name, self._flash_lock(user, token, session))
+        taglog.info(TAG, f"lock del flash de '{user}'" + (f" (sesión {session})" if session else " (4 h)"))
 
 
 # ---------- 3. artefacto ----------
@@ -498,13 +519,13 @@ def handle_control(sock, cfg: dict, mon, device: Device, tools: Optional[FlashTo
         header = recv_msg(sock)
         who = flash_auth(header, cfg)
         action = validate_action(header)
-        lock_store = LockStore(device.tty_name)
+        lock_store = LockStore(device.tty_name, device.mac)
         user, token = who.user, who.token
         if action == "unlock":
             send_msg(sock, lock_store.unlock(user, token))
             return
         check_flashable(device)
-        lock_store.acquire(user, token)
+        lock_store.acquire(user, token, who.session)
     except RequestRejected as r:
         send_msg(sock, r.response)
         return

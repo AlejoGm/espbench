@@ -23,6 +23,7 @@ decide por rol y modo (tabla de §4.4):
     users_read user, admin                no
     users      admin                      no
     archive    admin, archiver            no
+    hold       admin, scheduler           no   (lock de espera de la cola, F4/D11)
 
 `mode: required` → toda credencial ausente es 401, también para leer (D3). Sin users.json, todo como antes.
 """
@@ -47,11 +48,12 @@ _ROLES = {
     "users_read": ("user", "admin"),
     "users": ("admin",),
     "archive": ("admin", "archiver"),
+    "hold": ("admin", "scheduler"),
 }
 # Sin credencial (y sin mode required): True = sí; "token" = como siempre (solo si el bench no tiene api_token);
 # False = nunca.
 _ANON = {"read": True, "write": "token", "meta": "token", "admin": "token", "users_read": False, "users": False,
-         "archive": False}
+         "archive": False, "hold": False}
 NEEDS = tuple(_ROLES)
 
 
@@ -76,6 +78,7 @@ class Identity:
     role: Optional[str] = None       # rol de users.json; "admin" para el api_token
     mode: Optional[str] = None       # mode de users.json al identificar (None = sin archivo)
     has_token: bool = False          # el bench tiene api_token
+    session: Optional[str] = None    # sesión de agente (X-Espbench-Session, F2): la pone api._who
 
     @property
     def principal(self) -> Optional[str]:

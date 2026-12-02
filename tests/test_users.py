@@ -228,9 +228,9 @@ def test_api_token_is_legacy_admin():
 
 @pytest.mark.parametrize("role,allowed_needs", [
     ("user", {"read", "write", "meta", "users_read"}),
-    ("admin", {"read", "write", "meta", "admin", "users_read", "users", "archive"}),
+    ("admin", {"read", "write", "meta", "admin", "users_read", "users", "archive", "hold"}),
     ("archiver", {"read", "archive"}),
-    ("scheduler", {"read"}),
+    ("scheduler", {"read", "hold"}),
 ])
 def test_roles_table(role, allowed_needs):
     keys = write_users(someone=role)

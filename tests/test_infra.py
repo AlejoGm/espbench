@@ -342,6 +342,11 @@ def test_tmux_keeps_reservation_on_new_session(infra):
     ("alejo:t0k:4102444800:xyz", False),
     ("alejo:a%3A1", False),               # token con ':' escapado (flash): permanente
     ("alejo:a%3A1:4102444800:aabbccddeeff", True),
+    ("alejo/ota:~auth:4102444800:AABBCCDDEEFF:sess-0001", True),     # F2: con sesión
+    ("alejo:t0k:4102444800:AABBCCDDEEFF::flash", True),            # D7: el del flash vence, sobrevive el replug
+    ("alejo/ota:~auth:4102444800::sess-0001:flash", True),
+    ("alejo:~auth:4102444800:AABBCCDDEEFF::hold", True),           # D11: lock de espera
+    ("alejo:t0k:4102444800:AABBCCDDEEFF::otro", False),
 ])
 def test_tmux_lock_rule_matches_locks_parse(infra, content, kept):
     import sys
@@ -351,7 +356,7 @@ def test_tmux_lock_rule_matches_locks_parse(infra, content, kept):
     (infra.base / "locks" / "ttyUSB3").write_text(content)
     infra.run("esp32_tmux.sh", str(infra.devdir / "ttyUSB3"))
     assert (infra.base / "locks" / "ttyUSB3").exists() == kept
-    assert locks.parse(content).reservation == kept
+    assert (locks.parse(content).expires is not None) == kept
 
 
 # ---------- devremote ----------

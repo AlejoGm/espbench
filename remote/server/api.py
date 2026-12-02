@@ -26,7 +26,7 @@ from fastapi import Body, FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from server import auth, board_meta, events, history, locks, logrange, paths, runstate, taglog, users
+from server import auth, board_meta, events, history, locks, logrange, paths, runstate, sessions, taglog, users
 import common  # noqa: E402  (en el path: lo pone users.py)
 from server import update as bench_update
 from server import archive, benchinfo, benchwifi, cleanup, geo, logcat, testrun
@@ -43,7 +43,21 @@ async def _lifespan(_app):
     banco retoma su vencimiento o se apaga si venció (benchwifi.resume; sin wifi.conf no hace nada)."""
     geo.start_background()
     threading.Thread(target=_wifi_resume, name="wifi-resume", daemon=True).start()
-    yield
+    reaper = asyncio.create_task(_reaper())
+    try:
+        yield
+    finally:
+        reaper.cancel()
+
+
+async def _reaper() -> None:
+    """Cada 30 s, las sesiones de agente muertas (sin señal más que lease + gracia) sueltan sus placas (F2)."""
+    while True:
+        await asyncio.sleep(sessions.REAP_EVERY_S)
+        try:
+            await asyncio.to_thread(sessions.reap)
+        except Exception as e:       # el reaper no puede frenar el dashboard
+            taglog.error(TAG, f"reaper de sesiones: {e}")
 
 
 def _wifi_resume() -> None:
@@ -249,10 +263,29 @@ def _agent_of(request) -> Optional[str]:
         return None
 
 
+def _header(request, name: str) -> Optional[str]:
+    headers = getattr(request, "headers", None)
+    try:
+        v = headers.get(name) if headers is not None else None
+    except AttributeError:
+        return None
+    return v if isinstance(v, str) and v.strip() else None
+
+
 def _who(authorization, request=None, need: str = "write") -> auth.Identity:
     """Quién hace el pedido y si puede (auth.require: rol y modo de users.json, api_token). Llamado directo
-    (tests), el default de Header() no es un str: cuenta como ausente."""
-    return auth.require_http(authorization if isinstance(authorization, str) else None, need, agent=_agent_of(request))
+    (tests), el default de Header() no es un str: cuenta como ausente. Con usuario y `X-Espbench-Session` (F2), la
+    sesión del agente: el pedido es su heartbeat (sessions.touch; la registra si es nueva) y va en `ident.session`."""
+    ident = auth.require_http(authorization if isinstance(authorization, str) else None, need, agent=_agent_of(request))
+    sid = _header(request, "x-espbench-session")
+    if sid and ident.is_user:
+        try:
+            sessions.touch(sid.strip(), ident.principal, purpose=_header(request, "x-espbench-purpose"),
+                           host=_header(request, "x-espbench-host"))
+        except sessions.SessionError as e:
+            _fail(e.status, e.error, e.message)
+        ident = dataclasses.replace(ident, session=sid.strip())
+    return ident
 
 
 def _require_auth(authorization, request=None, need: str = "write") -> auth.Identity:
@@ -677,6 +710,7 @@ async def device_reserve(tty: str, body: dict = Body(...), authorization: Option
     with locks.exclusive(tty):
         lock = locks.read(tty)
         holder = (user, token)
+        session = ident.session
         if lock is not None:
             rel = locks.relation(lock, user, token)
             if rel == locks.MISMATCH:
@@ -684,13 +718,11 @@ async def device_reserve(tty: str, body: dict = Body(...), authorization: Option
             if rel == locks.SIBLING:
                 _fail(409, "locked", _sibling_message(lock))
             if rel == locks.OTHER:
-                if lock.reservation:
-                    _fail(409, "locked", f"la tiene '{lock.user}' hasta {lock.expires_iso()}")
-                _fail(409, "locked", f"lock permanente de '{lock.user}' (de su último flash): que lo suelte "
-                                     f"con unlock/release, o `espbench-admin unlock {tty}` en la Pi")
-            if rel in (locks.OWNER, locks.AGENT):
-                holder = (lock.user, lock.token)        # renueva: sigue siendo de quien la tenía
-        new = locks.Lock(holder[0], holder[1], int(time.time()) + ttl, locks.normalize_mac(state.get("mac")))
+                _fail(409, "locked", _locked_message(lock, tty))
+            if rel in (locks.OWNER, locks.AGENT) and not lock.hold:
+                holder = (lock.user, lock.token)        # renueva: sigue siendo de quien la tenía (un hold se reclama)
+                session = lock.session if lock.kind is None else session
+        new = locks.Lock(holder[0], holder[1], int(time.time()) + ttl, locks.normalize_mac(state.get("mac")), session)
         locks.write(tty, new)
     # Con la zona de la Pi (como lock_expires de /api/devices): el que lo lee puede estar en otra
     detail = {**_who_detail(ident, body), "expires": new.expires_iso_tz()}
@@ -698,8 +730,25 @@ async def device_reserve(tty: str, body: dict = Body(...), authorization: Option
         detail["user"] = user
     if new.user != detail["user"]:
         detail["holder"] = new.user
+    if new.session:
+        detail["session"] = new.session
+    if lock is not None and lock.hold:
+        detail["claimed_hold"] = True
     _record(state, "reserve", detail)
-    return {"ok": True, "tty": tty, "user": new.user, "expires": new.expires_iso_tz(), "mac": state.get("mac")}
+    return {"ok": True, "tty": tty, "user": new.user, "expires": new.expires_iso_tz(), "mac": state.get("mac"),
+            "session": new.session}
+
+
+def _locked_message(lock: locks.Lock, tty: str) -> str:
+    if lock.hold:
+        return f"en espera para '{lock.user}' (cola de bench-master) hasta {lock.expires_iso()}"
+    if lock.reservation:
+        return f"la tiene '{lock.user}' hasta {lock.expires_iso()}"
+    if lock.expires is not None:
+        return (f"lock del flash de '{lock.user}' (vence {lock.expires_iso()}): que lo suelte con unlock/release, "
+                f"o `espbench-admin unlock {tty}` en la Pi")
+    return (f"lock permanente de '{lock.user}' (de su último flash): que lo suelte "
+            f"con unlock/release, o `espbench-admin unlock {tty}` en la Pi")
 
 
 @app.post("/api/device/{tty}/release")
@@ -707,15 +756,45 @@ async def device_release(tty: str, body: dict = Body(...), authorization: Option
                          request: Request = None):
     """Suelta el lock (reserva o el del flash): el mismo principal o par, el usuario sobre su agente o el agente
     sobre su usuario (locks.relation). Evento `release` con el dueño que tenía (`user`) y quién la soltó
-    (`by_user`) si es otro."""
+    (`by_user`) si es otro. `handoff_note` (§5.5, opcional): texto = la nota de la placa pasa a ser ese; "" o null =
+    se borra; sin el campo, la nota queda como estaba."""
     ident = _who(authorization, request)
     _check_tty(tty)
     user, token = _holder(ident, body)
+    note = None
+    if "handoff_note" in body:
+        try:
+            note = board_meta.clean_note(body.get("handoff_note")) or ""
+        except board_meta.MetaError as e:
+            _fail(400, "bad_request", str(e))
     lock = _drop_lock(tty, user, token)
     if lock is None:
         return {"ok": True, "message": "no estaba bloqueado"}
-    _record(runstate.read(tty) or {}, "release", _release_detail(ident, body, lock, user))
-    return {"ok": True, "message": "liberado", "user": lock.user}
+    state = runstate.read(tty) or {}
+    _record(state, "release", _release_detail(ident, body, lock, user))
+    out = {"ok": True, "message": "liberado", "user": lock.user}
+    mac = state.get("mac") or lock.mac
+    if note is not None and mac:
+        out["note"] = _handoff_note(mac, note, ident.principal if ident.is_user else user)
+    return out
+
+
+def _handoff_note(mac: str, note: str, by: str) -> Optional[str]:
+    """La nota al liberar (traspaso, §5.5). Que no se pueda guardar no frena el release."""
+    bare = locks.normalize_mac(mac)
+    mac_norm = ":".join(bare[i:i + 2] for i in range(0, 12, 2))
+    try:
+        r = _devices_file.set_meta(mac_norm, by, note=note)
+    except (KeyError, board_meta.MetaError, DevicesFileCorrupt, OSError) as e:
+        taglog.warn(TAG, f"nota de traspaso de {mac_norm} no guardada: {e}")
+        return None
+    if r["note_changed"]:
+        try:
+            events.record(str(paths.device_output_log(mac_norm)), "note", {"text": note or None, "user": by,
+                                                                          "handoff": True})
+        except OSError:
+            pass
+    return r["entry"].get("note")
 
 
 def _release_detail(ident: auth.Identity, body: dict, lock: locks.Lock, user: str) -> dict:
@@ -743,6 +822,126 @@ def _drop_lock(tty: str, user: str, token: str) -> Optional[locks.Lock]:
             _fail(403, "token_mismatch", "par user/token incorrecto")
         locks.remove(tty)
         return lock
+
+
+# ---------- sesiones de agente (F2, spec bench-v3 §5) ----------
+
+HOLD_MAX_S = 300
+
+
+def _session_owner_ok(ident: auth.Identity, s: dict) -> bool:
+    """El principal de la sesión, su usuario, o un admin."""
+    return ident.is_admin or (ident.is_user and (ident.principal == s.get("principal")
+                                                 or ident.user == locks.owner_of(s.get("principal") or "")))
+
+
+@app.get("/api/sessions")
+async def list_sessions(user: Optional[str] = None, authorization: Optional[str] = Header(None),
+                        request: Request = None):
+    """Sesiones vivas o sin señal (`status`: alive | stale), con sus placas (`boards`), `silent_s`, `stale_in` y
+    `expires_in` (cuándo las suelta el reaper). `user`: solo las de ese usuario (y sus agentes)."""
+    _who(authorization, request, "read")
+    now = time.time()
+    out = [sessions.view(x, now) for x in sessions.list_all(now)]
+    if user:
+        out = [x for x in out if locks.owner_of(x.get("principal") or "") == user]
+    return {"sessions": out, "lease_s": sessions.LEASE_S, "grace_s": sessions.GRACE_S}
+
+
+@app.post("/api/sessions/{sid}/heartbeat")
+async def session_heartbeat(sid: str, body: Optional[dict] = Body(None), authorization: Optional[str] = Header(None),
+                            request: Request = None):
+    """`espbench agent ping`: la sesión sigue viva (la registra si es nueva). Solo el principal de la sesión."""
+    ident = _who(authorization, request, "write")
+    if not ident.is_user:
+        _fail(401, "auth", "las sesiones son de un usuario: Authorization: Bearer <usuario>:<clave> (+ X-Espbench-Agent)")
+    body = body if isinstance(body, dict) else {}
+    try:
+        s = sessions.touch(sid, ident.principal, purpose=body.get("purpose"), host=body.get("host"))
+    except sessions.SessionError as e:
+        _fail(e.status, e.error, e.message)
+    return {"ok": True, "session": sessions.view(s)}
+
+
+@app.post("/api/sessions/{sid}/keep")
+async def session_keep(sid: str, authorization: Optional[str] = Header(None), request: Request = None):
+    """"Mantener" (D6): el dueño (o un admin) renueva una sesión de su agente que quedó sin señal."""
+    ident = _who(authorization, request, "write")
+    s = sessions.get(sid)
+    if s is None:
+        _fail(404, "not_found", f"no hay sesión {sid}")
+    if not _session_owner_ok(ident, s):
+        _fail(403, "forbidden", f"la sesión es de {s.get('principal')}: la mantiene su usuario o un admin")
+    try:
+        s = sessions.keep(sid, ident.principal or "admin-token")
+    except sessions.SessionError as e:
+        _fail(e.status, e.error, e.message)
+    return {"ok": True, "session": sessions.view(s)}
+
+
+@app.delete("/api/sessions/{sid}")
+async def session_end(sid: str, authorization: Optional[str] = Header(None), request: Request = None):
+    """`espbench agent stop`: suelta todo lo de la sesión (evento `release` con `reason: session_end`) y la borra.
+    El principal de la sesión, su usuario o un admin."""
+    ident = _who(authorization, request, "write")
+    s = sessions.get(sid)
+    if s is None:
+        return {"ok": True, "released": [], "message": "no había sesión"}
+    if not _session_owner_ok(ident, s):
+        _fail(403, "forbidden", f"la sesión es de {s.get('principal')}: la termina él, su usuario o un admin")
+    released = await asyncio.to_thread(sessions.end, sid, ident.principal or "admin-token")
+    return {"ok": True, "released": released}
+
+
+# ---------- lock de espera de la cola (D11, spec bench-v3 §7.5) ----------
+
+@app.post("/api/device/{tty}/hold")
+async def device_hold(tty: str, body: dict = Body(...), authorization: Optional[str] = Header(None),
+                      request: Request = None):
+    """bench-master (rol `scheduler`, o un admin) retiene una placa libre para el primero de su cola: un lock
+    `hold` a nombre de `principal`, de hasta 5 min. Nadie más la reserva ni le escribe; el principal (o su usuario)
+    la reclama con POST /reserve. 409 `locked` si ya tiene cualquier lock. Evento `hold`."""
+    ident = _who(authorization, request, "hold")
+    _check_tty(tty)
+    principal = str(body.get("principal") or "").strip()
+    owner, _, agent = principal.partition("/")
+    if not common.valid_user_name(owner) or (agent and not common.valid_agent_name(agent)):
+        _fail(400, "bad_request", "principal inválido (usuario o usuario/agente)")
+    try:
+        ttl = int(body.get("ttl_s") or HOLD_MAX_S)
+    except (TypeError, ValueError):
+        _fail(400, "bad_request", "ttl_s tiene que ser un entero")
+    if not 1 <= ttl <= HOLD_MAX_S:
+        _fail(400, "bad_request", f"ttl_s entre 1 y {HOLD_MAX_S}")
+    state = runstate.read(tty) or {}
+    _check_expect_mac(state, body.get("expect_mac"))
+    if not state.get("mac"):
+        _fail(409, "busy", f"la placa de {tty} todavía no tiene MAC")
+    with locks.exclusive(tty):
+        lock = locks.read(tty)
+        if lock is not None:
+            _fail(409, "locked", _locked_message(lock, tty))
+        new = locks.Lock(principal, locks.AUTH_TOKEN, int(time.time()) + ttl, locks.normalize_mac(state.get("mac")),
+                         kind=locks.HOLD)
+        locks.write(tty, new)
+    _record(state, "hold", {"user": principal, "expires": new.expires_iso_tz(), "by": ident.principal,
+                            "queue": body.get("queue")})
+    return {"ok": True, "tty": tty, "user": principal, "expires": new.expires_iso_tz(), "mac": state.get("mac")}
+
+
+@app.delete("/api/device/{tty}/hold")
+async def device_hold_drop(tty: str, authorization: Optional[str] = Header(None), request: Request = None):
+    """Saca el hold (la entrada de la cola se canceló o venció). Solo un hold: una reserva no se toca."""
+    ident = _who(authorization, request, "hold")
+    _check_tty(tty)
+    with locks.exclusive(tty):
+        lock = locks.read(tty)
+        if lock is None or not lock.hold:
+            return {"ok": True, "message": "no había hold"}
+        locks.remove(tty)
+    _record(runstate.read(tty) or {}, "release", {"user": lock.user, "expires": lock.expires_iso_tz(),
+                                                   "reason": "hold_dropped", "by_user": ident.principal})
+    return {"ok": True, "message": "hold sacado", "user": lock.user}
 
 
 @app.get("/api/device/{tty:path}")
@@ -1153,7 +1352,25 @@ class _RequireLogin:
                                             (b"content-length", str(len(body)).encode())]})
                     await send({"type": "http.response.body", "body": body})
                     return
+            if guarded and scope["type"] == "http" and scope.get("method") in ("GET", "HEAD"):
+                await asyncio.to_thread(self._heartbeat, scope)
         await self.app(scope, receive, send)
+
+    @staticmethod
+    def _heartbeat(scope) -> None:
+        """F2: una lectura con X-Espbench-Session también es señal de vida de la sesión (las escrituras la tocan en
+        _who). Best effort: un error acá no frena la lectura."""
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        sid = (headers.get("x-espbench-session") or "").strip()
+        if not sid:
+            return
+        try:
+            ident = auth.identify(headers.get("authorization"), headers.get("x-espbench-agent"))
+            if ident.is_user:
+                sessions.touch(sid, ident.principal, purpose=headers.get("x-espbench-purpose"),
+                               host=headers.get("x-espbench-host"))
+        except (auth.Denied, auth.AuthConfigError, sessions.SessionError, OSError):
+            pass
 
     def _check(self, scope) -> Optional[auth.Denied]:
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}

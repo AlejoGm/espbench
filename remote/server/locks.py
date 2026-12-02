@@ -53,19 +53,40 @@ AUTH_TOKEN = "~auth"
 SELF, OWNER, AGENT, SIBLING, MISMATCH, OTHER = "self", "owner", "agent", "sibling", "mismatch", "other"
 MINE = (SELF, OWNER, AGENT)
 
-_EXT_RE = re.compile(r"(?P<token>[^:]*):(?P<expires>\d+)(?::(?P<mac>[0-9A-Fa-f]{12}))?")
+# Lo de después del vencimiento (spec bench-v3 §5.2 y §7.5): ":<mac>[:<sesión>[:<tipo>]]". La MAC puede ir vacía si
+# hay sesión o tipo ("...:1700000000::<sesión>"). Tipo: flash (el lock del flash, D7: vence pero no bloquea la consola,
+# como el permanente de antes) o hold (lock de espera de la cola, D11); sin tipo, una reserva.
+_EXT_RE = re.compile(r"(?P<token>[^:]*):(?P<expires>\d+)"
+                     r"(?::(?P<mac>[0-9A-Fa-f]{12}|)(?::(?P<session>[0-9A-Za-z_-]{0,64})(?::(?P<kind>flash|hold))?)?)?")
+FLASH, HOLD = "flash", "hold"
+SESSION_RE = re.compile(r"[0-9A-Za-z_-]{8,64}")
 
 
 @dataclasses.dataclass
 class Lock:
     user: str
     token: str
-    expires: Optional[int] = None     # epoch; None = permanente (flash)
+    expires: Optional[int] = None     # epoch; None = permanente (flash de antes de D7)
     mac: Optional[str] = None         # normalizada, 12 hex en mayúsculas
+    session: Optional[str] = None     # sesión de agente (sessions.py): el lock muere con ella
+    kind: Optional[str] = None        # None = reserva; "flash" (D7); "hold" (cola, D11)
 
     @property
     def reservation(self) -> bool:
-        return self.expires is not None
+        """Bloquea las escrituras de otros (send, command, reset, test): una reserva o un hold. El lock del flash no,
+        venza o no (si no, la consola del dashboard muere en toda placa flasheada)."""
+        return self.expires is not None and self.kind != FLASH
+
+    @property
+    def hold(self) -> bool:
+        return self.kind == HOLD
+
+    @property
+    def kind_name(self) -> str:
+        """reservation | flash | hold, para /api/devices y los mensajes."""
+        if self.kind:
+            return self.kind
+        return "reservation" if self.expires is not None else "flash"
 
     def expired(self, now: Optional[float] = None) -> bool:
         return self.expires is not None and self.expires <= (time.time() if now is None else now)
@@ -148,7 +169,8 @@ def parse(text: str) -> Optional[Lock]:
     user, _, rest = text.partition(":")
     m = _EXT_RE.fullmatch(rest)
     if m:
-        return Lock(_unesc(user), _unesc(m.group("token")), int(m.group("expires")), normalize_mac(m.group("mac")))
+        return Lock(_unesc(user), _unesc(m.group("token")), int(m.group("expires")), normalize_mac(m.group("mac")),
+                    m.group("session") or None, m.group("kind") or None)
     return Lock(_unesc(user), _unesc(rest))
 
 
@@ -156,13 +178,18 @@ def format_lock(lock: Lock) -> str:
     out = f"{_esc(lock.user)}:{_esc(lock.token)}"
     if lock.expires is not None:
         out += f":{int(lock.expires)}"
-        if lock.mac:
-            out += f":{normalize_mac(lock.mac)}"
+        if lock.mac or lock.session or lock.kind:
+            out += f":{normalize_mac(lock.mac) or ''}"
+        if lock.session or lock.kind:
+            out += f":{lock.session or ''}"
+        if lock.kind:
+            out += f":{lock.kind}"
     return out
 
 
 def read(tty_name: str, now: Optional[float] = None) -> Optional[Lock]:
-    """Lock vigente del tty, o None (no hay, o venció: se ignora)."""
+    """Lock vigente del tty, o None (no hay, venció, o su sesión de agente murió: se ignora). Lo borra el reaper
+    (sessions.reap) o la próxima escritura."""
     path = paths.lock_file(tty_name)
     try:
         lock = parse(path.read_text())
@@ -170,6 +197,10 @@ def read(tty_name: str, now: Optional[float] = None) -> Optional[Lock]:
         return None
     if lock is not None and lock.expired(now):
         return None
+    if lock is not None and lock.session:
+        from server import sessions
+        if sessions.dead(lock.session, now):
+            return None
     return lock
 
 
@@ -219,7 +250,7 @@ def drop_if_other_board(tty_name: str, mac: Optional[str]) -> Optional[Lock]:
     renumeraron) no vale para esta. Devuelve la reserva borrada, o None."""
     with exclusive(tty_name):
         lock = read(tty_name)
-        if lock is None or not lock.reservation or not lock.mac or not mac:
+        if lock is None or lock.expires is None or not lock.mac or not mac:     # reserva, flash (D7) u hold
             return None
         if lock.mac == normalize_mac(mac):
             return None
