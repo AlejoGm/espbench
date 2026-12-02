@@ -203,8 +203,10 @@ def test_api_resolve_ambiguous_and_offline():
 def test_frontend_served_with_shared_assets():
     async def go():
         async with master_client(_cache()) as c:
-            return await c.get("/"), await c.get("/shared/espbench.js"), await c.get("/shared/style.css")
-    index, js, css = run(go())
+            return (await c.get("/"), await c.get("/shared/espbench.js"), await c.get("/shared/style.css"),
+                    await c.get("/shared/ui.js"))
+    index, js, css, ui = run(go())
+    assert ui.status_code == 200 and "EBUi" in ui.text and 'src="shared/ui.js"' in index.text
     assert index.status_code == 200 and "bench-master" in index.text
     assert js.status_code == 200 and "summarize" in js.text and css.status_code == 200
     assert index.headers["cache-control"] == "no-cache"

@@ -1270,6 +1270,32 @@
         return t;
     }
 
+    // Buckets de 1 h → barras de `size` horas, agrupando desde la hora actual (el primer grupo puede quedar
+    // incompleto). Cada barra lleva _h0 (su primera hora) y _n (cuántas horas suma): activityBarsHtml las usa
+    // para el tooltip y para saber si quedó antes del ACK.
+    function aggregateBuckets(buckets, size) {
+        if (!buckets || !(size > 1)) return buckets;
+        var out = [], end = buckets.length;
+        while (end > 0) {
+            var h0 = Math.max(0, end - size), b = {_h0: h0, _n: end - h0};
+            for (var i = h0; i < end; i++) for (var k in buckets[i]) {
+                var v = buckets[i][k];
+                if (typeof v === 'number') b[k] = (b[k] || 0) + v;
+                else if (v === true) b[k] = true;
+            }
+            out.unshift(b);
+            end = h0;
+        }
+        return out;
+    }
+
+    // Horas → "5 h", "3 d 4 h" (desde 48 h, en días).
+    function hoursText(h) {
+        if (h < 48) return h + ' h';
+        var d = Math.floor(h / 24), r = h % 24;
+        return d + ' d' + (r ? ' ' + r + ' h' : '');
+    }
+
     var BAR_H = {boot: 38, test: 52, flash: 66, panic: 100};
     function barKind(b) {
         if (b.panic || b.boot_loop) return 'panic';
@@ -1281,10 +1307,15 @@
 
     // Una barra por hora (la más vieja a la izquierda), coloreada por lo peor que pasó en esa hora.
     // acked: las primeras `acked` horas terminaron antes del ACK (van atenuadas).
+    // Con barras de varias horas (aggregateBuckets) cada una dice su rango y va atenuada si terminó antes del ACK.
     function activityBarsHtml(buckets, acked) {
         var n = (buckets || []).length;
+        var hours = n && buckets[n - 1]._n ? buckets[n - 1]._h0 + buckets[n - 1]._n : n;
         return (buckets || []).map(function (b, i) {
-            var k = barKind(b), ago = n - i;
+            var k = barKind(b);
+            var h0 = b._n ? b._h0 : i, len = b._n || 1;
+            var ago = len > 1 ? hoursText(hours - h0) + ' – ' + hoursText(hours - h0 - len) : hoursText(hours - h0);
+            var before = h0 + len - 1 < (acked || 0);
             var parts = [];
             if (b.boot) parts.push(b.boot + (b.boot === 1 ? ' reinicio' : ' reinicios'));
             if (b.panic) parts.push(b.panic + (b.panic === 1 ? ' panic' : ' panics'));
@@ -1294,9 +1325,9 @@
             if (b.test_boot || b.test_panic) parts.push('en los tests: ' + [b.test_boot ? b.test_boot + ' reinicios' : '',
                                                          b.test_panic ? b.test_panic + ' panics' : ''].filter(Boolean).join(', '));
             if (b.reserve) parts.push('reservada');
-            var title = 'Hace ' + ago + ' h' + (parts.length ? ': ' + parts.join(', ') : ': sin novedades') +
-                        (i < (acked || 0) && parts.length ? ' (antes del ACK)' : '');
-            return '<span class="' + (k + (b.reserve ? ' resv' : '') + (b.test_fail ? ' tfail' : '') + (i < (acked || 0) ? ' acked' : '')).trim() + '" style="height:' +
+            var title = 'Hace ' + ago + (parts.length ? ': ' + parts.join(', ') : ': sin novedades') +
+                        (before && parts.length ? ' (antes del ACK)' : '');
+            return '<span class="' + (k + (b.reserve ? ' resv' : '') + (b.test_fail ? ' tfail' : '') + (before ? ' acked' : '')).trim() + '" style="height:' +
                    (k ? BAR_H[k] : 8) + '%" title="' + escapeHtml(title) + '"></span>';
         }).join('');
     }
@@ -1517,12 +1548,111 @@
                '</span>';
     }
 
+    // ── Usuarios: un muñequito por usuario ──────────────────────────────────
+    // Ícono y color fijos que salen del nombre del dueño, para reconocer de un vistazo de quién es cada placa.
+    // "alejo/ota-pr123" (usuario/agente) o "alejo-ota" (la convención <usuario>-<tarea> de los agentes de hoy):
+    // dueño "alejo", agente el resto. Un agente lleva el muñequito de su dueño con un robot encima.
+    var AVATAR_ICONS = ['cat', 'dog', 'fish', 'butterfly', 'pig', 'deer', 'spider', 'bug', 'ghost', 'alien', 'rocket',
+                        'planet', 'flame', 'cactus', 'mushroom', 'feather', 'snowflake', 'anchor', 'crown', 'cherry',
+                        'pizza', 'coffee'];
+    var AVATAR_COLORS = 8;
+
+    function fnv1a(s) {
+        var h = 0x811c9dc5;
+        for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+        return h >>> 0;
+    }
+
+    function userAvatar(name) {
+        var s = String(name || '').trim();
+        if (!s) return null;
+        var i = s.indexOf('/');
+        if (i < 0) i = s.indexOf('-');
+        var owner = (i > 0 ? s.slice(0, i) : s).toLowerCase(), agent = i > 0 ? s.slice(i + 1) : '';
+        var h = fnv1a(owner);
+        return {owner: owner, agent: agent, icon: AVATAR_ICONS[h % AVATAR_ICONS.length],
+                color: Math.floor(h / AVATAR_ICONS.length) % AVATAR_COLORS,
+                title: agent ? 'Agente ' + agent + ' de ' + owner : owner};
+    }
+
+    function avatarHtml(name) {
+        var a = userAvatar(name);
+        if (!a) return '';
+        return '<span class="uav uav-c' + a.color + (a.agent ? ' agent' : '') + '" title="' + escapeHtml(a.title) + '">' +
+               '<i class="ti ti-' + a.icon + '" aria-hidden="true"></i>' +
+               (a.agent ? '<i class="ti ti-robot uav-bot" aria-hidden="true"></i>' : '') + '</span>';
+    }
+
+    // Último flash para la card: "✓ hace 2 h · alejo" (contesta "¿la puedo pisar?" sin abrir el monitor).
+    function flashInfo(d, now) {
+        if (!d || !d.last_flash_ts) return null;
+        var ok = d.last_flash_ok === true ? true : d.last_flash_ok === false ? false : null;
+        return {ok: ok, mark: ok === true ? '✓' : ok === false ? '✗' : '', user: d.last_flash_user || '',
+                when: relTime(d.last_flash_ts, now) || d.last_flash_ts.slice(0, 16).replace('T', ' '),
+                title: 'Último flash: ' + d.last_flash_ts.replace('T', ' ').slice(0, 19) +
+                       (d.last_flash_user ? ' por ' + d.last_flash_user : '') + (ok === false ? ' (falló)' : '')};
+    }
+
+    function shellArg(s) { return /^[\w.@:+\/-]+$/.test(s) ? s : "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+
+    // Qué ofrece el botón de copiar de una card: el nombre (<dev>@<bench>), el comando del CLI y la config
+    // de deploy.py. bench: nombre del bench (en el bench mismo, el de /api/version); host: para deploy.py.
+    function copyOptions(d, bench, host) {
+        var name = d.device_key || d.mac || d.tty_name;
+        var addr = bench ? name + '@' + bench : name;
+        return [
+            {id: 'name', label: 'Nombre (' + addr + ')', text: addr},
+            {id: 'flash', label: 'Comando espbench flash', text: 'espbench flash ' + shellArg(addr) + ' --verify'},
+            {id: 'deploy', label: 'Config de deploy.py', text: JSON.stringify({name: name, host: host || 'auto', token: '',
+                                                                                lock_user: '', lock_token: ''}, null, 2)}
+        ];
+    }
+
+    // Placas que un update o un reinicio de sesiones interrumpiría: [{name, why}].
+    function busyBoards(devices, nowMs) {
+        var out = [];
+        (devices || []).forEach(function (d) {
+            var why = [];
+            if (d.state === 'flashing' || d.state === 'erasing') why.push(d.state === 'flashing' ? 'flasheando' : 'borrando');
+            if (d.test && d.test.status === 'running') why.push('tests corriendo');
+            var l = lockInfo(d, nowMs);
+            if (l) why.push((l.reservation ? 'reservada por ' : 'lock del flash de ') + l.user);
+            if (why.length) out.push({name: d.device_key || d.tty_name, why: why.join(', ')});
+        });
+        return out;
+    }
+
+    // Reset o bootloader con una corrida de tests en curso: el texto del confirm (null = no preguntar).
+    function resetConfirmText(d, action) {
+        if (!d || !d.test || d.test.status !== 'running') return null;
+        var t = d.test;
+        return action + ' corta la corrida de tests en curso (' + (t.done || 0) + '/' + (t.total || 0) +
+               (t.user ? ', de ' + t.user : '') + '). ¿Seguir?';
+    }
+
+    // Botón de reserva del monitor según el lock y el par recordado: Reservar (libre), Renovar (mía) o null
+    // (de otro: se libera o se fuerza, no se reserva encima).
+    function reserveAction(lock, pairUser) {
+        if (!lock) return {label: 'Reservar', renew: false};
+        if (pairUser && lock.user === pairUser) return {label: 'Renovar', renew: true};
+        return null;
+    }
+
+    // Link permanente a un evento: abre el monitor con el visor en ese punto del log.
+    // base: '' (mismo bench) o 'bench/<n>/' (desde bench-master).
+    function eventHref(base, tty, ev) {
+        if (!ev || !ev.cursor) return (base || '') + 'device.html?tty=' + encodeURIComponent(tty);
+        return (base || '') + 'device.html?tty=' + encodeURIComponent(tty) + '&at=' + encodeURIComponent(ev.cursor) +
+               (ev.type ? '&ev=' + encodeURIComponent(safeType(ev.type)) : '');
+    }
+
     /*
      * Card de una placa. opts: {buckets, totals y acked (de /api/activity: lo de después del ACK, que decide
      * el rojo de Panics y el botón, y cuántas horas quedaron antes, atenuadas), href (monitor), direct (link directo, bench-master),
      * bench (nombre, bench-master), location (del bench), benchTag (false: sin la etiqueta del bench, p. ej.
      * agrupando por bench), rename (bench: lápiz para renombrar), catalog (/api/properties: colorea los chips
-     * y decide "no tocar"), meta (bench: botones para editar nota y propiedades, y ACK), now}.
+     * y decide "no tocar"), meta (bench: botones para editar nota y propiedades, y ACK), edit (bench-master: link
+     * para editarlas en el dashboard del bench), hours (de las barras: 24 o 168), now}.
      * Los botones llevan data-act="rename|copy|note|props|ack" para que la página les ponga el handler.
      */
     function boardCardHtml(d, opts) {
@@ -1546,6 +1676,10 @@
         var canAck = opts.meta && d.mac && 'ack_at' in d &&
                      (newPanics > 0 || panicActive(h, d.acked) || resetActive(h, d.acked));
         var fwTitle = [d.fw_project ? 'Proyecto ' + d.fw_project : '', d.fw_idf ? 'ESP-IDF ' + d.fw_idf : ''].filter(Boolean).join(', ');
+        var fl = flashInfo(d, opts.now);
+        // 7 días = 168 barras de 1 h no entran: de a 4 h (42 barras)
+        var span = opts.buckets ? opts.buckets.length : 0;
+        var bars = opts.buckets ? aggregateBuckets(opts.buckets, span > 48 ? 4 : 1) : null;
         return '<article class="board st-' + st.cls + (d.bench_online === false ? ' bench-off' : '') + '" data-tty="' + escapeHtml(d.tty_name) + '"' + (opts.bench ? ' data-bench="' + escapeHtml(opts.bench) + '"' : '') + '>' +
             (opts.bench && opts.benchTag !== false ? '<div class="b-ctx">' + benchTagHtml(opts.bench, opts.location, d.bench_online) + '</div>' : '') +
             '<div class="bh"><div class="bh-name"><div class="name">' + escapeHtml(title) +
@@ -1554,22 +1688,28 @@
                 '<span class="status ' + st.cls + '">' + escapeHtml(st.text) + '</span></div>' +
             boardMetaHtml(d, opts.catalog, opts.meta, opts.now) +
             '<div class="facts">' +
+                // De quién es (con su muñequito) primero: es lo que se busca al elegir una placa
+                (lock ? '<span class="fact lock" title="' + escapeHtml(lock.title) + '">' + avatarHtml(lock.user) + '<i class="ti ti-lock"></i>' + escapeHtml(lock.user) +
+                        (lock.reservation ? ' · ' + escapeHtml(lock.text.replace('vence en ', '')) : '') + '</span>' : '') +
                 (live && up ? '<span class="fact" title="Encendida desde el último arranque"><i class="ti ti-clock" aria-label="Encendida"></i><b>' + escapeHtml(up) + '</b></span>' : '') +
                 '<span class="fact' + (silent ? ' warn' : '') + '">' + (silent ? '<i class="ti ti-volume-off"></i>' : (live ? '<span class="live"></span>' : '')) +
                     'Último log <b>' + escapeHtml(agoText(d.last_log_epoch, opts.now)) + '</b></span>' +
-                '<span class="fact">Reinicios <b>' + boots + '</b></span>' +
-                '<span class="fact' + (newPanics ? ' bad' : '') + '"' + (ackTitle ? ' title="' + escapeHtml(ackTitle) + '"' : '') + '>Panics <b>' + panics + '</b></span>' +
+                // Reinicios y panics solo si hubo (en 0 no dicen nada y le quitan lugar al resto)
+                (boots ? '<span class="fact">Reinicios <b>' + boots + '</b></span>' : '') +
+                (panics || newPanics ? '<span class="fact' + (newPanics ? ' bad' : '') + '"' + (ackTitle ? ' title="' + escapeHtml(ackTitle) + '"' : '') + '>Panics <b>' + panics + '</b></span>' : '') +
                 (canAck ? '<button class="fact fact-btn" data-act="ack" title="ACK: dar por vistos los panics hasta ahora (los contadores siguen)">' +
                           '<i class="ti ti-checks" aria-hidden="true"></i>ACK</button>' : '') +
             '</div>' +
             testBlockHtml(d, opts.now) +
-            (opts.buckets ? '<div class="bars" aria-label="Actividad por hora, últimas ' + opts.buckets.length + ' h">' + activityBarsHtml(opts.buckets, opts.acked) + '</div>' +
-                            '<div class="baxis"><span>hace ' + opts.buckets.length + ' h</span><span>ahora</span></div>' : '') +
-            '<div class="bf"><span class="fw"' + (fwTitle ? ' title="' + escapeHtml(fwTitle) + '"' : '') + '>Firmware <b>' + escapeHtml(d.fw_version || '—') + '</b></span>' +
-                (lock ? '<span class="lock" title="' + escapeHtml(lock.title) + '"><i class="ti ti-lock"></i>' + escapeHtml(lock.user) +
-                        (lock.reservation ? ', ' + escapeHtml(lock.text.replace('vence en ', '')) : '') + '</span>' : '') +
+            (bars ? '<div class="bars" aria-label="Actividad, últimas ' + escapeHtml(hoursText(span)) + '">' + activityBarsHtml(bars, opts.acked) + '</div>' +
+                    '<div class="baxis"><span>hace ' + escapeHtml(hoursText(span)) + '</span><span>ahora</span></div>' : '') +
+            '<div class="bf"><span class="fw"' + (fwTitle ? ' title="' + escapeHtml(fwTitle) + '"' : '') + '><span>Firmware <b>' + escapeHtml(d.fw_version || '—') + '</b></span>' +
+                    (fl ? '<small class="flash-info' + (fl.ok === false ? ' bad' : '') + '" title="' + escapeHtml(fl.title) + '">' +
+                          (fl.mark ? '<span class="' + (fl.ok ? 'ok-mark' : 'fail-mark') + '">' + fl.mark + '</span> ' : '') +
+                          escapeHtml(fl.when) + (fl.user ? ' · ' + avatarHtml(fl.user) + escapeHtml(fl.user) : '') + '</small>' : '') + '</span>' +
+                (opts.edit ? '<a class="icon-btn" href="' + escapeHtml(opts.edit) + '" title="Editar nota y propiedades en el dashboard del bench"><i class="ti ti-pencil"></i></a>' : '') +
                 (opts.direct ? '<a class="icon-btn" href="' + escapeHtml(opts.direct) + '" title="Abrir directo en el bench"><i class="ti ti-external-link"></i></a>' : '') +
-                '<button class="icon-btn" data-act="copy" title="Copiar config para deploy.py"><i class="ti ti-copy"></i></button>' +
+                '<button class="icon-btn" data-act="copy" title="Copiar el nombre, el comando de espbench o la config de deploy.py"><i class="ti ti-copy"></i></button>' +
                 '<a class="btn" href="' + escapeHtml(opts.href || ('device.html?tty=' + encodeURIComponent(d.tty_name))) + '"><i class="ti ti-terminal-2"></i>Monitor</a>' +
             '</div>' +
         '</article>';
@@ -1823,6 +1963,9 @@
         lastFlashHtml: lastFlashHtml, summarize: summarize, basePath: basePath, wsUrl: wsUrl,
         SILENT_S: SILENT_S, silentFor: silentFor, boardStatus: boardStatus, monitorState: monitorState, uptimeParts: uptimeParts, uptimeText: uptimeText, agoText: agoText,
         activityTotals: activityTotals, activityBarsHtml: activityBarsHtml, benchChips: benchChips, boardCardHtml: boardCardHtml, boardMetaHtml: boardMetaHtml,
+        aggregateBuckets: aggregateBuckets, hoursText: hoursText, userAvatar: userAvatar, avatarHtml: avatarHtml,
+        flashInfo: flashInfo, copyOptions: copyOptions, busyBoards: busyBoards, resetConfirmText: resetConfirmText,
+        reserveAction: reserveAction, eventHref: eventHref,
         cardProps: cardProps, propIcon: propIcon, benchTagHtml: benchTagHtml,
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,

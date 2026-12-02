@@ -645,3 +645,47 @@ def test_fan_other_models_untouched(tmp_path, model):
 def test_install_runs_fan_script():
     install = (INFRA.parent / "install.sh").read_text()
     assert 'infra/fan.sh" "$BOOT_CONFIG" /proc/device-tree/model' in install
+
+
+# ---------- espbench-admin (docs/specs/bench-v3.md §3.8): subcomandos que llaman a los de siempre ----------
+
+def _admin(tmp_path, *args):
+    """espbench-admin con devremote / espbench-update / espbench-master / python falsos que anotan cómo los llamaron."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    calls = tmp_path / "calls"
+    for name in ("devremote", "espbench-update", "espbench-master", "python"):
+        f = bindir / name
+        f.write_text(f'#!/bin/bash\necho "{name} $*" >> "{calls}"\n')
+        f.chmod(0o755)
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "ESP_BASE": str(tmp_path), "ESPBENCH_PYTHON": str(bindir / "python")}
+    p = subprocess.run(["bash", str(INFRA / "espbench-admin"), *args], env=env, capture_output=True, text=True, timeout=10)
+    return p.returncode, (calls.read_text().strip() if calls.exists() else ""), p.stderr
+
+
+@pytest.mark.parametrize("args,called", [
+    (["status"], "devremote --status"),
+    (["restart"], "devremote --reset"),
+    (["restart", "slot3"], "devremote --reset slot3"),
+    (["unlock", "2"], "devremote --unlock 2"),
+    (["update"], "espbench-update"),
+    (["update", "feat/x"], "espbench-update --ref feat/x"),
+    (["update", "--release", "--force"], "espbench-update --release --force"),
+    (["master", "status"], "espbench-master status"),
+])
+def test_espbench_admin_calls_the_usual_tools(tmp_path, args, called):
+    code, calls, err = _admin(tmp_path, *args)
+    assert (code, calls) == (0, called), err
+
+
+def test_espbench_admin_cleanup_runs_the_dashboard_cleanup(tmp_path):
+    code, calls, err = _admin(tmp_path, "cleanup", "--days", "3", "--dry-run")
+    assert code == 0, err
+    assert calls == f"python -m server.cleanup --days 3 --base {tmp_path} --dry-run"
+    assert _admin(tmp_path, "cleanup")[0] == 0
+
+
+@pytest.mark.parametrize("args", [[], ["nada"], ["unlock"], ["master"], ["update", "--bla"], ["cleanup", "--x"]])
+def test_espbench_admin_rejects_bad_usage(tmp_path, args):
+    code, calls, err = _admin(tmp_path, *args)
+    assert code == 1 and calls == ""

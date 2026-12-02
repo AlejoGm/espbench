@@ -761,3 +761,74 @@ def test_dev_at_bench_with_a_fixed_host(cli, benches_net, board):
     assert code == 0 and r["board"] == "sim-board"
     code, r = cli("status", "sim-board@bench-b")
     assert (code, r["error"]) == (1, "bad_request") and "bench-sim" in r["message"]
+
+
+# ---------- F0 (docs/specs/bench-v3.md §3.7): ack, open, mine, logs --follow, --help agrupado ----------
+
+def test_ack_clears_the_panic_problem(cli, bench, board):
+    code, r = cli("send", "sim-board", "panic", "--until", "panic")
+    assert code == 0
+    time.sleep(0.3)
+    assert cli("status", "sim-board")[1]["health"]["panics"] == 1
+    code, r = cli("ack", "sim-board")
+    assert code == 0 and r["ack_at"] and r["ack_by"] == "agent"     # lo que guardó el server (PATCH)
+
+
+def test_open_prints_the_monitor_url(cli, bench, board, monkeypatch):
+    opened = []
+    monkeypatch.setattr(espbench.webbrowser, "open", opened.append)
+    monkeypatch.delenv("ESPBENCH_MASTER", raising=False)
+    code, r = cli("open", "sim-board")
+    assert code == 0 and r["url"] == f"http://{bench.host}/device.html?tty=ttyUSB0"
+    assert opened == []                                   # con --json no abre el navegador
+    code, out, _ = cli("open", "sim-board", as_json=False)
+    assert code == 0 and opened == [f"http://{bench.host}/device.html?tty=ttyUSB0"]
+    monkeypatch.setenv("ESPBENCH_MASTER", "http://sensibox:8090/")
+    code, r = cli("open", "sim-board", "--print")
+    assert r["url"].startswith("http://sensibox:8090/bench/") and r["url"].endswith("/device.html?tty=ttyUSB0")
+
+
+def test_mine_lists_my_boards_and_my_agents(cli, bench, board):
+    assert cli("mine")[1]["devices"] == []
+    assert cli("reserve", "sim-board", "--ttl", "5m", user="alejo-ota")[0] == 0
+    code, r = cli("mine", user="alejo")
+    assert code == 0 and r["devices"] == []                       # es de un agente: solo con --agents
+    code, r = cli("mine", "--agents", user="alejo")
+    assert len(r["devices"]) == 1 and r["devices"][0]["lock_user"] == "alejo-ota"
+    code, r = cli("mine", user="alejo-ota")
+    assert len(r["devices"]) == 1
+    assert cli("mine", "--agents", user="facu")[1]["devices"] == []
+    cli("release", "sim-board", user="alejo-ota")
+
+
+def test_mine_needs_a_user(cli, bench, monkeypatch):
+    code, r = cli("mine", user="")
+    assert (code, r["error"]) == (1, "bad_request")
+
+
+def test_logs_follow_streams_new_lines(cli, bench, board, monkeypatch):
+    calls = {"n": 0}
+
+    def fake_sleep(s):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            board.serial("I (999) main: linea nueva del follow\n")
+            time.sleep(0.3)
+        elif calls["n"] > 2:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(espbench.time, "sleep", fake_sleep)
+    code, out, err = cli("logs", "sim-board", "-f", as_json=False)
+    assert code == 130
+    assert out.count("main: listo") == 1 and "linea nueva del follow" in out    # lo viejo una vez y lo nuevo
+
+
+def test_logs_follow_is_not_json(cli, bench):
+    code, r = cli("logs", "sim-board", "--follow")
+    assert (code, r["error"]) == (1, "bad_request")
+
+
+def test_help_groups_commands_by_flow(capsys):
+    with pytest.raises(SystemExit):
+        espbench.build_parser().parse_args(["--help"])
+    out = capsys.readouterr().out
+    assert "comandos por flujo" in out and "reparar     ack, restart-session" in out

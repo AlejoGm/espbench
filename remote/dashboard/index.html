@@ -12,6 +12,7 @@
     <script src="espbench.js"></script>
     <script src="auth.js"></script>
     <script src="meta.js"></script>
+    <script src="ui.js"></script>
 </head>
 <body>
 <div class="page">
@@ -31,11 +32,8 @@
         </div>
         <div class="mchips" id="bench-chips"></div>
         <div class="wifi-menu hidden" id="wifi-menu" role="dialog" aria-label="WiFi del banco"></div>
-        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
-            <div style="display:flex;gap:6px">
-                <button class="pill" id="btn-cleanup" title="Borrar sesiones de log y flasheos viejos de las placas"><i class="ti ti-eraser" aria-hidden="true"></i>Liberar espacio</button>
-                <button class="pill accent" id="btn-update"><i class="ti ti-download" aria-hidden="true"></i>Actualizar</button>
-            </div>
+        <div class="bench-acts">
+            <button class="pill sm" id="btn-maint" aria-haspopup="menu" title="Actualizar el bench, liberar espacio"><i class="ti ti-tools" aria-hidden="true"></i>Mantenimiento<i class="ti ti-chevron-down" aria-hidden="true"></i></button>
             <span class="upd-state" id="upd-state"></span>
         </div>
     </section>
@@ -45,6 +43,7 @@
         <div class="tabs" id="tabs"></div>
         <label class="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar
             <select id="group" aria-label="Agrupar las placas"></select></label>
+        <div class="seg" id="range" role="group" aria-label="Rango de las barras"><button data-h="24">24 h</button><button data-h="168">7 d</button></div>
         <div class="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span><span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--test)"></i>Tests</span><span><i style="background:var(--warn)"></i>Reservada</span></div>
     </div>
     <section class="boards" id="boards"></section>
@@ -53,7 +52,24 @@
 
 <script>
     var esc = EB.escapeHtml;
-    var devices = [], activity = {}, filter = 'all', renaming = null, location_ = null;
+    var devices = [], activity = {}, filter = 'all', renaming = null, location_ = null, benchName = '', version = '';
+
+    // Rango de las barras de las cards: 24 h o 7 d (/api/activity acepta hasta 168 h). Se recuerda.
+    var RANGE_KEY = 'eb.range';
+    var hours = 24;
+    try { hours = localStorage.getItem(RANGE_KEY) === '168' ? 168 : 24; } catch (e) {}
+    function syncRange() {
+        document.querySelectorAll('#range button').forEach(function(b) { b.classList.toggle('on', +b.dataset.h === hours); });
+    }
+    syncRange();
+    document.getElementById('range').addEventListener('click', function(e) {
+        var b = e.target.closest('button[data-h]');
+        if (!b || +b.dataset.h === hours) return;
+        hours = +b.dataset.h;
+        try { localStorage.setItem(RANGE_KEY, String(hours)); } catch (e2) {}
+        syncRange();
+        loadActivity();
+    });
 
     // Agrupar (EB.groupBoards): ?group= gana a la recordada (localStorage por página: a través de bench-master
     // todos los benches comparten origen con el master, que tiene sus propias opciones).
@@ -216,6 +232,8 @@
 
     function loadBench() {
         getJson('api/version').then(function(v) {
+            benchName = v.name || '';
+            version = v.version || '';
             document.getElementById('bench-name').textContent = v.name || 'bench';
             document.getElementById('bench-sub').textContent = 'Versión ' + v.version;
             document.title = (v.name || 'espbench') + ' · espbench';
@@ -249,47 +267,83 @@
         });
     });
 
-    document.getElementById('btn-update').addEventListener('click', function() {
-        var btn = this;
-        var ref = prompt('Rama, tag o commit para probar (queda fijo ahí).\nVacío = último release, y vuelve a seguir los releases.', (update && update.pin) || '');
-        if (ref === null) return;
-        btn.disabled = true;
-        EBAuth.fetch('api/update', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                    body: JSON.stringify(ref.trim() ? {ref: ref.trim()} : {})})
-            .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); }); })
-            .then(function() { document.getElementById('upd-state').textContent = 'Actualizando…'; })
-            .catch(function(e) { alert('No se pudo actualizar: ' + e.message); })
-            .then(function() { btn.disabled = false; });
+    // ── Mantenimiento: actualizar y liberar espacio (acciones raras y que interrumpen: van en un menú) ──
+    document.getElementById('btn-maint').addEventListener('click', function() {
+        EBUi.menu(this, [
+            {id: 'update', icon: 'download', label: 'Actualizar el bench…', hint: 'Reinicia las sesiones de las placas'},
+            {id: 'cleanup', icon: 'eraser', label: 'Liberar espacio…', hint: 'Sesiones de log y flasheos viejos'}
+        ], function(id) { if (id === 'update') askUpdate(); else askCleanup(); });
     });
 
-    // Liberar espacio (cleanup.py): vista previa con GET, confirmación, y POST. La sesión en curso y el último
+    function askUpdate() {
+        var busy = EB.busyBoards(devices);
+        var html = '<div>Versión actual <b>' + esc(version || '?') + '</b>' +
+                   (update && update.pin ? ' · fijo en <b>' + esc(update.pin) + '</b>' : ' · sigue los releases') + '</div>' +
+                   '<label>Rama, tag o commit<input name="ref" placeholder="vacío = último release" autocomplete="off" value="' +
+                   esc((update && update.pin) || '') + '"></label>' +
+                   '<div class="note">Con una ref queda fijo ahí. Vacío vuelve a seguir los releases.</div>' +
+                   (busy.length ? '<div class="warn-box"><b>Se reinician las sesiones de estas placas en uso:</b><ul>' +
+                                  busy.map(function(x) { return '<li><b>' + esc(x.name) + '</b>: ' + esc(x.why) + '</li>'; }).join('') +
+                                  '</ul></div>' : '<div class="note">Ninguna placa en uso.</div>');
+        EBUi.modal({title: 'Actualizar el bench', html: html,
+                    actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Actualizar', icon: 'download', primary: true}],
+                    onAction: function(id, m) {
+                        if (id !== 'go') return;
+                        var ref = m.body.querySelector('[name=ref]').value.trim();
+                        m.busy(true);
+                        EBAuth.fetch('api/update', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                    body: JSON.stringify(ref ? {ref: ref} : {})})
+                            .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); }); })
+                            .then(function() { m.close(); document.getElementById('upd-state').textContent = 'Actualizando…'; })
+                            .catch(function(e) { m.busy(false); m.error('No se pudo actualizar: ' + e.message); });
+                        return false;
+                    }});
+    }
+
+    // Liberar espacio (cleanup.py): días → vista previa (GET) → borrar (POST). La sesión en curso y el último
     // flasheo de cada placa quedan siempre.
-    document.getElementById('btn-cleanup').addEventListener('click', function() {
-        var btn = this;
-        var days = prompt('Borrar las sesiones de log y los flasheos de más de cuántos días?\n' +
-                          '(La sesión en curso y el último flasheo de cada placa quedan siempre.)', '14');
-        if (days === null) return;
-        days = parseInt(days, 10);
-        if (!(days >= 1)) { alert('Tiene que ser un número de días, 1 o más.'); return; }
-        btn.disabled = true;
-        getJson('api/bench/cleanup?days=' + days).then(function(p) {
-            if (!p.sessions.count && !p.jobs.count) { alert('Nada para borrar de más de ' + days + ' días.'); return; }
-            var msg = 'Se borran, de más de ' + days + ' días:\n' +
-                      '  · ' + p.sessions.count + ' sesiones de log (' + EB.fmtBytes(p.sessions.bytes) + ')\n' +
-                      '  · ' + p.jobs.count + ' flasheos (' + EB.fmtBytes(p.jobs.bytes) + ')\n' +
-                      'Total: ' + EB.fmtBytes(p.total_bytes) + '. No se puede deshacer. ¿Borrar?';
-            if (!confirm(msg)) return;
-            return EBAuth.fetch('api/bench/cleanup', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                                      body: JSON.stringify({days: days})})
-                .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); return d; }); })
-                .then(function(d) {
-                    alert('Liberados ' + EB.fmtBytes(d.freed_bytes) + ' (' + d.sessions.count + ' sesiones, ' + d.jobs.count + ' flasheos).' +
-                          (d.errors && d.errors.length ? '\n' + d.errors.length + ' no se pudieron borrar: ' + d.errors[0].error : ''));
-                    getJson('api/bench/health').then(renderHealth).catch(function() {});
-                });
-        }).catch(function(e) { alert('No se pudo liberar espacio: ' + e.message); })
-          .then(function() { btn.disabled = false; });
-    });
+    function askCleanup() {
+        var plan = null;
+        var html = '<label>Borrar lo que tenga más de (días)<input name="days" type="number" min="1" value="14"></label>' +
+                   '<div class="note">La sesión en curso y el último flasheo de cada placa quedan siempre.</div>' +
+                   '<div data-preview></div>';
+        var m = EBUi.modal({title: 'Liberar espacio', html: html,
+            actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'preview', label: 'Ver qué se borra', primary: true},
+                      {id: 'go', label: 'Borrar', icon: 'trash', danger: true}],
+            onAction: function(id, m) {
+                var days = parseInt(m.body.querySelector('[name=days]').value, 10);
+                if (id === 'preview') {
+                    if (!(days >= 1)) { m.error('Tiene que ser un número de días, 1 o más.'); return false; }
+                    m.error('');
+                    getJson('api/bench/cleanup?days=' + days).then(function(p) {
+                        plan = p.sessions.count || p.jobs.count ? {days: days} : null;
+                        m.body.querySelector('[data-preview]').innerHTML = plan
+                            ? '<div class="warn-box">Se borran, de más de ' + days + ' días:<ul><li>' + p.sessions.count + ' sesiones de log (' +
+                              esc(EB.fmtBytes(p.sessions.bytes)) + ')</li><li>' + p.jobs.count + ' flasheos (' + esc(EB.fmtBytes(p.jobs.bytes)) +
+                              ')</li></ul>Total <b>' + esc(EB.fmtBytes(p.total_bytes)) + '</b>. No se puede deshacer.</div>'
+                            : '<div class="note">Nada para borrar de más de ' + days + ' días.</div>';
+                        m.box.querySelector('[data-id=go]').disabled = !plan;
+                    }, function(e) { m.error('No se pudo calcular: ' + e.message); });
+                    return false;
+                }
+                if (id !== 'go' || !plan) return id === 'go' ? false : undefined;
+                m.busy(true);
+                EBAuth.fetch('api/bench/cleanup', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                   body: JSON.stringify({days: plan.days})})
+                    .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); return d; }); })
+                    .then(function(d) {
+                        m.body.innerHTML = '<div>Liberados <b>' + esc(EB.fmtBytes(d.freed_bytes)) + '</b> (' + d.sessions.count + ' sesiones, ' +
+                                           d.jobs.count + ' flasheos).</div>' +
+                                           (d.errors && d.errors.length ? '<div class="warn-box">' + d.errors.length + ' no se pudieron borrar: ' +
+                                                                          esc(d.errors[0].error) + '</div>' : '');
+                        m.box.querySelector('.ui-modal-acts').innerHTML = '<button class="pill" data-id="cancel">Cerrar</button>';
+                        getJson('api/bench/health').then(renderHealth).catch(function() {});
+                    })
+                    .catch(function(e) { m.busy(false); m.error('No se pudo liberar espacio: ' + e.message); });
+                return false;
+            }});
+        m.box.querySelector('[data-id=go]').disabled = true;
+    }
 
     // ── placas ──
 
@@ -332,7 +386,8 @@
         return getJson('api/devices').then(function(list) { devices = list || []; render(); }).catch(function(e) { console.error(e); });
     }
     function loadActivity() {
-        return getJson('api/activity?hours=24').then(function(a) { activity = a.devices || {}; render(); }).catch(function() {});
+        var h = hours;
+        return getJson('api/activity?hours=' + h).then(function(a) { if (h === hours) { activity = a.devices || {}; render(); } }).catch(function() {});
     }
 
     document.getElementById('tabs').addEventListener('click', function(e) {
@@ -366,7 +421,7 @@
         if (chip) { if (!EBMeta.editing()) setSearch(chip.dataset.filter); return; }
         if (e.target.closest('.lock')) { setSearch('@' + d.lock_user); return; }
         if (!act) return;
-        if (act.dataset.act === 'copy') copyConfig(d, act);
+        if (act.dataset.act === 'copy') copyMenu(d, act);
         if (act.dataset.act === 'rename') startRename(card, d);
         if (act.dataset.act === 'ack') {
             act.disabled = true;
@@ -401,13 +456,11 @@
         inp.addEventListener('blur', function() { done(true); });
     }
 
-    function copyConfig(d, btn) {
-        var text = JSON.stringify({name: d.device_key || d.mac || d.tty_name,
-                                   host: EB.basePath(location.pathname) === '/' ? location.hostname : 'auto',
-                                   token: '', lock_user: '', lock_token: ''}, null, 2);
-        function ok() { btn.innerHTML = '<i class="ti ti-check"></i>'; setTimeout(function() { btn.innerHTML = '<i class="ti ti-copy"></i>'; }, 1500); }
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(ok, function() { prompt('Config para deploy.py:', text); });
-        else prompt('Config para deploy.py:', text);
+    function copyMenu(d, btn) {
+        var host = EB.basePath(location.pathname) === '/' ? location.hostname : 'auto';
+        var opts = EB.copyOptions(d, benchName, host);
+        EBUi.menu(btn, opts.map(function(o) { return {id: o.id, label: o.label, hint: o.id === 'flash' ? o.text : '', icon: o.id === 'deploy' ? 'file-code' : o.id === 'flash' ? 'terminal-2' : 'tag'}; }),
+                  function(id) { EBUi.copy(opts.filter(function(o) { return o.id === id; })[0].text, btn); });
     }
 
     // ?q=chip:esp32-s3 (los chips de device.html llevan acá con el filtro puesto)

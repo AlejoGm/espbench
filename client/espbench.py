@@ -31,10 +31,13 @@ import argparse
 import contextlib
 import dataclasses
 import json
+import os
 import pathlib
 import re
 import sys
+import time
 import urllib.parse
+import webbrowser
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from client import espbench_lib as lib  # noqa: E402
@@ -503,6 +506,8 @@ def _after_written(written: dict):
 
 
 def cmd_logs(c: lib.Client, a, out: Out) -> int:
+    if getattr(a, "follow", False):
+        return _follow_logs(c, a, out)
     _validate(a)
     board = c.resolve(a.dev)
     r = c.read_range(board.key, since=a.since, until=a.until, around=a.around, before=a.before, after=a.after,
@@ -511,6 +516,79 @@ def cmd_logs(c: lib.Client, a, out: Out) -> int:
     if a.cat or a.level:
         r["filter"] = {"cat": a.cat, "level": a.level}
     return out.emit(r, _human_lines)
+
+
+FOLLOW_POLL_S = 1.0
+
+
+def _follow_logs(c: lib.Client, a, out: Out) -> int:
+    """logs --follow: como `tail -f`. Primero lo que pide --since (default: las últimas líneas de la sesión),
+    después lo nuevo cada segundo, hasta Ctrl-C. Si la sesión termina (reinicio de sesión), sigue con la nueva."""
+    if a.json:
+        raise EspbenchError("bad_request", "logs --follow no va con --json (es un stream): usá logs --until/--for")
+    if a.around or a.until or a.for_:
+        raise EspbenchError("bad_request", "logs --follow no va con --around, --until ni --for")
+    board = c.resolve(a.dev)
+    params = {"grep": a.grep, "src": a.src, "cat": a.cat, "level": a.level}
+    r = c.board_log(board.key, since=a.since or "session", max_lines=a.max_lines or 50, **params)
+    while True:
+        for line in r.get("lines") or []:
+            print(line, flush=True)
+        if r.get("session_ended"):
+            print("== la sesión terminó: sigo con la nueva", file=sys.stderr, flush=True)
+            cursor = "session"
+        else:
+            cursor = r.get("end") or "session"
+        time.sleep(FOLLOW_POLL_S)
+        r = c.board_log(board.key, since=cursor, max_lines=2000, **params)
+
+
+def cmd_ack(c: lib.Client, a, out: Out) -> int:
+    """ACK: da por vistos los panics y el reset anormal de la placa hasta ahora (los contadores siguen)."""
+    c.require_meta("el ACK")
+    board = c.resolve(a.dev, need_mac=False)
+    r = c.set_meta(board, ack=True)
+    return out.emit({"ok": True, "board": board.label, "ack_at": r.get("ack_at"), "ack_by": r.get("ack_by")}, _human_kv)
+
+
+def cmd_open(c: lib.Client, a, out: Out) -> int:
+    """El monitor de la placa en el navegador: por bench-master si ESPBENCH_MASTER está (p. ej. http://sensibox:8090),
+    si no directo al bench. Con --json o --print solo devuelve la URL."""
+    board = c.resolve(a.dev, need_mac=False)
+    if not board.tty:
+        raise EspbenchError("not_found", f"no hay placa '{a.dev}' conectada")
+    page = "device.html?tty=" + urllib.parse.quote(board.tty, safe="")
+    master = os.environ.get("ESPBENCH_MASTER", "").strip().rstrip("/")
+    bench = out.extra.get("bench") or (c.version() or {}).get("name")
+    if master and bench:
+        url = f"{master}/bench/{urllib.parse.quote(bench, safe='')}/{page}"
+    else:
+        url = f"{c.config.base_url}/{page}"
+    if not (a.json or a.print_only):
+        webbrowser.open(url)
+    return out.emit({"ok": True, "board": board.label, "url": url}, _human_kv)
+
+
+def _owner(user: str) -> str:
+    """Dueño de un lock: "alejo/ota" y "alejo-ota" (la convención <usuario>-<tarea>) son de alejo."""
+    for sep in ("/", "-"):
+        if sep in user:
+            return user.split(sep, 1)[0]
+    return user
+
+
+def cmd_mine(c: lib.Client, a, out: Out) -> int:
+    """Lo que tengo yo (ESPBENCH_USER) y mis agentes (<usuario>-<tarea> o <usuario>/<agente>), en todos los benches."""
+    me = c.config.lock_user
+    if not me:
+        raise EspbenchError("bad_request", "mine necesita ESPBENCH_USER (o lock_user en el perfil)")
+    owner = _owner(me) if a.agents else None
+    devs, errors = _all_boards(c, a, with_unknown=False)
+    devs = [d for d in devs if d.get("lock_user") and (d["lock_user"] == me or (owner and _owner(d["lock_user"]) == owner))]
+    r = {"ok": True, "user": me, "devices": devs}
+    if errors:
+        r["errors"] = errors
+    return out.emit(r, _human_devices)
 
 
 def cmd_send(c: lib.Client, a, out: Out) -> int:
@@ -720,7 +798,7 @@ def _discover(cfg: lib.Config, a, out: Out, found: "lib.Benches") -> None:
     """Sin host: `ls` / `events --all` van a todos los benches (a.multi); un
     comando con <dev> va al bench donde está la placa (cfg.host) y la nombra por
     su MAC (lo que se pidió puede ser `<dev>@<bench>`)."""
-    if a.fn in (cmd_ls, cmd_pick, cmd_props, cmd_wifi) or (a.fn is cmd_events and getattr(a, "all", False)):
+    if a.fn in (cmd_ls, cmd_pick, cmd_props, cmd_wifi, cmd_mine) or (a.fn is cmd_events and getattr(a, "all", False)):
         a.multi = [(b, lib.Client(lib.config_for_bench(cfg, b), log=out.log)) for b in found.list()]
         if a.fn is cmd_props and not a.multi:
             raise EspbenchError("not_found", f"no se encontró ningún bench. {found.why_empty()}")
@@ -737,6 +815,16 @@ def _discover(cfg: lib.Config, a, out: Out, found: "lib.Benches") -> None:
 
 # ---------- argumentos ----------
 
+COMMAND_GROUPS = """comandos por flujo:
+  buscar      benches, ls, pick, status, who, mine
+  usar        reserve, flash, send, reset, test, release
+  mirar       events, logs (-f para seguir), open
+  etiquetar   note, set (propiedades de una placa), props (catálogo del bench)
+  reparar     ack, restart-session, wifi
+
+`espbench <comando> -h` para el detalle de cada uno."""
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Los comunes valen antes o después del subcomando (SUPPRESS: el del subcomando no pisa al de arriba)
     common = argparse.ArgumentParser(add_help=False)
@@ -748,8 +836,9 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--expect-panic", action="store_true", default=argparse.SUPPRESS,
                         help="un panic en la ventana es el resultado buscado (exit 0)")
 
-    p = argparse.ArgumentParser(prog="espbench", parents=[common],
-                                description="espbench para agentes: placas ESP32 en una Pi (ver client/agent/SKILL.md)")
+    p = argparse.ArgumentParser(prog="espbench", parents=[common], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description="espbench para agentes: placas ESP32 en una Pi (ver client/agent/SKILL.md)",
+                                epilog=COMMAND_GROUPS)
     sub = p.add_subparsers(dest="cmd", metavar="COMANDO")
     sub.required = True
 
@@ -803,6 +892,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("status", cmd_status, "estado, salud y últimos eventos de una placa")
     add("who", cmd_who, "quién tiene el lock / la reserva")
+    sp = add("mine", cmd_mine, "mis placas tomadas (reservas y locks) en todos los benches", dev=False)
+    sp.add_argument("--agents", action="store_true", help="también las de mis agentes (<usuario>-<tarea>, <usuario>/<agente>)")
+    sp = add("open", cmd_open, "abre el monitor de la placa en el navegador (por el master con ESPBENCH_MASTER)")
+    sp.add_argument("--print", dest="print_only", action="store_true", help="solo la URL, sin abrir el navegador")
+    add("ack", cmd_ack, "ACK: da por vistos los panics de la placa hasta ahora (los contadores siguen)")
 
     sp = add("events", cmd_events, "eventos de una placa (o de todas con --all)", dev=False)
     sp.add_argument("dev", nargs="?", help="device_key, SN, MAC o tty")
@@ -821,6 +915,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--cat", help="solo esas categorías, separadas por coma (celular,controlador,nube,wifi-ble,"
                                   "sistema,ota,memoria,banco,otros: las del bench, GET /api/log-categories)")
     sp.add_argument("--level", help="solo esos niveles: E, W, I (I incluye D y V), separados por coma")
+    sp.add_argument("-f", "--follow", action="store_true", help="como tail -f: sigue mostrando lo nuevo hasta Ctrl-C (sin --json)")
     waits(sp)
 
     sp = add("send", cmd_send, "manda texto a la consola serie")
@@ -857,7 +952,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("reserve", cmd_reserve, "reserva la placa (bloquea send/reset ajenos)")
     sp.add_argument("--ttl", default="30m", help="vencimiento (default 30m)")
     add("release", cmd_release, "suelta la reserva / el lock")
-    add("restart-session", cmd_restart_session, "relanza el proceso de la placa en la Pi (devremote --reset)")
+    add("restart-session", cmd_restart_session, "reiniciar sesión: relanza el proceso de la placa en la Pi")
     return p
 
 

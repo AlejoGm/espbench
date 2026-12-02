@@ -37,6 +37,8 @@ Cada placa tiene **propiedades** (`props`, categorías fijas: `estado`, `uso`, `
 5. Si algo crasheó: `espbench events <dev> --type panic --json`, después `espbench logs <dev> --around panic --json` (del boot anterior al siguiente).
 6. Iterá 3–5. Al terminar: `espbench release <dev> --json` (y `note --clear` si dejaste una nota).
 
+Otros útiles: `espbench mine --agents --json` (lo que tenés tomado vos y tus agentes, en todos los benches), `espbench ack <dev> --json` (si provocaste panics a propósito: deja de verse en rojo en el dashboard; los contadores siguen), `espbench open <dev> --print --json` (la URL del monitor para pasarle al usuario). `logs -f` es para humanos (stream, sin `--json`).
+
 ## Esperas
 
 `--until X` busca hacia adelante y corta en el primero; si no aparece, espera (`--timeout`, default 30 s).

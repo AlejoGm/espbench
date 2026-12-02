@@ -12,6 +12,7 @@
     <script src="espbench.js"></script>
     <script src="auth.js"></script>
     <script src="meta.js"></script>
+    <script src="ui.js"></script>
 </head>
 <body class="device-page">
 
@@ -28,12 +29,18 @@
         <span class="status-dot" id="status-dot"></span>
         <span class="status-label" id="status-label">Conectando...</span>
         <div class="header-actions">
-            <button class="action-btn hidden" id="btn-release" title="Liberar la reserva/lock con su lock_user y lock_token"><i class="ti ti-lock-open"></i><span class="lbl">Liberar</span></button>
-            <button class="action-btn action-btn--danger hidden" id="btn-force" title="Soltar la reserva/lock de otro (queda registrado como forzado)"><i class="ti ti-alert-triangle"></i><span class="lbl">Forzar</span></button>
-            <button class="action-btn" id="btn-reset" title="Reset (Ctrl+T Ctrl+R)" aria-label="Reset"><i class="ti ti-refresh"></i><span class="lbl">Reset</span></button>
-            <button class="action-btn" id="btn-bootloader" title="Bootloader (Ctrl+T Ctrl+P)" aria-label="Bootloader"><i class="ti ti-player-skip-back"></i><span class="lbl">Boot</span></button>
-            <button class="action-btn action-btn--danger" id="btn-devremote-reset" title="Reiniciar sesión devremote (mata y relanza el proceso)" aria-label="Reiniciar sesión"><i class="ti ti-power"></i><span class="lbl">Sesión</span></button>
-            <button class="action-btn" data-theme-toggle aria-label="Cambiar tema" title="Cambiar tema"><i class="ti ti-moon"></i></button>
+            <div class="act-group" role="group" aria-label="Reserva">
+                <button class="action-btn hidden" id="btn-reserve" aria-haspopup="menu" title="Reservar la placa: bloquea consola, reset y flash de otros" aria-label="Reservar"><i class="ti ti-lock-plus"></i><span class="lbl">Reservar</span></button>
+                <button class="action-btn hidden" id="btn-release" title="Liberar la reserva o el lock del flash (con su lock_user y lock_token)" aria-label="Liberar"><i class="ti ti-lock-open"></i><span class="lbl">Liberar</span></button>
+                <button class="action-btn action-btn--danger hidden" id="btn-force" title="Forzar: soltar la reserva o el lock de otro (queda registrado)" aria-label="Forzar"><i class="ti ti-alert-triangle"></i><span class="lbl">Forzar</span></button>
+            </div>
+            <div class="act-group" role="group" aria-label="Placa">
+                <button class="action-btn" id="btn-reset" title="Reset (Ctrl+T Ctrl+R)" aria-label="Reset"><i class="ti ti-refresh"></i><span class="lbl">Reset</span></button>
+                <button class="action-btn" id="btn-bootloader" title="Bootloader: reset a modo download (Ctrl+T Ctrl+P)" aria-label="Bootloader"><i class="ti ti-player-skip-back"></i><span class="lbl">Bootloader</span></button>
+            </div>
+            <div class="act-group">
+                <button class="action-btn" id="btn-more" aria-haspopup="menu" title="Más: reiniciar sesión, tema" aria-label="Más acciones"><i class="ti ti-dots"></i></button>
+            </div>
         </div>
     </div>
 
@@ -83,6 +90,8 @@
         <div class="viewer-box">
             <div class="viewer-head">
                 <span class="viewer-title" id="viewer-title"></span>
+                <button class="tool-btn hidden" id="viewer-link" title="Copiar un link que abre el monitor en este evento"><i class="ti ti-link"></i>Link</button>
+                <button class="tool-btn" id="viewer-copy" title="Copiar estas líneas como texto (para un issue o Slack)"><i class="ti ti-copy"></i>Copiar</button>
                 <a class="tool-btn" id="viewer-download" target="_blank"><i class="ti ti-download"></i>Descargar</a>
                 <button class="tool-btn" id="viewer-close"><i class="ti ti-x"></i>Cerrar</button>
             </div>
@@ -106,6 +115,8 @@
         var boardApi = '';
         var deviceLoaded = false;
         var curSession = null;      // sesión actual de la placa (de /events)
+        var lastDev = null;         // el último /api/device/{tty}
+        var viewerEv = null;        // el evento del visor (para su link)
 
         // "← Placas": al master si el monitor se abrió por su proxy (/bench/<n>/device.html), si no al bench
         var nav = EB.monitorNav(location.pathname, document.referrer, location.origin);
@@ -429,7 +440,7 @@
         function lockBadge(lock) {
             return '<span class="dev-badge badge-locked" title="' + EB.escapeHtml(lock.title) + '">' +
                    '<span class="dev-badge-label">🔒 ' + (lock.reservation ? 'reserva' : 'lock flash') + '</span>' +
-                   '<span class="dev-badge-value"><span class="lock-user">' + EB.escapeHtml(lock.user) + '</span> · <span class="lock-exp"' +
+                   '<span class="dev-badge-value"><span class="lock-badge-user">' + EB.avatarHtml(lock.user) + '<span class="lock-user">' + EB.escapeHtml(lock.user) + '</span></span> · <span class="lock-exp"' +
                    (lock.expires ? ' data-expires="' + EB.escapeHtml(lock.expires) + '"' : '') + '>' +
                    EB.escapeHtml(lock.text) + '</span></span></span>';
         }
@@ -447,6 +458,7 @@
                 currentLock = null;
                 $('btn-release').classList.add('hidden');
                 $('btn-force').classList.add('hidden');
+                syncReserve();
                 loadDeviceInfo();
             }
         }
@@ -485,26 +497,29 @@
             });
         }
 
-        // Barra inline (como la del token de la API) para el par del dueño.
-        function askPair(lock, error) {
+        // Barra inline (como la del token de la API) para el par del dueño. Sin lock (reservar), con el par
+        // recordado prellenado; reserveTtl: la barra es para reservar (o renovar) en vez de liberar.
+        function askPair(lock, error, reserveTtl) {
             var old = document.querySelector('.lock-bar');
             if (old) old.remove();
             var pair = getPair();
             var bar = document.createElement('form');
             bar.className = 'token-bar lock-bar';
-            var mine = !!pair && pair.user === lock.user;
-            bar.innerHTML = '<span>Liberar ' + (lock.reservation ? 'la reserva' : 'el lock del flash') + ' de <b>' +
-                    EB.escapeHtml(lock.user) + '</b></span>' +
+            var mine = !!pair && (!lock || pair.user === lock.user);
+            bar.innerHTML = (reserveTtl ? '<span>Reservar por <b>' + EB.escapeHtml(EB.fmtDur(reserveTtl)) + '</b> como</span>'
+                                        : '<span>Liberar ' + (lock.reservation ? 'la reserva' : 'el lock del flash') + ' de <b>' +
+                                          EB.escapeHtml(lock.user) + '</b></span>') +
                 '<input name="user" placeholder="lock_user" autocomplete="off">' +
                 '<input name="token" type="password" placeholder="lock_token" autocomplete="off">' +
                 '<label class="enter-opt" title="Guardar este lock_user/lock_token en el navegador' +
                     (pair && !mine ? ' (reemplaza el de ' + EB.escapeHtml(pair.user) + ')' : '') + '">' +
                     '<input type="checkbox" name="remember"' + (mine ? ' checked' : '') + '> recordar</label>' +
-                '<button type="submit" class="action-btn">Liberar</button>' +
+                '<button type="submit" class="action-btn">' + (reserveTtl ? 'Reservar' : 'Liberar') + '</button>' +
                 '<button type="button" class="tool-btn">Cancelar</button>' +
                 (error ? '<span class="lock-bar-err">' + EB.escapeHtml(error) + '</span>' : '');
             document.body.appendChild(bar);
-            bar.user.value = lock.user;
+            bar.user.value = lock ? lock.user : (pair ? pair.user : '');
+            if (!lock && pair) bar.token.value = pair.token;
             (bar.user.value ? bar.token : bar.user).focus();
             bar.querySelector('button[type=button]').onclick = function() { bar.remove(); };
             bar.onsubmit = function(e) {
@@ -512,8 +527,8 @@
                 var u = bar.user.value.trim(), t = bar.token.value.trim();
                 if (!u || !t) return;
                 bar.remove();
-                release(u, t, bar.remember.checked)
-                    .then(function(err) { if (err) askPair(lock, err); })
+                (reserveTtl ? reserve(u, t, reserveTtl, bar.remember.checked) : release(u, t, bar.remember.checked))
+                    .then(function(err) { if (err) askPair(lock, err, reserveTtl); })
                     .catch(function() { toast('Error de conexión', true); });
             };
         }
@@ -526,6 +541,48 @@
             release(pair.user, pair.token, false)
                 .then(function(err) { if (err) askPair(lock, err); })
                 .catch(function() { toast('Error de conexión', true); });
+        }
+
+        // Reservar / renovar desde el monitor (POST /reserve: volver a reservar renueva el vencimiento).
+        var RESERVE_TTLS = [[1800, '30 min'], [3600, '1 h'], [4 * 3600, '4 h']];
+
+        function reserve(user, token, ttl, remember) {
+            var body = {lock_user: user, lock_token: token, ttl_s: ttl};
+            if (lastDev && lastDev.mac) body.expect_mac = lastDev.mac;
+            return postWrite('/reserve', body).then(function(res) {
+                if (!res[0]) return EB.errorText(res[2], res[1]);
+                if (remember) setPair(user, token);
+                var until = res[2] && res[2].expires ? EB.isoLocal(EB.parseLocal(res[2].expires).getTime() / 1000).slice(11, 16) : '';
+                toast('Reservada por ' + user + (until ? ' hasta las ' + until : ''));
+                loadDeviceInfo();
+                return null;
+            });
+        }
+
+        function syncReserve() {
+            var pair = getPair();
+            var act = lastDev && lastDev.mac ? EB.reserveAction(currentLock, pair && pair.user) : null;
+            var b = $('btn-reserve');
+            b.classList.toggle('hidden', !act);
+            if (!act) return;
+            b.querySelector('.lbl').textContent = act.label;
+            b.setAttribute('aria-label', act.label);
+            b.querySelector('i').className = 'ti ' + (act.renew ? 'ti-clock-plus' : 'ti-lock-plus');
+        }
+
+        function onReserve() {
+            var pair = getPair();
+            var act = EB.reserveAction(currentLock, pair && pair.user);
+            if (!act) return;
+            EBUi.menu($('btn-reserve'), RESERVE_TTLS.map(function(x) {
+                return {id: String(x[0]), icon: 'clock', label: (act.renew ? 'Renovar ' : 'Reservar ') + x[1]};
+            }), function(id) {
+                var ttl = +id;
+                if (!pair) { askPair(currentLock && act.renew ? currentLock : null, null, ttl); return; }
+                reserve(pair.user, pair.token, ttl, false)
+                    .then(function(err) { if (err) askPair(null, err, ttl); })
+                    .catch(function() { toast('Error de conexión', true); });
+            });
         }
 
         function onForce() {
@@ -547,6 +604,7 @@
                 // 404: no hay placa en el tty (null); otro error: el bench no contestó bien (undefined)
                 .then(function(r) { return r.status === 404 ? null : r.ok ? r.json() : undefined; })
                 .then(function(d) {
+                    lastDev = d || null;
                     applyMonitorState(d);
                     var badges = [];
                     var name = tty;
@@ -590,6 +648,7 @@
                     if (!d) currentLock = null;
                     $('btn-release').classList.toggle('hidden', !currentLock);
                     $('btn-force').classList.toggle('hidden', !currentLock || !apiAuth);
+                    syncReserve();
                     return d;
                 })
                 .catch(function() { applyMonitorState(undefined); $('device-badges').innerHTML = makeBadge('tty', tty); });
@@ -604,10 +663,10 @@
             $('board-status').className = 'status ' + st.cls;
             $('board-status').textContent = st.text;
             $('board-status').title = 'Estado de la placa (el mismo que en Placas)' + (monState.reason ? '\n' + monState.reason : '');
-            ['btn-reset', 'btn-bootloader', 'btn-devremote-reset'].forEach(function(id) {
+            ['btn-reset', 'btn-bootloader'].forEach(function(id) {
                 var b = $(id);
                 if (!(id in ACTION_TITLES)) ACTION_TITLES[id] = b.title;
-                var ok = id === 'btn-devremote-reset' ? monState.session : monState.write;
+                var ok = monState.write;
                 if (b.dataset.busy !== '1') b.disabled = !ok;
                 b.title = ok ? ACTION_TITLES[id] : ACTION_TITLES[id] + ' — no disponible: ' + monState.reason;
             });
@@ -975,7 +1034,9 @@
         });
 
         // ── Visor (log de un job, una sesión anterior o un evento en contexto) ─
-        function showViewer(title, downloadUrl) {
+        function showViewer(title, downloadUrl, ev) {
+            viewerEv = ev || null;
+            $('viewer-link').classList.toggle('hidden', !(ev && ev.cursor));
             $('viewer-title').textContent = title;
             $('viewer-body').innerHTML = '<div class="side-empty">Cargando…</div>';
             $('viewer-download').href = downloadUrl;
@@ -1011,10 +1072,10 @@
             var v = EB.eventView(ev);
             var ctx = EB.eventContext(ev);
             if (!ctx) { toast('Ese evento no tiene cursor en el log', true); return; }
-            var other = v.session && v.session !== curSession;
+            var other = v.session && curSession && v.session !== curSession;   // sin la sesión actual todavía (link ?at=), no se sabe
             showViewer(v.icon + ' ' + v.label + (v.detail ? ' ' + v.detail : '') + ' · ' + (ev.ts || '').replace('T', ' ').slice(0, 19) +
                        (other ? ' · sesión del ' + EB.sessionLabel(v.session) : ''),
-                       api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession)) + '?download=1');
+                       api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession)) + '?download=1', ev);
             // La línea del evento con sus 5 previas: desempata líneas idénticas en el mismo ms
             var center = {around: ev.cursor, before: '5', after: '0', raw: '1', max_lines: '6'};
             Promise.all([getJson(boardApi + '/log?' + new URLSearchParams(ctx)),
@@ -1051,7 +1112,26 @@
                 .catch(function(e) { viewerError(e.message); });
         }
 
-        function closeViewer() { $('viewer').classList.add('hidden'); }
+        function closeViewer() {
+            $('viewer').classList.add('hidden');
+            // El link de un evento (?at=) no vuelve a abrir el visor al recargar
+            if (params.get('at')) {
+                var u = new URL(location.href);
+                u.searchParams.delete('at'); u.searchParams.delete('ev');
+                history.replaceState(null, '', u.pathname + u.search + u.hash);
+            }
+        }
+
+        // Copiar el link del evento (abre el monitor con el visor en ese punto) o las líneas del visor como texto.
+        function copyViewerLink() {
+            if (!viewerEv) return;
+            EBUi.copy(new URL(EB.eventHref('', tty, viewerEv), location.href).href, $('viewer-link'));
+        }
+        function copyViewerText() {
+            var lines = Array.prototype.map.call($('viewer-body').querySelectorAll('.ln'), function(el) { return el.textContent; });
+            var name = $('device-name').textContent;
+            EBUi.copy(name + ' · ' + $('viewer-title').textContent + '\n' + lines.join('\n'), $('viewer-copy'));
+        }
 
         // ── Entrada serie ────────────────────────────────────────────────────
         var sent = [];
@@ -1112,6 +1192,8 @@
         // ── Comandos del monitor ─────────────────────────────────────────────
         function sendCommand(cmd) {
             var btn = $('btn-' + cmd);
+            var ask = EB.resetConfirmText(lastDev, cmd === 'reset' ? 'Resetear' : 'Pasar a bootloader');
+            if (ask && !confirm(ask)) return;
             btn.disabled = true;
             btn.dataset.busy = '1';
             postJson('/command/' + cmd, {}, cmd === 'reset' ? 'Resetear' : 'Pasar a bootloader')
@@ -1129,16 +1211,30 @@
             $('btn-download').href = api + '/sessions/output.log?download=1';
 
             connect();
-            loadDeviceInfo();
+            loadDeviceInfo().then(function() {
+                // Link a un evento (?at=<cursor>&ev=<tipo>, EB.eventHref): abre el visor en ese punto
+                var at = params.get('at');
+                if (at && boardApi) openEventViewer({cursor: at, type: params.get('ev') || 'evento', ts: ''});
+            });
             poller(loadDeviceInfo, 3000);
             poller(loadHistory, 10000);
             poller(pollMarks, 4000);
 
             $('btn-reset').onclick = function() { sendCommand('reset'); };
             $('btn-bootloader').onclick = function() { sendCommand('bootloader'); };
-            $('btn-devremote-reset').onclick = function() {
-                if (!confirm('¿Reiniciar la sesión de ' + tty + '? Mata y relanza el proceso del device.')) return;
-                var btn = $('btn-devremote-reset');
+            // Más: reiniciar sesión (mata y relanza el proceso de la placa: lejos de Reset) y el tema.
+            $('btn-more').onclick = function() {
+                var dark = document.documentElement.dataset.theme === 'dark';
+                EBUi.menu(this, [
+                    {id: 'session', icon: 'power', label: 'Reiniciar sesión', danger: true, disabled: !monState.session,
+                     hint: monState.session ? 'Mata y relanza el proceso de la placa' : 'No disponible: ' + monState.reason},
+                    '-',
+                    {id: 'theme', icon: dark ? 'sun' : 'moon', label: dark ? 'Tema claro' : 'Tema oscuro'}
+                ], function(id) { if (id === 'session') restartSession(); else EBTheme.toggle(); });
+            };
+            function restartSession() {
+                if (!confirm('¿Reiniciar la sesión de ' + tty + '? Mata y relanza el proceso de la placa.')) return;
+                var btn = $('btn-more');
                 btn.disabled = true;
                 btn.dataset.busy = '1';
                 // postJson: ante una reserva ajena (423) pregunta y reintenta con force
@@ -1149,12 +1245,15 @@
                         toast(d.ok ? 'Sesión reiniciada' : 'Falló: ' + (d.stderr || ''), !d.ok);
                     })
                     .catch(function() { toast('Error de conexión', true); })
-                    .finally(function() { setTimeout(function() { delete btn.dataset.busy; btn.disabled = !monState.session; }, 4000); });
-            };
+                    .finally(function() { setTimeout(function() { delete btn.dataset.busy; btn.disabled = false; }, 4000); });
+            }
             fetch('api/version').then(function(r) { return r.json(); })
                 .then(function(v) { apiAuth = !!v.auth; $('btn-force').classList.toggle('hidden', !currentLock || !apiAuth); })
                 .catch(function() {});
             $('btn-release').onclick = onRelease;
+            $('btn-reserve').onclick = onReserve;
+            $('viewer-link').onclick = copyViewerLink;
+            $('viewer-copy').onclick = copyViewerText;
             $('btn-force').onclick = onForce;
             setInterval(tickLocks, 1000);
 
