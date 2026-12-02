@@ -102,6 +102,21 @@ def log_categories_file() -> pathlib.Path:
     return meta_dir() / "log_categories.json"
 
 
+def archive_index_file() -> pathlib.Path:
+    """Índice del archivo para bench-master (archive.py): seq y sha256 de cada archivo cerrado, calculados una vez."""
+    return meta_dir() / "archive_index.json"
+
+
+def archive_acked_file() -> pathlib.Path:
+    """Acks del master (archive.py): path → sha256 + cuándo. Lo lee cleanup.py (como root) para borrar."""
+    return meta_dir() / "archive_acked.json"
+
+
+def archive_lock_file() -> pathlib.Path:
+    """flock del índice y los acks entre pedidos del api."""
+    return meta_dir() / "archive.lck"
+
+
 def legacy_properties_file() -> pathlib.Path:
     """Donde estaba properties.json en 0.36–0.39 (sin permisos para el api): se lee si el nuevo no existe."""
     return esp_base() / "properties.json"

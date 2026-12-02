@@ -1,6 +1,6 @@
 """Paridad de los contratos que están escritos dos veces (Python y JS, o server
-y cliente): el prefijo de línea del DeviceLog, el cursor c:<sesión>:<offset> y
-el nombre de sesión. Las regex están copiadas a propósito (el dashboard y el
+y cliente): el prefijo de línea del DeviceLog, el cursor c:<sesión>[:<segmento>]:<offset> y
+el nombre de sesión (y de segmento). Las regex están copiadas a propósito (el dashboard y el
 cliente no importan el server); esto avisa si una cambia y la otra no. Lo que
 corre node se saltea sin node. Igual que tests/test_linemark_parity.py."""
 import json
@@ -73,6 +73,13 @@ CURSOR_CASES = [
     "x c:20261005_160203_812:12",
     "c:20261005_160203_812:-1",
     "C:20261005_160203_812:1",
+    "c:20261005_160203_812:3:48213",               # segmento 3 de una sesión partida (spec bench-v3 §6.2)
+    "c:20261005_160203_812:0:5",                   # segmento 0 explícito: igual que sin segmento
+    "c:20261005_160203_812:12:0",
+    "c:20261005_160203_812:1:2:3",
+    "c:20261005_160203_812::5",
+    "c:20261005_160203_812:3:",
+    "c:20261005_160203_812:x:5",
     "session",
     "",
 ]
@@ -83,13 +90,35 @@ def test_cursor_python_js_and_client_agree():
     py = [list(c) if c else None for c in map(events.parse_cursor, CURSOR_CASES)]
     assert node("parseCursor", CURSOR_CASES) == py
     assert node("cursorSession", CURSOR_CASES) == [c[0] if c else None for c in py]
-    assert node("cursorOffset", CURSOR_CASES) == [c[1] if c else None for c in py]
+    assert node("cursorSegment", CURSOR_CASES) == [c[1] if c else None for c in py]
+    assert node("cursorOffset", CURSOR_CASES) == [c[2] if c else None for c in py]
     assert [list(c) if c else None for c in map(espbench_lib.parse_cursor, CURSOR_CASES)] == py
 
 
 def test_cursor_client_and_server_agree_without_node():
     for case in CURSOR_CASES:
         assert espbench_lib.parse_cursor(case) == events.parse_cursor(case), case
+    # lo que escribe el server se lee igual en el cliente
+    for seg in (0, 1, 17):
+        c = events.format_cursor("20261005_160203_812", 99, seg)
+        assert espbench_lib.parse_cursor(c) == ("20261005_160203_812", seg, 99)
+
+
+@needs_node
+def test_cursor_order_js_matches_python():
+    """EB.cursorCmp ordena como las tuplas de parse_cursor (sesión, segmento, offset) que usa el server."""
+    pairs = [("c:20261005_160203_812:999", "c:20261005_160203_812:1:0"),
+             ("c:20261005_160203_812:1:5", "c:20261005_160203_812:1:5"),
+             ("c:20261005_160203_812:2:5", "c:20261005_160203_812:10:1"),
+             ("c:20261006_000000_1:0", "c:20261005_160203_812:3:0")]
+    script = ("const EB = require(process.argv[1]);"
+              "const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+              "process.stdout.write(JSON.stringify(cases.map(c => Math.sign(EB.cursorCmp(c[0], c[1])))));")
+    r = subprocess.run(["node", "-e", script, str(EB)], input=json.dumps(pairs), capture_output=True, text=True,
+                       check=True)
+    py = [(events.parse_cursor(a) > events.parse_cursor(b)) - (events.parse_cursor(a) < events.parse_cursor(b))
+          for a, b in pairs]
+    assert json.loads(r.stdout) == py == [-1, 0, -1, 1]
 
 
 @needs_node
@@ -99,15 +128,16 @@ def test_session_name_device_log_history_and_js_agree():
     saca la hora de inicio del nombre (EB.sessionStart)."""
     epoch = time.mktime((2026, 10, 5, 16, 2, 3, 0, 0, -1))
     sids = [device_log.make_session_id(epoch, pid) for pid in (1, 812, 4194304)]
-    names = [f"output_{sid}.log" for sid in sids]
+    names = [f"output_{sid}.log" for sid in sids] + [device_log.segment_name(sid, 3) for sid in sids]
     bad = ["output_20261005_160203.log",              # log viejo (hora de rotación, sin pid): sin inicio
            "output_20261005_160203_812.txt", "output_../../etc.log", "xoutput_20261005_160203_1.log"]
     for sid, name in zip(sids, names):
-        assert events.parse_cursor(events.format_cursor(sid, 7)) == (sid, 7)
+        assert events.parse_cursor(events.format_cursor(sid, 7)) == (sid, 0, 7)
         assert history.SESSION_RE.fullmatch(name), name
         assert events._session_from_header(f"| INFO  | devicelog | sesión {sid} tty=x".encode()) == sid
+    assert all(history.SESSION_RE.fullmatch(n) for n in names)
     assert history.SESSION_RE.fullmatch("output.log")
-    assert node("sessionStart", names) == [time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(epoch))] * 3
+    assert node("sessionStart", names) == [time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(epoch))] * 6
     assert node("sessionStart", bad) == [None] * len(bad)
     assert not any(history.SESSION_RE.fullmatch(n) for n in bad[1:])
 

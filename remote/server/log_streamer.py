@@ -13,6 +13,7 @@ logs/<tty>/output.log.
 
 import asyncio
 import codecs
+import os
 import pathlib
 import sys
 from typing import Optional
@@ -113,48 +114,65 @@ class LogStreamer:
         """
         Tarea de background: lee el log file desde el final y hace broadcast
         de los nuevos bytes a todos los suscriptores del tty.
+
+        El archivo cambia con cada sesión del device, con cada segmento de una
+        sesión larga (DeviceLog lo cierra, lo renombra a output_<sesión>_<n>.log
+        y abre otro output.log) y cuando una MAC resuelta tarde migra el log del
+        provisorio al de la MAC. El fd del archivo que se venía leyendo queda
+        abierto: al ver otro inode en la ruta, primero se manda lo que le quedaba
+        (escrito entre el último poll y el cierre) y después el nuevo desde el
+        principio. Así no se pierden ni se repiten líneas al cambiar de segmento.
         """
-        log_path = self._log_path(tty_name)
-        position, inode = _size_and_inode(log_path)
+        f, position = _open_at_end(self._log_path(tty_name))
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
-        while True:
-            try:
-                await asyncio.sleep(0.2)
+        try:
+            while True:
+                try:
+                    await asyncio.sleep(0.2)
+                    log_path = self._log_path(tty_name)
+                    inode = _inode(log_path)
+                    if f is None:
+                        if inode is None:
+                            continue
+                        # Archivo nuevo: leerlo desde el principio. Antes se salteaba
+                        # hasta el final y se perdía el arranque de la sesión.
+                        f, position = open(log_path, "rb"), 0
+                        decoder.reset()
+                    elif inode is not None and inode != os.fstat(f.fileno()).st_ino:
+                        new_f = open(log_path, "rb")
+                        f.seek(position)
+                        rest = decoder.decode(f.read(), final=True)
+                        f.close()
+                        f, position = new_f, 0
+                        decoder.reset()
+                        if rest:
+                            await self._broadcast(tty_name, rest)
 
-                # El archivo cambia con cada sesión del device (rotación) y cuando
-                # una MAC resuelta tarde migra el log del provisorio al de la MAC.
-                log_path = self._log_path(tty_name)
-                if not log_path.exists():
-                    continue
+                    size = os.fstat(f.fileno()).st_size
+                    if size < position:                  # truncado: desde el principio
+                        position = 0
+                        decoder.reset()
+                    if size == position:
+                        continue
 
-                current_size, current_inode = _size_and_inode(log_path)
-                if current_inode != inode or current_size < position:
-                    # Archivo nuevo o truncado: leerlo desde el principio. Antes se
-                    # salteaba hasta el final y se perdía el arranque de la sesión.
-                    inode, position = current_inode, 0
-                    decoder.reset()
-                if current_size == position:
-                    continue
-
-                # Binario + posición por bytes leídos: si el archivo crece entre el
-                # stat() y el read(), lo leído de más no se vuelve a mandar.
-                with open(log_path, "rb") as f:
+                    # Binario + posición por bytes leídos: si el archivo crece entre el
+                    # stat() y el read(), lo leído de más no se vuelve a mandar.
                     f.seek(position)
                     data = f.read()
-                position += len(data)
-                new_content = decoder.decode(data)
+                    position += len(data)
+                    new_content = decoder.decode(data)
+                    if new_content:
+                        await self._broadcast(tty_name, new_content)
 
-                if not new_content:
-                    continue
-
-                await self._broadcast(tty_name, new_content)
-
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                # No romper el loop por errores de lectura
-                await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    # No romper el loop por errores de lectura
+                    await asyncio.sleep(0.5)
+        finally:
+            if f is not None:
+                f.close()
 
     async def _broadcast(self, tty_name: str, text: str) -> None:
         lock = self._ensure_lock(tty_name)
@@ -174,9 +192,17 @@ class LogStreamer:
                 existing -= dead
 
 
-def _size_and_inode(path: pathlib.Path):
+def _inode(path: pathlib.Path):
     try:
-        st = path.stat()
-        return st.st_size, st.st_ino
+        return path.stat().st_ino
     except OSError:
-        return 0, None
+        return None
+
+
+def _open_at_end(path: pathlib.Path):
+    """(fd, tamaño) del log al arrancar el tail, o (None, 0) si todavía no existe."""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return None, 0
+    return f, f.seek(0, os.SEEK_END)

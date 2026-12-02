@@ -176,12 +176,30 @@ llegaron (el dashboard y `SerialWatch` se quedan con el último segmento).
 - **Sesión** = una ejecución del proceso: `session_id = YYYYMMDD_HHMMSS_<pid>` (el
   pid evita colisiones si el reloj salta). La primera línea del archivo es el
   header de sesión, escrito al abrir el archivo (fuera del buffer pre-MAC).
-- **Cursor** = `c:<session_id>:<offset>`, offset en bytes, siempre en fin de
-  línea. El cursor de una línea (y de un evento) es el **inicio** de esa línea,
-  que es el fin de la anterior: `--since <cursor>` la incluye.
+- **Cursor** = `c:<session_id>:<offset>` (segmento 0) o
+  `c:<session_id>:<segmento>:<offset>` (segmento n ≥ 1), offset en bytes dentro del
+  segmento, siempre en fin de línea. El cursor de una línea (y de un evento) es el
+  **inicio** de esa línea, que es el fin de la anterior: `--since <cursor>` la
+  incluye. Un cursor sin segmento (todos los de antes de F3) es del segmento 0.
+  Ordenan por (sesión, segmento, offset): `events.parse_cursor` devuelve esa tupla, y
+  tiene copias en `EB.parseCursor`/`EB.cursorCmp` y `espbench_lib.parse_cursor`
+  (`tests/test_contract_parity.py`).
 - **Un archivo por sesión**: `devices/<mac>/output.log` es la sesión actual. Al
   arrancar una nueva, la anterior rota a `output_<session_id>.log` (el id sale de
   su header; un log viejo sin header usa la hora actual).
+- **Segmentos** (spec bench-v3 §6.2, D12): una sesión dura lo que vive el proceso,
+  y una placa puede pasar semanas sin reiniciarlo. `DeviceLog` la parte **al cambiar
+  el día** (medianoche local, reloj inyectable) **o al pasar 50 MB**
+  (`segment_bytes`): cierra `output.log`, lo renombra a
+  `output_<session_id>_<n>.log` (n = el segmento que se cerró, desde 0) y abre otro
+  `output.log` con el header repetido: `sesión <id> tty=<tty> segmento <n+1>`. El
+  último segmento de una sesión que termina rota a `output_<session_id>.log`, como
+  siempre; su header dice qué segmento es (`events.read_log_id`). No se parte en
+  medio de una línea lógica (`>` + sus `↪`) salvo con el doble del tope, ni un
+  segmento que solo tiene el header. Si toca partir, se parte **antes** de calcular
+  la posición de la próxima línea o evento: un evento nunca apunta al fin del
+  segmento viejo. El evento `session` es uno por sesión, no por segmento. En la
+  migración `unknown-<tty>` → MAC pasan también los segmentos cerrados de la sesión.
 - **Antes de saber la MAC**, las líneas quedan en memoria, con tope de 256 KB (se
   descarta desde el principio). Al adoptar: header, buffer y después el marcador
   `--- adoptado desde … ---`, así los offsets relativos al buffer siguen valiendo.
@@ -217,6 +235,7 @@ Una línea JSON por evento, con la hora y el cursor del log donde pasó:
 | `note` | api, al cambiar la nota (`PATCH /api/devices/{mac}`) | text (`""` = borrada), user |
 | `props` | api, al cambiar las propiedades | changes `{cat: {from, to}}`, user |
 | `test` | api, en cada aviso de `espbench test` (`POST /api/device/{tty}/test`; cursor = fin del log al recibirlo) | phase (`start`/`case`/`result`/`end`), run_id; start: total, project, user; case: case {index, number, name}; result: además result, duration_s, message, file, line, stage; end: status (`done`/`aborted`), totales y counts |
+| `cleanup` | `cleanup.py --archive` (root), al borrar algo sin respaldo con el disco > 90 % (cursor = fin del `output.log`) | path, kind, bytes, unarchived (`true`), reason (`disk`) |
 
 - **Boot loop**: mientras está activo no se registran los `boot` ni los `panic`
   sueltos (solo `start` con el conteo y `end` con los panics): un firmware que
@@ -258,7 +277,7 @@ authenticate → validate_action → check_flashable (FSM) → LockStore
 → monitor_paused [device.start_flash · mon.stop]
       verificar MAC → run_flash (erase? + write, reintento sin --encrypt si rc=2)
       → .elf a devices/<mac>/current.elf, last_user
-      → evento flash + result.json
+      → evento flash + result.json → borrar los binarios del job (D8)
   [mon.start · device.finish_flash]
 → {phase: done, ok, status, write_rc, ..., cursor}
 ```
@@ -277,6 +296,12 @@ authenticate → validate_action → check_flashable (FSM) → LockStore
 - Toda respuesta final después del ACK (éxito, fallo de esptool, `device_changed`,
   SHA256 inválido...) queda también en `jobs/<job_id>/result.json` (`write_result`):
   es lo que muestra el historial del dashboard.
+- **Binarios (D8, spec bench-v3 §6.3)**: al terminar el flash (bien o mal, también si
+  el artefacto se rechazó) `purge_binaries` deja en el job solo `job.log`,
+  `result.json` y `firmware.elf`: los bins, `flasher_args.json`, los subdirectorios y
+  el `artifact.zip` se borran (no sirven después del flash y son propiedad intelectual
+  en una máquina que puede estar en un cliente). `current.elf` queda aparte, para
+  decodificar backtraces en vivo; el `.elf` de cada flash lo archiva el master.
 - **El lock queda por tty**, no por MAC, a propósito: `esp32_tmux.sh` lo libera
   al reconectar, y atarlo a la placa cambiaría ese comportamiento.
 
@@ -491,6 +516,14 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
 
 ### Rangos del log (`remote/server/logrange.py`, spec §5 y §7.3)
 
+- **Segmentos**: una sesión se lee como la cadena de sus segmentos contiguos que
+  siguen en la Pi (`_Session`/`_Chain`: offsets virtuales desde el primero; los
+  cursores de salida se traducen a segmento + offset). `session` es el inicio del
+  primer segmento presente; un rango, un `until`, `around`, los anchors de evento y de
+  tiempo y `/events?since=` cruzan de un segmento al siguiente. Un cursor a un
+  segmento borrado (ya archivado) → `cursor_expired`. Cada archivo se identifica por
+  su header, leído en el mismo fd; `output.log` se abre primero (si rota en el
+  medio, se ve la sesión como estaba).
 - **Anchors** (`since`, `around`): `now`, `session`, un tipo de evento con ordinal
   (`boot`, `panic~1`: en la sesión actual, ordenados por offset, no por orden en
   el archivo), tiempo (`500ms`, `5m`, `16:02`, `2026-10-05T16:02`, zona de la Pi; una hora
@@ -550,7 +583,10 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
   has-session`, `logs/<tty>/mac`).
 - **URLs relativas** en todo el frontend (`api/...`, `style.css`, `ws/...` vía `EB.wsUrl`): la misma página funciona servida directo (`/`) o en la app de bench-master, que la sirve con `<base href="/bench/<nombre>/">` (§12).
 - `LogStreamer` sigue el `log_path` que publica el device. Cuando el archivo rota
-  (cambió el inode), lo lee desde el principio.
+  (cambió el inode: sesión nueva, segmento nuevo o migración), primero manda lo que
+  le quedaba al archivo viejo (el fd sigue abierto) y después el nuevo desde el
+  principio: al cambiar de segmento no se pierden ni se repiten líneas. El contenido
+  inicial al suscribirse es el `output.log` (el segmento en curso).
 - `devices.json` (MAC → nombre amigable + modelo de HW) lo comparten todos los
   procesos. La escritura es con `flock`, y el `flush`+`fsync` se hace **antes**
   de soltar el lock: sin eso, dos `register_mac` simultáneos corrompían el
@@ -570,16 +606,19 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
 │   ├── properties.json    valores de las propiedades de este bench (las categorías están en el código)
 │   ├── bench_geo.json     ubicación automática por IP (geo.py): ciudad, región, país, lat/lon, tz, ts, stale
 │   ├── bench_location     (opcional) override manual de la ubicación (lo edita el dashboard)
-│   └── test_runs/<MAC>.json  última corrida de `espbench test` de cada placa y ventanas de las recientes (testrun.py)
+│   ├── test_runs/<MAC>.json  última corrida de `espbench test` de cada placa y ventanas de las recientes (testrun.py)
+│   ├── archive_index.json  archivo para bench-master: seq y sha256 de cada archivo cerrado (archive.py)
+│   └── archive_acked.json  acks del master: path → sha256 + cuándo (los lee cleanup.py --archive)
 ├── slots.conf             (opcional) <K> <ID_PATH>
 ├── run/<tty>.json         estado runtime de cada sesión
 ├── devices/<MAC>/
-│   ├── output.log         log de la sesión actual (con header de sesión)
-│   ├── output_<session_id>.log  sesiones anteriores (output_<ts>.log: logs viejos)
+│   ├── output.log         log de la sesión actual (con header de sesión; el segmento en curso)
+│   ├── output_<session_id>_<n>.log  segmentos cerrados de una sesión partida (por día o 50 MB)
+│   ├── output_<session_id>.log  sesiones anteriores (el último segmento; output_<ts>.log: logs viejos)
 │   ├── events.jsonl       eventos de la placa (todas las sesiones)
 │   ├── current.elf        para decodificar backtraces
 │   ├── last_user
-│   └── jobs/<job_id>/     artefacto extraído + job.log
+│   └── jobs/<job_id>/     job.log, result.json, firmware.elf (los bins se borran al terminar el flash, D8)
 ├── devices/unknown-<tty>/ log y eventos de un device sin MAC
 ├── locks/<tty>            "user:token[:expires[:mac]]" (lock del flash / reserva)
 ├── api_token              (opcional) token de las escrituras del API y del flash
@@ -597,6 +636,68 @@ apaga la geolocalización. Un
 nunca se toca. `events.jsonl` no se limpia: los eventos de una sesión borrada
 quedan, y pedir su contexto (`--around <cursor>`) da `cursor_expired` (esperado).
 
+### Archivo para bench-master (`remote/server/archive.py`, spec bench-v3 §6.1–6.5)
+
+El bench no sabe que existe un master: expone lo que se puede respaldar y acepta acks
+(pull por el 8080, nunca push). Lo que se ve en vivo y lo que lee un agente sigue
+saliendo de la Pi, del archivo que se está escribiendo, que el archivo nunca toca.
+
+```text
+GET  /api/archive/manifest?since=<seq>  → {seq, items: [{path, seq, kind, size, mtime, sha256, mac,
+                                          session?, segment?, job_id?, acked}], pending, live, meta}
+GET  /api/archive/file?path=<path>      → el archivo (headers X-Archive-Sha256 / X-Archive-Seq)
+GET  /api/archive/tail?path=&offset=[&session=&segment=&limit=]
+                                        → {data (base64, solo líneas completas), offset, next_offset, more,
+                                           size, session, segment, rotated: false}
+                                          o {rotated: true, closed_path, session, segment}
+POST /api/archive/ack {"items": [{"path", "sha256"}]}  → {acked, rejected, cleanup}
+```
+
+- **Qué entra** (todo por MAC; `devices/unknown-<tty>/` no): sesiones y segmentos
+  cerrados (`kind` `session`/`segment`, con `session` y `segment` del header) y los
+  archivos de un job terminado (`kind` `job`: `job.log`, `result.json`,
+  `firmware.elf`; un job entra con `result.json` y 10 s sin cambios). `live`:
+  `output.log` (con su sesión y segmento) y `events.jsonl` de cada placa, para `tail`.
+  `meta`: `devices.json` y `meta/properties.json`, para `file` (snapshot).
+- **Índice** (`meta/archive_index.json`): `seq` y sha256 se calculan una vez, cuando el
+  archivo aparece; el manifest solo hashea lo nuevo (como mucho 256 MB por pedido:
+  `pending` > 0 = pedir de nuevo). Un archivo que cambia después de indexado se
+  rehashea con otro `seq`; uno que ya no está sale del índice (y su ack). Lo escribe
+  solo el api (temporal + rename y `flock` en `meta/archive.lck`).
+- **`file`**: lista blanca por regex (`devices/<MAC>/output_*.log`,
+  `devices/<MAC>/jobs/job_*/{job.log,result.json,firmware.elf}`, los dos metadatos),
+  sin `..`, sin symlinks en ningún componente, dentro de `ESP_BASE`, y solo lo que está
+  en el índice (un archivo recién cerrado se indexa ahí mismo; un job en curso, no).
+- **`tail`**: solo `devices/<MAC>/output.log` y `events.jsonl`. El master pasa la
+  `session` y el `segment` que le dio el tail anterior: si el segmento en curso ya es
+  otro, `rotated: true` y `closed_path` (el cerrado de ese segmento, por header; `null`
+  si ya no está): lo baja entero por `file` y sigue `output.log` desde 0.
+  `events.jsonl` solo crece: `rotated` si el offset es más grande que el archivo.
+- **Ack** (`meta/archive_acked.json`: path → sha256 + cuándo): cuenta solo si el path
+  está en el índice con ese sha256 (`rejected`: `unknown`, `sha256_mismatch`,
+  `bad_request`). Después lanza la limpieza (abajo) como root, `sudo -n python -m
+  server.cleanup --archive --json` (`archive.runner`; benchsim y los tests lo cambian).
+  Que la limpieza falle no rompe el ack (`cleanup: {ok: false, error}`).
+- **Autorización**: una sola función, `archive._authorize`: hoy el `api_token` del
+  bench en todos los endpoints del archivo (también las lecturas); con usuarios (F1),
+  el rol `archiver` o `admin`.
+
+### Limpieza por ack (`cleanup.py --archive`, D9)
+
+- Con ack y el mismo sha256 (y el archivo con el tamaño y mtime del índice) se borra
+  **enseguida**: sesiones y segmentos cerrados, y un job cuando están respaldados
+  todos sus archivos (se borra el directorio entero).
+- **Nunca**: el archivo que se está escribiendo (`output.log`, `events.jsonl`), el
+  **último cerrado de cada placa** (sesión o segmento, por mtime: un agente que acaba
+  de reiniciar la sesión todavía lee el boot que falló sin pasar por el master), el
+  último job de cada placa y `current.elf`. Esto vale también con el disco lleno.
+- **Disco > 90 %**: después de lo respaldado, lo más viejo aunque no esté respaldado
+  (sesiones, segmentos y jobs, por mtime) hasta bajar del 90 %; cada uno deja un evento
+  `cleanup` en su placa (`detail`: `path`, `kind`, `bytes`, `unarchived: true`,
+  `reason: "disk"`; `by: "cleanup"`; cursor = fin del `output.log`).
+- Sin ack, lo demás queda como hoy (por días, a mano). La regla del disco corre
+  cuando corre `--archive`: con cada ack (o a mano).
+
 ---
 
 ## 10. Tests
@@ -612,7 +713,8 @@ así que ningún test toca el `/opt/esp` real.
 | Scripts de infra | los scripts reales con `tmux`/`udevadm`/`pkill` falsos (`test_infra.py`) |
 | Dashboard | `DeviceRegistry`, `LogStreamer` (rotación, `log_path` por estado runtime), `history`, endpoints de `api.py` llamados directo (`test_api.py`) |
 | Frontend | lógica de `remote/dashboard/espbench.js` con `node --test` (`tests/js/`, lo corre `test_dashboard_js.py`) |
-| Contratos duplicados (Python ↔ JS, server ↔ cliente) | prefijo de línea, cursor, nombre de sesión (`test_contract_parity.py`) y marcas de panic/boot (`test_linemark_parity.py`) sobre los mismos casos |
+| Contratos duplicados (Python ↔ JS, server ↔ cliente) | prefijo de línea, cursor (con segmento y su orden), nombre de sesión y de segmento (`test_contract_parity.py`) y marcas de panic/boot (`test_linemark_parity.py`) sobre los mismos casos |
+| Archivo y limpieza por ack | `archive.py` llamado directo (manifest, lista blanca, `tail` con el `DeviceLog` real partiendo el segmento, ack que lanza `cleanup.py` de verdad) y `cleanup.py --archive` con el disco falso (`test_archive.py`, `test_cleanup.py`) |
 | Cliente | `espbench_lib` y el CLI contra `tests/benchsim.py` (API real + `DeviceManager`/`DeviceLog` reales, tmux y esptool falsos) |
 
 **Solo se verifica en la Pi**: la regla udev de slots, el hotplug vía systemd, el
