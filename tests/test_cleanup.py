@@ -194,3 +194,129 @@ def test_post_cleanup_needs_token_and_reports_failure(monkeypatch):
     with pytest.raises(HTTPException) as e:
         run(api.post_cleanup({}, authorization="Bearer s3cret"))
     assert err(e) == (502, "cleanup_unavailable") and "password" in e.value.detail["message"]
+
+
+# ---------- política del archivo (--archive, spec bench-v3 §6.5, D9) ----------
+
+SID = "20261120_100000_12"
+
+
+def hdr_log(p: pathlib.Path, sid: str, age_days: float, seg: int = 0, size: int = 400) -> pathlib.Path:
+    tail = f" segmento {seg}" if seg else ""
+    head = f"2026-11-20 10:00:00.000 | INFO  | devicelog      | sesión {sid} tty=ttyUSB0{tail}\n".encode()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(head + b"x" * (size - len(head) - 1) + b"\n")
+    t = NOW - age_days * DAY
+    os.utime(p, (t, t))
+    return p
+
+
+def done_job(jobs: pathlib.Path, name: str, age_days: float, size: int = 1000) -> pathlib.Path:
+    d = jobs / name
+    for f, n in (("job.log", size), ("result.json", 20), ("firmware.elf", size)):
+        put(d / f, n, age_days)
+    t = NOW - age_days * DAY
+    os.utime(d, (t, t))
+    return d
+
+
+@pytest.fixture
+def arch():
+    """Una placa con una sesión partida en tres segmentos cerrados, el actual, y tres jobs terminados."""
+    from server import archive
+    home = paths.device_home(MAC)
+    a = types.SimpleNamespace(home=home)
+    a.seg = [hdr_log(home / f"output_{SID}_{n}.log", SID, 3 - n, n) for n in range(3)]   # el 2 es el último cerrado
+    a.current = hdr_log(home / "output.log", SID, 0, 3)
+    a.events = put(home / "events.jsonl", 0, 0)
+    a.elf = put(home / "current.elf", 50, 0)
+    jobs = paths.device_jobs_dir(MAC)
+    a.jobs = [done_job(jobs, f"job_2026111{n}_100000", 10 - n) for n in range(3)]           # el 2 es el último
+    a.index = archive.refresh_index()[0]["items"]
+    return a
+
+
+def rel(p):
+    return cleanup.rel_path(p)
+
+
+def ack(a, *files, sha=None):
+    items = {rel(f): {"sha256": sha or a.index[rel(f)]["sha256"], "at": "x"} for f in files}
+    paths.archive_acked_file().write_text(json.dumps({"items": items}))
+
+
+def job_files(d):
+    return [d / n for n in cleanup.JOB_FILES]
+
+
+def no_disk_pressure(_path):
+    return 1000 * 10**9, 10 * 10**9, 990 * 10**9
+
+
+def test_archive_deletes_what_was_acked_with_the_same_sha(arch):
+    ack(arch, arch.seg[0], *job_files(arch.jobs[0]))
+    res = cleanup.run_archive(no_disk_pressure)
+    assert not arch.seg[0].exists() and not arch.jobs[0].exists()
+    assert arch.seg[1].exists() and arch.jobs[1].exists()                   # sin ack: como hoy
+    assert res["acked"]["count"] == 2 and res["disk"]["count"] == 0 and not res["errors"]
+    assert sorted(res["deleted"]) == sorted([rel(arch.seg[0]), rel(arch.jobs[0])])
+
+
+def test_archive_never_deletes_the_current_file_the_last_closed_or_the_last_job(arch):
+    ack(arch, *arch.seg, *[f for j in arch.jobs for f in job_files(j)])
+    cleanup.run_archive(no_disk_pressure)
+    assert not arch.seg[0].exists() and not arch.seg[1].exists()
+    assert arch.seg[2].exists()                     # el último cerrado: el agente que reinició todavía lo lee
+    assert arch.current.exists() and arch.events.exists() and arch.elf.exists()
+    assert not arch.jobs[0].exists() and not arch.jobs[1].exists() and arch.jobs[2].exists()
+
+
+def test_archive_ack_with_another_sha_or_a_changed_file_does_not_count(arch):
+    ack(arch, arch.seg[0], sha="0" * 64)
+    assert cleanup.plan_archive(no_disk_pressure) == []
+    ack(arch, arch.seg[0], arch.seg[1])
+    with open(arch.seg[1], "ab") as f:                    # cambió después de indexado
+        f.write(b"mas\n")
+    assert [i["path"] for i in cleanup.plan_archive(no_disk_pressure)] == [str(arch.seg[0])]
+
+
+def test_archive_job_needs_all_its_files_acked(arch):
+    ack(arch, arch.jobs[0] / "job.log", arch.jobs[0] / "result.json")
+    assert cleanup.plan_archive(no_disk_pressure) == []
+
+
+def test_archive_with_the_disk_over_90_deletes_the_oldest_unarchived_with_an_event(arch):
+    from server import events
+    total = 100_000
+    used = int(total * 0.90) + 600                        # 600 bytes de más: alcanza con el job más viejo
+    res = cleanup.run_archive(lambda _p: (total, used, total - used))
+    # lo más viejo primero: el job 0 (10 días, ~2 KB) y con eso alcanza
+    assert res["disk"]["count"] == 1 and not arch.jobs[0].exists() and arch.seg[0].exists()
+    evs = [e for e in events.read(arch.events.with_name("events.jsonl")) if e.get("type") == "cleanup"]
+    assert len(evs) == 1 and evs[0]["detail"]["unarchived"] is True and evs[0]["by"] == "cleanup"
+    assert evs[0]["detail"]["path"] == rel(arch.jobs[0]) and evs[0]["detail"]["reason"] == "disk"
+    assert evs[0]["cursor"] == events.log_end_cursor(arch.current)          # apunta al fin del log en curso
+    # aun con el disco lleno, lo protegido queda
+    res = cleanup.run_archive(lambda _p: (total, total, 0))
+    assert arch.seg[2].exists() and arch.current.exists() and arch.jobs[2].exists()
+    assert not arch.seg[0].exists() and not arch.seg[1].exists() and not arch.jobs[1].exists()
+
+
+def test_archive_acked_counts_before_the_disk_rule(arch):
+    """Lo respaldado se borra primero; si con eso baja del 90 %, no se borra nada sin respaldo."""
+    ack(arch, *job_files(arch.jobs[0]))
+    total = 100_000
+    used = int(total * 0.90) + 600
+    res = cleanup.run_archive(lambda _p: (total, used, total - used))
+    assert res["acked"]["count"] == 1 and res["disk"]["count"] == 0 and arch.seg[0].exists()
+
+
+def test_archive_cli_json_and_dry_run(arch, capsys, monkeypatch):
+    monkeypatch.setattr(cleanup.shutil, "disk_usage", no_disk_pressure)
+    ack(arch, arch.seg[0])
+    base = str(paths.esp_base())
+    assert cleanup.main(["--archive", "--dry-run", "--json", "--base", base]) == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] == [rel(arch.seg[0])] and arch.seg[0].exists()
+    assert cleanup.main(["--archive", "--json", "--base", base]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["acked"]["count"] == 1 and out["freed_bytes"] == 400 and not arch.seg[0].exists()

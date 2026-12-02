@@ -28,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from server import auth, board_meta, events, history, locks, logrange, paths, runstate, taglog
 from server import update as bench_update
-from server import benchinfo, benchwifi, cleanup, geo, logcat, testrun
+from server import archive, benchinfo, benchwifi, cleanup, geo, logcat, testrun
 from server.device_registry import DeviceRegistry, DevicesFile, DevicesFileCorrupt
 from server.log_streamer import LogStreamer
 
@@ -55,6 +55,7 @@ def _wifi_resume() -> None:
 app = FastAPI(lifespan=_lifespan)
 registry = DeviceRegistry()
 streamer = LogStreamer()
+app.include_router(archive.router)       # /api/archive/*: el archivo para bench-master (archive.py)
 
 
 def _read_first_line(path: pathlib.Path) -> str:
