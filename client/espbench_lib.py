@@ -7,8 +7,10 @@ Spec: docs/specs/agents-cli.md §8. Sin input(), sin rich, sin print: los
 mensajes de progreso van a un callback (`log`). HTTP con urllib (sin
 dependencias). Corre en la Mac del dev: Python 3.9+.
 
-- Config: flags > env (ESPBENCH_HOST, ESPBENCH_TOKEN, ESPBENCH_USER,
-  ESPBENCH_LOCK_TOKEN) > ~/.config/espbench.json (perfiles) > .flashcfg.json.
+- Config: flags > env (ESPBENCH_HOST, ESPBENCH_TOKEN, ESPBENCH_USER, ESPBENCH_KEY,
+  ESPBENCH_AGENT, ESPBENCH_LOCK_TOKEN) > ~/.config/espbench.json (perfiles) > .flashcfg.json.
+  Con `user` + `key` (usuarios del bench, docs/specs/bench-v3.md §4): todo pedido va con
+  `Authorization: Bearer user:key` (+ `X-Espbench-Agent`); sin ellos, el par lock_user/lock_token.
 - Client.resolve(name): device_key, SN, MAC o tty, vía /api/devices.
 - Client.read_range(...): rango del log con la espera del lado del cliente
   (poll desde `end`, `idle:`, `--for`, `--timeout`, eco). El `until` lo evalúa
@@ -22,6 +24,7 @@ Los errores llevan `error` estable (el contrato, §8.3) y su exit code.
 """
 import dataclasses
 import difflib
+import hashlib
 import json
 import os
 import pathlib
@@ -69,13 +72,14 @@ EXIT_CODES = {
     "not_found": 7, "device_changed": 7, "session_down": 7, "ambiguous": 7,
     "bad_anchor": 8, "cursor_expired": 8,
     "session_ended": 9,
-    "network": 10, "auth": 10, "auth_config": 10,
+    "network": 10, "auth": 10, "auth_config": 10, "forbidden": 10, "stale_version": 1,
     "tests_failed": 11,     # espbench test: corrió, y algún test falló, se colgó o tuvo un panic
 }
 
 # Errores del protocolo TCP del flash (protocol.py) → contrato del cliente.
 _FLASH_ERRORS = {
     "unauthorized": "auth",
+    "forbidden": "forbidden",
     "auth_config": "auth_config",
     "device_locked": "locked",
     "token_mismatch": "token_mismatch",
@@ -178,6 +182,9 @@ def _flashcfg_remote(cfg: dict, device: Optional[str]) -> dict:
 class Config:
     host: Optional[str] = None
     token: str = ""
+    user: str = ""                  # usuario del bench (users.json) — con key, reemplaza al par y al token
+    key: str = ""
+    agent: str = ""                 # el pedido lo hace un agente del usuario: principal user/agent
     lock_user: str = ""
     lock_token: str = ""
     profile: Optional[str] = None
@@ -185,9 +192,10 @@ class Config:
     flashcfg_path: Optional[pathlib.Path] = None
     sources: dict = dataclasses.field(default_factory=dict)       # campo → de dónde salió
 
-    FIELDS = ("host", "token", "lock_user", "lock_token")
-    ENV = {"host": "ESPBENCH_HOST", "token": "ESPBENCH_TOKEN", "lock_user": "ESPBENCH_USER",
-           "lock_token": "ESPBENCH_LOCK_TOKEN"}
+    FIELDS = ("host", "token", "user", "key", "agent", "lock_user", "lock_token")
+    # ESPBENCH_USER es el usuario y, sin ESPBENCH_KEY, sigue siendo el lock_user de antes (con ESPBENCH_LOCK_TOKEN).
+    ENV = {"host": "ESPBENCH_HOST", "token": "ESPBENCH_TOKEN", "user": "ESPBENCH_USER", "key": "ESPBENCH_KEY",
+           "agent": "ESPBENCH_AGENT", "lock_user": "ESPBENCH_USER", "lock_token": "ESPBENCH_LOCK_TOKEN"}
 
     @classmethod
     def load(cls, host: Optional[str] = None, profile: Optional[str] = None, token: Optional[str] = None,
@@ -248,7 +256,41 @@ class Config:
         """Host sin esquema ni puerto (el flash va por TCP al puerto del device)."""
         return urllib.parse.urlsplit(self.base_url).hostname or ""
 
+    @property
+    def authenticated(self) -> bool:
+        """Hay usuario y clave: los pedidos van como ese usuario (o su agente)."""
+        return bool(self.user and self.key)
+
+    @property
+    def principal(self) -> str:
+        return f"{self.user}/{self.agent}" if self.agent else self.user
+
+    @property
+    def me(self) -> str:
+        """Cómo figuro como dueño de un lock: el principal con usuario; si no, el lock_user."""
+        return self.principal if self.authenticated else self.lock_user
+
+    def authorization(self) -> Optional[str]:
+        if self.authenticated:
+            return f"Bearer {self.user}:{self.key}"
+        if self.token:
+            return f"Bearer {self.token}"
+        return None
+
+    def headers(self) -> dict:
+        out = {}
+        auth = self.authorization()
+        if auth:
+            out["Authorization"] = auth
+        if self.authenticated and self.agent:
+            out["X-Espbench-Agent"] = self.agent
+        return out
+
     def creds(self) -> dict:
+        """El par del lock. Con usuario, uno derivado de la clave (principal + hash): un bench con users.json lo
+        ignora (manda el Bearer) y uno sin usuarios lo usa como el par de siempre."""
+        if self.authenticated:
+            return {"lock_user": self.principal, "lock_token": derived_lock_token(self.user, self.key)}
         if not self.lock_user or not self.lock_token:
             return {}
         return {"lock_user": self.lock_user, "lock_token": self.lock_token}
@@ -256,9 +298,15 @@ class Config:
     def require_creds(self, what: str) -> dict:
         c = self.creds()
         if not c:
-            raise EspbenchError("bad_request", f"{what} necesita lock_user y lock_token (ESPBENCH_USER / "
-                                               "ESPBENCH_LOCK_TOKEN, perfil o remote de .flashcfg.json)")
+            raise EspbenchError("bad_request", f"{what} necesita usuario y clave (ESPBENCH_USER / ESPBENCH_KEY, o "
+                                               "user/key en ~/.config/espbench.json) o el par lock_user/lock_token "
+                                               "(ESPBENCH_LOCK_TOKEN, perfil o remote de .flashcfg.json)")
         return c
+
+
+def derived_lock_token(user: str, key: str) -> str:
+    """lock_token estable a partir de la clave (para benches sin users.json): no la revela."""
+    return "k-" + hashlib.sha256(f"espbench-lock:{user}:{key}".encode("utf-8")).hexdigest()[:24]
 
 
 # ---------- placas ----------
@@ -458,8 +506,11 @@ class Benches:
     viejos (sin `app: espbench`) se ignoran. `only`: solo el bench con ese nombre."""
 
     def __init__(self, state_dir: Optional[pathlib.Path] = None, only: Optional[str] = None,
-                 scan: Optional[Callable] = None, ttl_s: Optional[float] = None, why: Optional[Callable] = None):
+                 scan: Optional[Callable] = None, ttl_s: Optional[float] = None, why: Optional[Callable] = None,
+                 config: Optional["Config"] = None):
         self.cache_path = pathlib.Path(state_dir or default_state_dir()) / "benches.json"
+        # Con usuario, /api/devices de cada bench va con el Bearer (un bench en mode required no lo da sin él)
+        self._get_json = bench_discovery.authed_get_json(config.headers()) if config and config.authenticated else None
         self._why = why or bench_discovery.diagnose
         self.only = only
         self._scan = scan or bench_discovery.scan_cached
@@ -468,7 +519,8 @@ class Benches:
         self.cached = False
 
     def load(self, fresh: bool = False) -> list:
-        self.found, self.cached = self._scan(self.cache_path, ttl_s=self.ttl_s, fresh=fresh)
+        kw = {"get_json": self._get_json} if self._get_json is not None else {}
+        self.found, self.cached = self._scan(self.cache_path, ttl_s=self.ttl_s, fresh=fresh, **kw)
         return self.found
 
     def usable(self) -> list:
@@ -677,10 +729,12 @@ def flash_one(remote_cfg: dict, artifact: pathlib.Path, digest: str, size: int,
             on_status(phase)
         log(f"  {phase}")
 
-    lock_user = str(remote_cfg.get("lock_user", "")).strip()
-    lock_token = str(remote_cfg.get("lock_token", "")).strip()
-    if not lock_user or not lock_token:
-        return {"ok": False, "name": name, "error": "falta lock_user/lock_token en config", "logs": logs}
+    lock_user = str(remote_cfg.get("lock_user") or "").strip()
+    lock_token = str(remote_cfg.get("lock_token") or "").strip()
+    user = str(remote_cfg.get("user") or "").strip()
+    key = str(remote_cfg.get("key") or "").strip()
+    if not (user and key) and (not lock_user or not lock_token):
+        return {"ok": False, "name": name, "error": "falta user/key (o lock_user/lock_token) en config", "logs": logs}
 
     token = str(remote_cfg.get("token", ""))
     host = remote_cfg["host"]
@@ -693,6 +747,10 @@ def flash_one(remote_cfg: dict, artifact: pathlib.Path, digest: str, size: int,
         "lock_user": lock_user, "lock_token": lock_token,
         "stream": True,
     }
+    if user and key:        # usuario del bench: reemplaza al token y al par (un bench sin users.json usa el par)
+        header.update(user=user, key=key)
+        if remote_cfg.get("agent"):
+            header["agent"] = str(remote_cfg["agent"])
     try:
         status("conectando...")
         s = socket.create_connection((host, port), timeout=30)
@@ -811,6 +869,39 @@ def _cursor_lt(a: Optional[str], b: Optional[str]) -> bool:
     return bool(pa and pb and pa[0] == pb[0] and pa[1] < pb[1])
 
 
+# ---------- users.json local (espbench users, spec bench-v3 §4.6) ----------
+
+def users_file() -> pathlib.Path:
+    """users.json del admin (solo hashes): ~/.config/espbench-users.json o ESPBENCH_USERS_FILE."""
+    return pathlib.Path(os.environ.get("ESPBENCH_USERS_FILE")
+                        or pathlib.Path.home() / ".config" / "espbench-users.json")
+
+
+def load_users_file(path: Optional[pathlib.Path] = None) -> dict:
+    import common
+    path = pathlib.Path(path or users_file())
+    data = _read_json(path)
+    if data is None:
+        if path.exists():
+            raise EspbenchError("bad_request", f"{path} no es JSON válido")
+        return common.empty_users_doc()
+    try:
+        return common.validate_users_doc(data)
+    except common.UsersError as e:
+        raise EspbenchError("bad_request", f"{path}: {e}")
+
+
+def save_users_file(doc: dict, path: Optional[pathlib.Path] = None) -> pathlib.Path:
+    path = pathlib.Path(path or users_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".espbench-users.", suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
+
+
 # ---------- cliente ----------
 
 class Client:
@@ -841,8 +932,7 @@ class Client:
         headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        if self.config.token:
-            headers["Authorization"] = f"Bearer {self.config.token}"
+        headers.update(self.config.headers())
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.http_timeout) as resp:
@@ -875,6 +965,20 @@ class Client:
         except EspbenchError:
             return {}
 
+    def whoami(self) -> dict:
+        """Quién soy para este bench (GET /api/whoami): principal, rol, auth (user | token | None), mode."""
+        try:
+            return self.request("GET", "/api/whoami") or {}
+        except EspbenchError as e:
+            if e.error == "not_found":
+                raise EspbenchError("unsupported", f"el bench {self.config.base_url} no tiene usuarios (versión "
+                                                   "anterior a F1): actualizalo")
+            raise
+
+    def put_users(self, doc: dict) -> dict:
+        """Sube users.json entero (PUT /api/users, rol admin; solo si `version` es mayor que la del bench)."""
+        return self.request("PUT", "/api/users", body=doc) or {}
+
     def require_meta(self, what: str = "notas/propiedades") -> list:
         """El catálogo de propiedades, o `unsupported` si el bench es anterior (no tiene
         /api/properties: el PATCH de nota/props daría 'device_key requerido')."""
@@ -897,15 +1001,16 @@ class Client:
             return DEFAULT_EXCLUDE
 
     def summarize(self, d: dict) -> dict:
-        return summarize_device(d, self.config.lock_user, self.excluded())
+        return summarize_device(d, self.config.me, self.excluded())
 
     def set_meta(self, board: "Board", **fields) -> dict:
-        """Nota / propiedades de la placa (PATCH /api/devices/{MAC}); `user` = ESPBENCH_USER."""
+        """Nota / propiedades de la placa (PATCH /api/devices/{MAC}); `user` = el principal (con usuario, el bench
+        lo toma del Bearer) o ESPBENCH_USER."""
         if not board.mac:
             raise EspbenchError("not_found", f"la placa '{board.name}' no tiene MAC: no hay dónde guardar nota/props")
         body = dict(fields)
-        if self.config.lock_user:
-            body["user"] = self.config.lock_user
+        if self.config.me:
+            body["user"] = self.config.me
         return self.request("PATCH", f"/api/devices/{bare_mac(board.mac)}", body=body) or {}
 
     def resolve(self, name: str, write: bool = False, need_mac: bool = True) -> Board:
@@ -998,7 +1103,7 @@ class Client:
 
     def holds_reservation(self, board: Board) -> bool:
         rec = self._resv_load().get(self._resv_key(board))
-        return bool(rec) and rec.get("user") == self.config.lock_user
+        return bool(rec) and rec.get("user") == self.config.me
 
     def _write(self, board: Board, path: str, body: dict):
         """Escritura de un agente: si la reserva ya no es suya, la olvida (la
@@ -1039,7 +1144,7 @@ class Client:
         if board.mac:
             body["expect_mac"] = board.mac
         r = self.request("POST", f"/api/device/{board.tty}/reserve", body=body)
-        rec = {"user": self.config.lock_user, "expires": r.get("expires"), "tty": board.tty, "board": board.label,
+        rec = {"user": self.config.me, "expires": r.get("expires"), "tty": board.tty, "board": board.label,
                "host": self.config.base_url}
         self._resv_update(lambda data: data.__setitem__(self._resv_key(board), rec))
         return r
@@ -1380,7 +1485,7 @@ class Client:
         creds = self.config.require_creds("flash")
         if not board.live or not board.port_tcp:
             raise EspbenchError("not_found", f"la placa '{board.name}' no está conectada")
-        if self.holds_reservation(board) and not (board.lock_user == self.config.lock_user and board.lock_expires):
+        if self.holds_reservation(board) and not (board.lock_user == self.config.me and board.lock_expires):
             self._forget_reservation(board)
             why = "venció o la soltaron" if not board.lock_user else f"la tiene '{board.lock_user}'"
             raise EspbenchError("reservation_lost", f"la reserva de '{board.label}' ya no es tuya ({why}) — "
@@ -1395,6 +1500,8 @@ class Client:
         try:
             remote = {"name": board.label, "host": self.config.hostname, "port": board.port_tcp,
                       "token": self.config.token, **creds}
+            if self.config.authenticated:
+                remote.update(user=self.config.user, key=self.config.key, agent=self.config.agent or None)
             resp = flash_one(remote, artifact, sha256_file(artifact), artifact.stat().st_size,
                              time.strftime("job_%Y%m%d_%H%M%S"), chip, baud, encrypt, erase,
                              on_status=self.log, on_line=on_line)

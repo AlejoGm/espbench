@@ -298,14 +298,17 @@ class _Handler(BaseHTTPRequestHandler):
         query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query).items()}
         parts = [urllib.parse.unquote(p) for p in url.path.strip("/").split("/")]
         auth = self.headers.get("Authorization")
+        # Lo que los handlers leen del Request: X-Espbench-Agent (sin client: el host no se usa como usuario)
+        self.req = types.SimpleNamespace(headers={k.lower(): v for k, v in self.headers.items()}, client=None)
         body = None
-        if method in ("POST", "PATCH"):
+        if method in ("POST", "PATCH", "PUT"):
             n = int(self.headers.get("Content-Length") or 0)
             try:
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
             except ValueError:
                 return self._send(422, {"detail": "body JSON inválido"})
         try:
+            self._require_login(parts)
             result = self._route(method, parts, query, body, auth)
         except api.HTTPException as e:
             return self._send(e.status_code, {"detail": e.detail})
@@ -313,7 +316,23 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(404, {"detail": "Not Found"})
         self._send(200, result)
 
+    def _require_login(self, parts) -> None:
+        """Lo que hace el middleware de mode required (api._RequireLogin) en uvicorn."""
+        path = "/" + "/".join(parts)
+        if parts[:1] == ["api"] and path not in api._RequireLogin.OPEN and api._mode_required():
+            api.auth.require_http(self.req, "read")
+
     def _route(self, method, parts, query, body, auth):
+        req = self.req
+        if method == "GET" and parts == ["api", "whoami"]:
+            return _call(api.whoami, authorization=auth, request=req)
+        if parts == ["api", "users"]:
+            if method == "GET":
+                return _call(api.get_users, authorization=auth, request=req)
+            if method == "PUT":
+                return _call(api.put_users, body, authorization=auth, request=req)
+        if method == "POST" and parts == ["api", "ws-ticket"]:
+            return _call(api.ws_ticket, authorization=auth, request=req)
         if method == "GET" and parts == ["api", "devices"]:
             return _call(api.get_devices)
         if method == "GET" and parts == ["api", "version"]:
@@ -325,20 +344,20 @@ class _Handler(BaseHTTPRequestHandler):
         if method == "GET" and parts == ["api", "wifi"]:
             return _call(api.wifi_status)
         if method == "POST" and parts == ["api", "wifi"]:
-            return _call(api.wifi_change, body, authorization=auth)
+            return _call(api.wifi_change, body, authorization=auth, request=req)
         if method == "POST" and parts == ["api", "wifi", "config"]:
-            return _call(api.wifi_config, body, authorization=auth)
+            return _call(api.wifi_config, body, authorization=auth, request=req)
         if method == "PATCH" and parts == ["api", "bench"]:
-            return _call(api.patch_bench, body, authorization=auth)
+            return _call(api.patch_bench, body, authorization=auth, request=req)
         if method == "POST" and parts == ["api", "bench", "location", "refresh"]:
-            return _call(api.refresh_bench_location, authorization=auth)
+            return _call(api.refresh_bench_location, authorization=auth, request=req)
         if method == "PATCH" and len(parts) == 3 and parts[:2] == ["api", "devices"]:
-            return _call(api.patch_device, parts[2], body, authorization=auth)
+            return _call(api.patch_device, parts[2], body, authorization=auth, request=req)
         if parts[:2] == ["api", "properties"] and len(parts) >= 4 and parts[3] == "values":
             if method == "POST" and len(parts) == 4:
-                return _call(api.add_property_value, parts[2], body, authorization=auth)
+                return _call(api.add_property_value, parts[2], body, authorization=auth, request=req)
             if method == "DELETE" and len(parts) == 5:
-                return _call(api.delete_property_value, parts[2], parts[4], authorization=auth)
+                return _call(api.delete_property_value, parts[2], parts[4], authorization=auth, request=req)
         if method == "GET" and len(parts) == 4 and parts[:2] == ["api", "board"]:
             fn = {"log": api.board_log, "events": api.board_events, "test": api.board_test}.get(parts[3])
             if fn is not None:
@@ -351,11 +370,11 @@ class _Handler(BaseHTTPRequestHandler):
                 fn = {"send": api.device_send, "reserve": api.device_reserve, "release": api.device_release,
                       "unlock": api.device_unlock, "test": api.device_test}.get(parts[3])
                 if fn is not None:
-                    return _call(fn, tty, body, authorization=auth)
+                    return _call(fn, tty, body, authorization=auth, request=req)
                 if parts[3] == "devremote-reset":
-                    return _call(api.devremote_reset, tty, authorization=auth)
+                    return _call(api.devremote_reset, tty, authorization=auth, request=req)
             if method == "POST" and len(parts) == 5 and parts[3] == "command":
-                return _call(api.device_command, tty, parts[4], body, authorization=auth)
+                return _call(api.device_command, tty, parts[4], body, authorization=auth, request=req)
         return _NOT_FOUND
 
     def do_GET(self):
@@ -369,6 +388,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._dispatch("DELETE")
+
+    def do_PUT(self):
+        self._dispatch("PUT")
 
 
 _NOT_FOUND = object()

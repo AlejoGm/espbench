@@ -19,6 +19,12 @@ espbench — CLI para agentes (y humanos) sobre client/espbench_lib.py.
     espbench reset <dev> [--bootloader] [--verify[=10s]] [--until X] [--timeout D]
     espbench test <dev> [--build-dir B] [--tags "[ota][modem]"] [--timeout-test 300s] [--junit out.xml]
                         [--no-flash] [--list]
+    espbench whoami
+    espbench users add <usuario> [--role R] | list | push [--bench B] | reset|rm <usuario> | role <u> <rol> | mode M
+
+Identidad: ESPBENCH_USER + ESPBENCH_KEY (o user/key en ~/.config/espbench.json) y, un agente, ESPBENCH_AGENT:
+todo pedido va como `usuario` o `usuario/agente` (spec bench-v3 §4). Sin clave, el par de antes
+(ESPBENCH_USER + ESPBENCH_LOCK_TOKEN).
 
 Comunes: --json, --host, --profile, --bench, --expect-panic. Con --json, un objeto
 JSON por comando en stdout. Exit codes y `error`: docs/specs/agents-cli.md §8.3.
@@ -147,7 +153,7 @@ def _human_kv(r: dict) -> None:
 
 def cmd_benches(cfg: lib.Config, a, out: Out) -> int:
     """Siempre escanea (y refresca la cache del discovery)."""
-    found = lib.Benches(only=None)
+    found = lib.Benches(only=None, config=cfg)
     found.load(fresh=True)
     bs = []
     for b in found.found:
@@ -161,11 +167,117 @@ def cmd_benches(cfg: lib.Config, a, out: Out) -> int:
                 props, exclude = True, bc.excluded()
             except EspbenchError as e:
                 props = False if e.error == "not_found" else None
-        bs.append(lib.bench_summary(b, cfg.lock_user, exclude, props))
+        bs.append(lib.bench_summary(b, cfg.me, exclude, props))
     r = {"ok": True, "benches": bs}
     if not found.found:
         r["message"] = f"no se encontró ningún bench: {found.why_empty()}"
     return out.emit(r, _human_benches)
+
+
+# ---------- usuarios (spec bench-v3 §4.6 y §4.8) ----------
+
+def _auth_targets(cfg: lib.Config, a, out: Out, with_master: bool = False) -> list:
+    """[(nombre, Client)]: el host de --host / ESPBENCH_HOST, o los benches del discovery (--bench: uno); con
+    with_master, también bench-master (ESPBENCH_MASTER), que valida con su copia de users.json."""
+    pinned = cfg.host and cfg.sources.get("host") in ("flag", "env") and not getattr(a, "bench", None)
+    if pinned:
+        targets = [(cfg.host, lib.Client(cfg, log=out.log))]
+    else:
+        found = lib.Benches(only=getattr(a, "bench", None), config=cfg)
+        benches = found.list(fresh=True)
+        if not benches and not (with_master and os.environ.get("ESPBENCH_MASTER")):
+            raise EspbenchError("not_found", f"no se encontró ningún bench. {found.why_empty()}")
+        targets = [(b.name, lib.Client(lib.config_for_bench(cfg, b), log=out.log)) for b in benches]
+    master = os.environ.get("ESPBENCH_MASTER", "").strip().rstrip("/")
+    if with_master and master and not getattr(a, "bench", None) and not pinned:
+        targets.append(("bench-master", lib.Client(dataclasses.replace(cfg, host=master, sources=dict(cfg.sources)),
+                                                   log=out.log)))
+    return targets
+
+
+def _human_whoami(r: dict) -> None:
+    print(f"{r.get('principal') or '(sin usuario)'}")
+    for b in r.get("benches") or []:
+        if b.get("ok"):
+            how = {"user": b.get("role"), "token": "admin (token de la API)"}.get(b.get("auth"), "anónimo")
+            print(f"  {b['bench']:<20} {how:<26} mode {b.get('mode') or '— (sin usuarios)'}")
+        else:
+            print(f"  {b['bench']:<20} {b['error']}: {b.get('message') or ''}")
+
+
+def cmd_whoami(cfg: lib.Config, a, out: Out) -> int:
+    """Quién soy (principal) y, en cada bench, si la clave vale y con qué rol."""
+    rows = []
+    for name, c in _auth_targets(cfg, a, out):
+        try:
+            w = c.whoami()
+            rows.append({"bench": name, "ok": True, "auth": w.get("auth"), "role": w.get("role"),
+                         "principal": w.get("principal"), "mode": w.get("mode")})
+        except EspbenchError as e:
+            rows.append({"bench": name, "ok": False, "error": e.error, "message": e.message})
+    principal = cfg.principal if cfg.authenticated else None
+    r = {"ok": True, "principal": principal, "user": cfg.user or None, "agent": cfg.agent or None,
+         "lock_user": None if cfg.authenticated else (cfg.lock_user or None), "benches": rows}
+    if cfg.user and not cfg.key:
+        r["message"] = "ESPBENCH_USER sin ESPBENCH_KEY: se usa como lock_user (el par de antes)"
+    return out.emit(r, _human_whoami)
+
+
+def _human_users(r: dict) -> None:
+    if r.get("key"):
+        print(f"Clave de {r['user']} (se muestra una sola vez):\n\n    {r['key']}\n")
+        print(f"Después: `espbench users push` (sube {r['file']} a los benches)")
+    doc = r.get("doc")
+    if doc:
+        print(f"{r['file']}: v{doc['version']} · mode {doc['mode']}")
+        for name, u in sorted(doc["users"].items()):
+            print(f"  {name:<20} {u['role']:<10} {u.get('name') or ''}{'  (deshabilitado)' if u.get('disabled') else ''}")
+    for t in r.get("pushed") or []:
+        print(f"  {t['bench']:<20} " + (f"v{t['version']} ok" if t.get("ok") else f"{t['error']}: {t.get('message')}"))
+
+
+def cmd_users(cfg: lib.Config, a, out: Out) -> int:
+    """users.json local del admin (solo hashes) y push a los benches (+ bench-master) por PUT /api/users."""
+    import common
+    path = lib.users_file()
+    doc = lib.load_users_file(path)
+    if a.op == "list":
+        return out.emit({"ok": True, "file": str(path), "doc": common.users_public(doc)}, _human_users)
+    if a.op == "push":
+        if not doc["users"]:
+            raise EspbenchError("bad_request", f"{path} no tiene usuarios: `espbench users add <usuario> --role admin`")
+        pushed = []
+        for name, c in _auth_targets(cfg, a, out, with_master=True):
+            try:
+                try:
+                    res = c.put_users(doc)
+                except EspbenchError as e:
+                    # Bootstrap de un bench sin users.json con api_token: el primer push va con el token
+                    if e.error != "auth" or not c.config.token or not c.config.authenticated:
+                        raise
+                    res = lib.Client(dataclasses.replace(c.config, user="", key=""), log=out.log).put_users(doc)
+                pushed.append({"bench": name, "ok": True, "version": res.get("version")})
+            except EspbenchError as e:
+                pushed.append({"bench": name, "ok": False, "error": e.error, "message": e.message})
+        ok = all(p["ok"] for p in pushed)
+        r = {"ok": ok, "file": str(path), "version": doc["version"], "pushed": pushed}
+        if not ok:
+            r.update(error="push_failed", message="no se pudo subir a todos (ver pushed)")
+        return out.emit(r, _human_users)
+    try:
+        if a.op == "mode":
+            new, key = common.users_change(doc, "mode", a.name, by=cfg.user or None,
+                                           now=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        else:
+            new, key = common.users_change(doc, a.op, a.name, role=a.role, by=cfg.user or None,
+                                           now=time.strftime("%Y-%m-%dT%H:%M:%S%z"), display=a.display)
+    except common.UsersError as e:
+        raise EspbenchError("bad_request", str(e))
+    lib.save_users_file(new, path)
+    r = {"ok": True, "file": str(path), "version": new["version"], "user": a.name}
+    if key:
+        r["key"] = key
+    return out.emit(r, _human_users)
 
 
 def _all_boards(c: lib.Client, a, with_unknown: bool = False):
@@ -233,7 +345,7 @@ def cmd_pick(c: lib.Client, a, out: Out) -> int:
         c.config.require_creds("pick --reserve")
     devs, errors = _all_boards(c, a)
     skipped = []
-    for s in lib.pick_order(devs, where, me=c.config.lock_user, include_mine=a.include_mine):
+    for s in lib.pick_order(devs, where, me=c.config.me, include_mine=a.include_mine):
         r = {"ok": True, "board": s["key"], **s, "reserved": False}
         if not a.reserve:
             return out.emit(r, _human_kv)
@@ -406,7 +518,7 @@ def cmd_wifi(c: lib.Client, a, out: Out) -> int:
         st = _wifi_status(c)
     if a.action is None:
         return out.emit({"ok": True, **st}, _human_wifi)
-    body = {"action": a.action, "for_s": for_s, "user": c.config.lock_user or None, **c.config.creds()}
+    body = {"action": a.action, "for_s": for_s, "user": c.config.me or None, **c.config.creds()}
     r = c.request("POST", "/api/wifi", body=body) or {}
     return out.emit({"ok": True, **r}, _human_wifi)
 
@@ -434,7 +546,7 @@ def cmd_who(c: lib.Client, a, out: Out) -> int:
         raise EspbenchError("not_found", f"no hay placa '{a.dev}' conectada")
     r = {"ok": True, "board": board.label, "tty": board.tty, "lock_user": board.lock_user,
          "lock_expires": board.lock_expires, "reservation": bool(board.lock_expires),
-         "mine": bool(board.lock_user) and board.lock_user == c.config.lock_user}
+         "mine": bool(board.lock_user) and board.lock_user == c.config.me}
     return out.emit(r, _human_kv)
 
 
@@ -578,13 +690,19 @@ def _owner(user: str) -> str:
 
 
 def cmd_mine(c: lib.Client, a, out: Out) -> int:
-    """Lo que tengo yo (ESPBENCH_USER) y mis agentes (<usuario>-<tarea> o <usuario>/<agente>), en todos los benches."""
-    me = c.config.lock_user
+    """Lo que tengo yo (mi principal, o ESPBENCH_USER sin clave) y, con --agents, mis agentes (<usuario>/<agente>;
+    sin usuarios, también la convención <usuario>-<tarea>), en todos los benches."""
+    me = c.config.me
     if not me:
-        raise EspbenchError("bad_request", "mine necesita ESPBENCH_USER (o lock_user en el perfil)")
-    owner = _owner(me) if a.agents else None
+        raise EspbenchError("bad_request", "mine necesita ESPBENCH_USER (y ESPBENCH_KEY, o lock_user en el perfil)")
+    if c.config.authenticated:
+        owner = c.config.user if a.agents else None
+        own = (lambda u: u.split("/", 1)[0])
+    else:
+        owner = _owner(me) if a.agents else None
+        own = _owner
     devs, errors = _all_boards(c, a, with_unknown=False)
-    devs = [d for d in devs if d.get("lock_user") and (d["lock_user"] == me or (owner and _owner(d["lock_user"]) == owner))]
+    devs = [d for d in devs if d.get("lock_user") and (d["lock_user"] == me or (owner and own(d["lock_user"]) == owner))]
     r = {"ok": True, "user": me, "devices": devs}
     if errors:
         r["errors"] = errors
@@ -731,7 +849,7 @@ def cmd_test(c: lib.Client, a, out: Out) -> int:
                          "message": f"ningún test tiene las tags {a.tags}"})
 
     reporter = unity.Reporter(c, board, runner.stale_s(chosen), on_warn=out.log)
-    reporter.start(len(chosen), info.get("project_name"), c.config.lock_user)
+    reporter.start(len(chosen), info.get("project_name"), c.config.me)
     aborted = None
     try:
         results = runner.run(chosen, reporter)
@@ -821,8 +939,18 @@ COMMAND_GROUPS = """comandos por flujo:
   mirar       events, logs (-f para seguir), open
   etiquetar   note, set (propiedades de una placa), props (catálogo del bench)
   reparar     ack, restart-session, wifi
+  usuarios    whoami, users (add, list, push)
 
 `espbench <comando> -h` para el detalle de cada uno."""
+
+
+def _users_args(a) -> None:
+    """`users role <u> <rol>` o `users add <u> --role <rol>`; los que necesitan usuario lo piden acá."""
+    a.role = a.role or getattr(a, "role_opt", None)
+    if a.op not in ("list", "push") and not a.name:
+        raise EspbenchError("bad_request", f"users {a.op} necesita el usuario (mode: optional|required)")
+    if a.op == "role" and not a.role:
+        raise EspbenchError("bad_request", "users role <usuario> <rol>")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -953,6 +1081,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ttl", default="30m", help="vencimiento (default 30m)")
     add("release", cmd_release, "suelta la reserva / el lock")
     add("restart-session", cmd_restart_session, "reiniciar sesión: relanza el proceso de la placa en la Pi")
+
+    add("whoami", cmd_whoami, "quién soy (usuario/agente) y en qué benches vale la clave, con qué rol", dev=False)
+    sp = add("users", cmd_users, "usuarios: users.json local del admin y push a los benches", dev=False)
+    sp.add_argument("op", choices=("add", "list", "push", "reset", "rm", "role", "mode", "disable", "enable"))
+    sp.add_argument("name", nargs="?", help="usuario (mode: optional|required)")
+    sp.add_argument("role", nargs="?", help="con role: user|admin|archiver|scheduler")
+    sp.add_argument("--role", dest="role_opt", help="con add: rol (default user)")
+    sp.add_argument("--name", dest="display", help="con add: nombre para mostrar")
     return p
 
 
@@ -975,15 +1111,17 @@ def main(argv=None) -> int:
     try:
         cfg = lib.Config.load(host=getattr(a, "host", None), profile=getattr(a, "profile", None),
                               device=getattr(a, "dev", None))
-        if a.fn is cmd_benches:
-            return cmd_benches(cfg, a, out)
+        if a.fn in (cmd_benches, cmd_whoami, cmd_users):
+            if a.fn is cmd_users:
+                _users_args(a)
+            return a.fn(cfg, a, out)
         bench = getattr(a, "bench", None)
         if bench is not None:
             if getattr(a, "host", None):
                 raise EspbenchError("bad_request", "--host y --bench no van juntos")
             cfg.host = None
         if cfg.discovery:
-            _discover(cfg, a, out, lib.Benches(only=bench))
+            _discover(cfg, a, out, lib.Benches(only=bench, config=cfg))
         client = lib.Client(cfg, log=out.log)
         return a.fn(client, a, out)
     except EspbenchError as e:

@@ -68,6 +68,7 @@ class Bench:
     legacy: bool = False            # sin `app: espbench`: bench viejo (sin /api/board, reservas, notas)
     id: Optional[str] = None        # MAC de la máquina (/api/version); None en benches viejos
     location: Optional[dict] = None  # dónde está (/api/version: {label, city, country, source...}); None si no tiene
+    users: Optional[dict] = None    # usuarios del bench (/api/version: {mode, version}); None sin users.json
 
     @property
     def key(self) -> str:
@@ -141,9 +142,17 @@ def tailscale_candidates(status: Optional[dict]) -> List[Candidate]:
 
 # ---------- sondeo ----------
 
-def http_get_json(url: str, timeout: float):
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+def http_get_json(url: str, timeout: float, headers: Optional[dict] = None):
+    req = urllib.request.Request(url, headers=dict(headers or {}))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())
+
+
+def authed_get_json(headers: dict) -> Callable:
+    """get_json que manda esos headers (Authorization con usuario: un bench en mode required no da /api/devices
+    sin él). Lo usan el CLI sin host, deploy.py y el BenchCache de bench-master (usuario benchmaster)."""
+    headers = dict(headers or {})
+    return lambda url, timeout: http_get_json(url, timeout, headers)
 
 
 def probe(c: Candidate, timeout: float, get_json: Callable = http_get_json) -> Optional[Bench]:
@@ -165,7 +174,8 @@ def probe(c: Candidate, timeout: float, get_json: Callable = http_get_json) -> O
                  port=c.port, source=c.source, version=info.get("version"), ok=True,
                  auth=info.get("auth") if isinstance(info.get("auth"), bool) else None, legacy=legacy,
                  id=str(info["id"]).lower() if info.get("id") else None,
-                 location=normalize_location(info.get("location")))
+                 location=normalize_location(info.get("location")),
+                 users=info.get("users") if isinstance(info.get("users"), dict) else None)
 
 
 def normalize_location(v) -> Optional[dict]:
@@ -246,7 +256,7 @@ def scan(cfg: Optional[dict] = None, status: Optional[dict] = None,
     return benches
 
 
-_CACHED_FIELDS = ("name", "url", "address", "port", "source", "version", "auth", "legacy", "id", "location")
+_CACHED_FIELDS = ("name", "url", "address", "port", "source", "version", "auth", "legacy", "id", "location", "users")
 
 
 def _load_cache(path: pathlib.Path, ttl_s: float, now: float) -> Optional[List[Bench]]:

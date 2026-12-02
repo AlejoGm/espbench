@@ -832,3 +832,81 @@ def test_help_groups_commands_by_flow(capsys):
         espbench.build_parser().parse_args(["--help"])
     out = capsys.readouterr().out
     assert "comandos por flujo" in out and "reparar     ack, restart-session" in out
+
+
+# ---------- usuarios: whoami, users add/list/push (spec bench-v3 §4.6, §4.8) ----------
+
+def _bench_users(**roles):
+    import common
+    from server import paths
+    doc = common.empty_users_doc()
+    keys = {}
+    for name, role in roles.items():
+        doc, keys[name] = common.users_change(doc, "add", name, role)
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    return keys
+
+
+def test_whoami(cli, monkeypatch):
+    keys = _bench_users(alejo="admin")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.setenv("ESPBENCH_AGENT", "ota")
+    code, r = cli("whoami", user="alejo")
+    assert code == 0 and r["principal"] == "alejo/ota"
+    (b,) = r["benches"]
+    assert b["ok"] and (b["principal"], b["role"], b["mode"]) == ("alejo/ota", "admin", "optional")
+    monkeypatch.setenv("ESPBENCH_KEY", "mal")
+    code, r = cli("whoami", user="alejo")
+    assert code == 0 and r["benches"][0]["error"] == "auth"
+
+
+def test_users_add_list_push(cli, monkeypatch, tmp_path):
+    from server import users
+    monkeypatch.setenv("ESPBENCH_USERS_FILE", str(tmp_path / "users.json"))
+    code, r = cli("users", "add", "alejo", "--role", "admin")
+    assert code == 0 and r["key"] and r["version"] == 1
+    key = r["key"]
+    code, r = cli("users", "add", "facu")
+    assert code == 0
+    assert oct((tmp_path / "users.json").stat().st_mode & 0o777) == "0o600"
+    code, r = cli("users", "list")
+    assert set(r["doc"]["users"]) == {"alejo", "facu"} and key not in json.dumps(r)
+    code, r = cli("users", "add", "Mal")
+    assert (code, r["error"]) == (1, "bad_request")
+    # push: bench sin users.json y sin token → bootstrap con un admin del archivo
+    monkeypatch.setenv("ESPBENCH_KEY", key)
+    code, r = cli("users", "push", user="alejo")
+    assert code == 0 and r["pushed"] == [{"bench": r["pushed"][0]["bench"], "ok": True, "version": 2}]
+    assert set(users.load()["users"]) == {"alejo", "facu"}
+    code, r = cli("users", "push", user="alejo")                   # misma versión: el bench no la pisa
+    assert code == 1 and r["pushed"][0]["error"] == "stale_version"
+    code, r = cli("users", "role", "facu", "archiver", user="alejo")
+    assert code == 0 and cli("users", "push", user="alejo")[0] == 0
+    assert users.load()["users"]["facu"]["role"] == "archiver"
+
+
+def test_users_push_bootstrap_with_api_token(cli, monkeypatch, tmp_path):
+    """Un bench sin users.json y con api_token: el primer push va con el token (el Bearer usuario:clave da 401)."""
+    from server import paths, users
+    paths.api_token_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.api_token_file().write_text("s3cret")
+    monkeypatch.setenv("ESPBENCH_USERS_FILE", str(tmp_path / "users.json"))
+    key = cli("users", "add", "alejo", "--role", "admin")[1]["key"]
+    monkeypatch.setenv("ESPBENCH_KEY", key)
+    monkeypatch.setenv("ESPBENCH_TOKEN", "s3cret")
+    code, r = cli("users", "push", user="alejo")
+    assert code == 0, r
+    assert "alejo" in users.load()["users"]
+
+
+def test_mine_with_user_and_agents(cli, monkeypatch):
+    keys = _bench_users(alejo="user")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.setenv("ESPBENCH_AGENT", "ota")
+    assert cli("reserve", "sim-board", user="alejo")[0] == 0
+    monkeypatch.delenv("ESPBENCH_AGENT")
+    code, r = cli("mine", user="alejo")
+    assert code == 0 and r["devices"] == []
+    code, r = cli("mine", "--agents", user="alejo")
+    assert [d["lock_user"] for d in r["devices"]] == ["alejo/ota"]
