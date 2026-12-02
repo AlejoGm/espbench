@@ -81,3 +81,50 @@ test('wifiConfigCheck: la misma validación que el server', () => {
     assert.match(EB.wifiConfigCheck({...ok, password: 'contraseña-larga'}, false), /entre 8 y 63/);
     assert.match(EB.wifiConfigCheck({...ok, channel: '14'}, false), /Canal/);
 });
+
+// ── Degradar el WiFi de una placa ──────────────────────────────────────────
+
+const DEG = {mac: 'AA:BB:CC:DD:EE:01', board: '13875803451784', delay_ms: 50, jitter_ms: 5, loss_pct: 1.5, rate_kbit: 2000,
+             limit: 0, until: '2026-11-27T18:10:00-03:00', by: 'gus'};
+
+test('wifiRuleText: latencia, pérdida y ancho de banda, y lo que no se pide no aparece', () => {
+    assert.equal(EB.wifiRuleText(DEG), '50 ±5 ms · 1,5 % · 2 Mbit/s');
+    assert.equal(EB.wifiRuleText({delay_ms: 0, jitter_ms: 0, loss_pct: 3, rate_kbit: 0}), '3 %');
+    assert.equal(EB.wifiRuleText({delay_ms: 120, jitter_ms: 0, loss_pct: 0, rate_kbit: 512}), '120 ms · 512 kbit/s');
+});
+
+test('wifiMenuHtml prendida: cada placa tiene Degradar y las degradadas se listan con Quitar', () => {
+    const html = EB.wifiMenuHtml({...ON, degrade: [DEG]});
+    assert.deepEqual([...html.matchAll(/data-degrade="([^"]+)"/g)].map(m => m[1]), ['AA:BB:CC:DD:EE:01', '11:22:33:44:55:66']);
+    assert.match(html, /Degradadas.*13875803451784.*50 ±5 ms · 1,5 % · 2 Mbit\/s · hasta 18:10.*data-undegrade="AA:BB:CC:DD:EE:01"/);
+    assert.doesNotMatch(EB.wifiMenuHtml(ON), /Degradadas|data-undegrade/);              // sin reglas, no hay sección
+    assert.match(EB.wifiMenuHtml({...ON, degrade_warning: 'no coincide'}), /wm-err">no coincide/);
+});
+
+test('wifiMenuHtml apagada: no ofrece degradar (no hay clientes ni qué degradar)', () => {
+    assert.doesNotMatch(EB.wifiMenuHtml(OFF), /data-degrade/);
+    assert.doesNotMatch(EB.wifiMenuHtml(OFF, 8, null, 'degrade', 'AA:BB:CC:DD:EE:01'), /Degradar el WiFi/);
+});
+
+test('wifiDegradeHtml: formulario de la placa, con lo vigente y 30 min por defecto', () => {
+    const html = EB.wifiMenuHtml({...ON, degrade: [DEG]}, 8, null, 'degrade', 'AA:BB:CC:DD:EE:01');
+    assert.match(html, /Degradar el WiFi.*13875803451784 · AA:BB:CC:DD:EE:01/);
+    assert.match(html, /name="delay_ms"[^>]*value="50"/);
+    assert.match(html, /name="loss_pct"[^>]*step="0.1"[^>]*value="1.5"/);
+    assert.match(html, /<option value="30" selected>30 min/);
+    assert.deepEqual([...html.matchAll(/<option value="(\d+)"/g)].map(m => +m[1]), EB.DEGRADE_MINUTES);
+    assert.match(html, /data-apply="1"/);
+    assert.match(html, /data-cancel="1"/);
+    // una placa sin regla arranca en cero
+    assert.match(EB.wifiMenuHtml(ON, 8, null, 'degrade', '11:22:33:44:55:66'), /name="delay_ms"[^>]*value="0"/);
+});
+
+test('wifiDegradeCheck: la misma validación que el server', () => {
+    const ok = {delay_ms: '50', jitter_ms: '0', loss_pct: '1', rate_kbit: '0'};
+    assert.equal(EB.wifiDegradeCheck(ok), null);
+    assert.match(EB.wifiDegradeCheck({...ok, delay_ms: '5001'}), /0 y 5000 ms/);
+    assert.match(EB.wifiDegradeCheck({...ok, loss_pct: '51'}), /0 a 50 %/);
+    assert.match(EB.wifiDegradeCheck({...ok, rate_kbit: '4'}), /desde 8 kbit/);
+    assert.equal(EB.wifiDegradeCheck({...ok, rate_kbit: '8'}), null);
+    assert.match(EB.wifiDegradeCheck({delay_ms: '0', jitter_ms: '', loss_pct: '0', rate_kbit: '0'}), /nada que degradar/);
+});

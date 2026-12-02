@@ -307,6 +307,28 @@ async def wifi_change(body: dict = Body(...), authorization: Optional[str] = Hea
         _fail(e.status, e.error, e.message)
 
 
+@app.post("/api/wifi/degrade")
+async def wifi_degrade(body: dict = Body(...), authorization: Optional[str] = Header(None), request: Request = None):
+    """Degrada el WiFi de una placa del banco por MAC (`action: set`: `mac`, `delay_ms`, `jitter_ms`, `loss_pct`,
+    `rate_kbit`, `limit`, `for_s`; vence solo) o la restaura (`action: clear`, con `mac` o sin ella para todas). 409
+    `wifi_off` con el WiFi apagado, 423 si la placa está reservada por otro (salvo `force`). Evento `wifi` en cada placa."""
+    _require_auth(authorization)
+    lock_user, lock_token = _creds(body, required=False)
+    try:
+        user = board_meta.clean_user(body.get("user")) or lock_user or None
+    except board_meta.MetaError as e:
+        _fail(400, "bad_request", str(e))
+    forced_by = _forced_by(body, request) if _forced(body) else None
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, lambda: benchwifi.degrade(
+            body.get("action"), body.get("mac"), delay_ms=body.get("delay_ms"), jitter_ms=body.get("jitter_ms"),
+            loss_pct=body.get("loss_pct"), rate_kbit=body.get("rate_kbit"), limit=body.get("limit"),
+            for_s=body.get("for_s"), user=user, lock_user=lock_user, lock_token=lock_token,
+            force=_forced(body), forced_by=forced_by, boards=_board_names()))
+    except benchwifi.WifiError as e:
+        _fail(e.status, e.error, e.message)
+
+
 @app.post("/api/wifi/config")
 async def wifi_config(body: dict = Body(...), authorization: Optional[str] = Header(None), request: Request = None):
     """SSID, clave (vacía o ausente = la que ya estaba) y canal de la red del bench (benchwifi.configure). La clave

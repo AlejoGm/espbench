@@ -29,6 +29,8 @@ TAG = "benchwifi"
 HELPER = ["sudo", "-n", "/usr/local/bin/espbench-wifi"]
 DEFAULT_ON_S = 8 * 3600
 MAX_ON_S = 12 * 3600
+DEGRADE_DEFAULT_S = 30 * 60
+DEGRADE_MAX_S = 4 * 3600
 NO_WIFI = "este bench no tiene WiFi (falta wifi.conf: enchufar el dongle y correr 'sudo espbench-wifi setup')"
 
 
@@ -51,6 +53,7 @@ runner: Callable[..., Tuple[int, str, str]] = _run
 SYS_ROOT = "/"          # tests: un /sys y /proc falsos
 _lock = threading.Lock()
 _timer: Optional[threading.Timer] = None
+_degrade_timer: Optional[threading.Timer] = None
 
 
 # ---------- config y estado ----------
@@ -179,6 +182,7 @@ def parse_status(text: str) -> dict:
     return {"available": info.get("available") == "1", "present": info.get("present") == "1",
             "active": info.get("active") == "1", "iface": info.get("iface"), "ssid": info.get("ssid"),
             "channel": int(channel) if channel and channel.isdigit() else None,
+            "degrade_rules": int(info["degrade_rules"]) if info.get("degrade_rules", "").isdigit() else None,
             "stations": stations, "leases": leases}
 
 
@@ -203,10 +207,17 @@ def status(boards: Optional[Dict[str, str]] = None) -> dict:
     clients = [{"mac": c["mac"], "ip": by_mac.get(c["mac"], {}).get("ip"), "signal_dbm": c["signal_dbm"],
                 "connected_s": c["connected_s"], "board": names.get(locks.normalize_mac(c["mac"]))}
                for c in s["stations"]]
-    return {"available": True, "configured": True, "present": s["present"], "on": s["active"],
-            "ssid": s["ssid"] or conf.get("SSID"), "channel": s["channel"],
-            "until": _iso(st.get("until")), "by": st.get("by"), "since": _iso(st.get("since")),
-            "clients": clients, "error": None if s["present"] else "el dongle no está enchufado"}
+    rules = _live_degrade() if s["active"] else {}
+    out = {"available": True, "configured": True, "present": s["present"], "on": s["active"],
+           "ssid": s["ssid"] or conf.get("SSID"), "channel": s["channel"],
+           "until": _iso(st.get("until")), "by": st.get("by"), "since": _iso(st.get("since")),
+           "clients": clients, "error": None if s["present"] else "el dongle no está enchufado",
+           "degrade": [_rule_view(mac, r, names) for mac, r in sorted(rules.items())]}
+    if s["active"] and s["degrade_rules"] is not None and s["degrade_rules"] != 2 * len(rules):
+        # cada regla son dos netem (baja y sube): si no cuadra, lo que se ve no es lo que está aplicado
+        out["degrade_warning"] = (f"el helper tiene {s['degrade_rules']} netem y se esperaban {2 * len(rules)}: "
+                                  "la degradación aplicada no coincide con la pedida")
+    return out
 
 
 # ---------- cambios ----------
@@ -284,6 +295,8 @@ def change(action: str, for_s=None, *, user: Optional[str] = None, lock_user: st
         st = {"on": action == "on", "until": until, "by": user, "since": now}
         _save_state(st)
         _schedule(st)
+        if action == "off":
+            _drop_degrade_state()   # `down` ya quitó los qdiscs
     taglog.info(TAG, f"wifi {action}" + (f" hasta {_iso(until)}" if until else "") + f" ({user or '?'})")
     detail = {"action": action, "until": _iso(until), "user": user}
     if blockers:
@@ -363,6 +376,7 @@ def expire_due(now: Optional[float] = None) -> bool:
             taglog.error(TAG, f"no se pudo apagar el WiFi vencido: {(err or '').strip() or rc}")
             return False
         _save_state({"on": False, "until": None, "by": None, "since": now})
+        _drop_degrade_state()
     taglog.info(TAG, "wifi off: venció")
     _record_all({"action": "off", "reason": "vencida", "until": None, "user": None})
     return True
@@ -381,5 +395,208 @@ def resume(now: Optional[float] = None) -> None:
     rc, out, _ = runner(["status"])
     if rc == 0 and not parse_status(out)["active"]:
         _save_state({"on": False, "until": None, "by": None, "since": now})
+        _drop_degrade_state()
         return
     _schedule(st)
+    expire_degrade_due(now)   # saca lo vencido, re-aplica lo que quede y deja el timer
+
+
+# ---------- degradación (docs/specs/bench-wifi.md, "Degradar") ----------
+# Reglas por MAC en meta/wifi_degrade.json: {mac: {delay_ms, jitter_ms, loss_pct, rate_kbit, limit, until, by, since}}.
+# El helper es declarativo: `degrade` recibe el set completo y reconstruye, así que acá se guarda el estado y el
+# vencimiento, y cada cambio re-aplica todo. Vencen solas (default 30 min, máx 4 h) y apagar el WiFi las quita.
+
+_MAC_RE = re.compile(r"^[0-9a-f]{12}$")
+MAX_DEGRADED = 15
+
+
+def _load_degrade() -> dict:
+    try:
+        d = json.loads(paths.wifi_degrade_file().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_degrade(rules: dict) -> None:
+    path = paths.wifi_degrade_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rules, f)
+        os.chmod(tmp, 0o666)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _live_degrade(now: Optional[float] = None) -> dict:
+    now = time.time() if now is None else now
+    return {m: r for m, r in _load_degrade().items() if r.get("until") is None or r["until"] > now}
+
+
+def _drop_degrade_state() -> None:
+    """El WiFi se apagó: el helper ya quitó los qdiscs; acá se olvida el estado y el timer."""
+    global _degrade_timer
+    if _degrade_timer is not None:
+        _degrade_timer.cancel()
+        _degrade_timer = None
+    if _load_degrade():
+        _save_degrade({})
+
+
+def _rule_view(mac: str, r: dict, names: Dict[str, str]) -> dict:
+    return {"mac": mac.upper(), "board": names.get(locks.normalize_mac(mac)), "delay_ms": r["delay_ms"],
+            "jitter_ms": r["jitter_ms"], "loss_pct": r["loss_pct"], "rate_kbit": r["rate_kbit"],
+            "limit": r.get("limit", 0), "until": _iso(r.get("until")), "by": r.get("by"), "since": _iso(r.get("since"))}
+
+
+def _helper_rules(rules: dict) -> str:
+    return "".join(f"{m} {r['delay_ms']} {r['jitter_ms']} {r['loss_pct']:g} {r['rate_kbit']} {r.get('limit', 0)}\n"
+                   for m, r in sorted(rules.items()))
+
+
+def _apply_degrade(rules: dict) -> None:
+    rc, _, err = runner(["degrade"], input=_helper_rules(rules))
+    if rc != 0:
+        raise WifiError(502, "unexpected", "espbench-wifi degrade falló: "
+                        f"{(err or '').strip().removeprefix('espbench-wifi: ') or rc}")
+
+
+def _schedule_degrade(rules: dict) -> None:
+    global _degrade_timer
+    if _degrade_timer is not None:
+        _degrade_timer.cancel()
+        _degrade_timer = None
+    untils = [r["until"] for r in rules.values() if r.get("until") is not None]
+    if untils:
+        _degrade_timer = threading.Timer(max(0.0, min(untils) - time.time()), expire_degrade_due)
+        _degrade_timer.daemon = True
+        _degrade_timer.start()
+
+
+def _norm_mac(mac) -> str:
+    h = re.sub(r"[^0-9a-fA-F]", "", mac if isinstance(mac, str) else "").lower()
+    if not _MAC_RE.match(h):
+        raise WifiError(400, "bad_request", "mac inválida (aa:bb:cc:dd:ee:ff)")
+    return ":".join(h[i:i + 2] for i in range(0, 12, 2))
+
+
+def _num(v, name: str, lo: float, hi: float, integer: bool = True, default: float = 0):
+    if v in (None, ""):
+        return default
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        raise WifiError(400, "bad_request", f"{name} tiene que ser un número")
+    if integer and x != int(x):
+        raise WifiError(400, "bad_request", f"{name} tiene que ser entero")
+    if not lo <= x <= hi:
+        raise WifiError(400, "bad_request", f"{name} entre {lo:g} y {hi:g}")
+    return int(x) if integer else x
+
+
+def _reserved_for_mac(mac: str, lock_user: str, lock_token: str, now: float) -> List[Tuple[str, "locks.Lock"]]:
+    """La placa con esa MAC, si la tiene reservada otro: degradarla le cambia la red solo a ella."""
+    want = locks.normalize_mac(mac)
+    out = []
+    for tty, state in runstate.list_all().items():
+        if locks.normalize_mac(state.get("mac")) != want:
+            continue
+        lock = locks.read(tty, now)
+        if lock is not None and lock.reservation and not lock.owned_by(lock_user, lock_token):
+            out.append((tty, lock))
+    return out
+
+
+def degrade(action: str, mac=None, *, delay_ms=0, jitter_ms=0, loss_pct=0, rate_kbit=0, limit=0, for_s=None,
+            user: Optional[str] = None, lock_user: str = "", lock_token: str = "", force: bool = False,
+            forced_by: Optional[dict] = None, boards: Optional[Dict[str, str]] = None,
+            now: Optional[float] = None) -> dict:
+    """POST /api/wifi/degrade: `set` degrada el WiFi de UNA placa (por MAC; delay/jitter en ms y pérdida % por
+    sentido, ancho de banda en kbit, vence a los for_s: default 30 min, máx 4 h) | `clear` quita la de una MAC o,
+    sin MAC, todas. Las demás placas no se tocan."""
+    now = time.time() if now is None else now
+    if action not in ("set", "clear"):
+        raise WifiError(400, "bad_request", "action tiene que ser set o clear")
+    if read_conf() is None:
+        if candidates():
+            raise WifiError(409, "not_configured", "la red del bench no está configurada: dashboard → WiFi → Configurar")
+        raise WifiError(409, "unsupported", NO_WIFI)
+    names = boards or {}
+    if action == "clear":
+        target = _norm_mac(mac) if mac not in (None, "") else None
+        with _lock:
+            rules = {} if target is None else _live_degrade(now)   # sin MAC: todas
+            rules.pop(target, None)
+            _apply_degrade(rules)
+            _save_degrade(rules)
+            _schedule_degrade(rules)
+        taglog.info(TAG, f"wifi degrade clear {target or 'todas'} ({user or '?'})")
+        r = status(boards)
+        r["events"] = _record_all({"action": "degrade-off", "mac": target, "user": user})
+        return r
+    mac = _norm_mac(mac)
+    p = {"delay_ms": _num(delay_ms, "delay_ms", 0, 5000), "jitter_ms": _num(jitter_ms, "jitter_ms", 0, 5000),
+         "loss_pct": _num(loss_pct, "loss_pct", 0, 50, integer=False),
+         "rate_kbit": _num(rate_kbit, "rate_kbit", 0, 1000000), "limit": _num(limit, "limit", 0, 100000)}
+    if p["rate_kbit"] and p["rate_kbit"] < 8:
+        raise WifiError(400, "bad_request", "rate_kbit: 0 (sin tope) o desde 8")
+    if not (p["delay_ms"] or p["jitter_ms"] or p["loss_pct"] or p["rate_kbit"]):
+        raise WifiError(400, "bad_request", "no hay nada que degradar: delay, jitter, pérdida o ancho de banda")
+    secs = _num(for_s, "for_s", 1, DEGRADE_MAX_S, default=DEGRADE_DEFAULT_S)
+    rc, out, _ = runner(["status"])
+    if rc != 0 or not parse_status(out)["active"]:
+        raise WifiError(409, "wifi_off", "el WiFi del banco está apagado: no hay nada que degradar")
+    blockers = _reserved_for_mac(mac, lock_user, lock_token, now)
+    if blockers and not force:
+        tty, lock = blockers[0]
+        raise WifiError(423, "locked", f"la placa de {tty} está reservada por '{lock.user}' hasta "
+                                       f"{lock.expires_iso()}: degradarle el WiFi le cambia la red")
+    with _lock:
+        rules = _live_degrade(now)
+        if mac not in rules and len(rules) >= MAX_DEGRADED:
+            raise WifiError(409, "too_many", f"hasta {MAX_DEGRADED} placas degradadas a la vez")
+        rules[mac] = dict(p, until=now + secs, by=user, since=now)
+        _apply_degrade(rules)
+        _save_degrade(rules)
+        _schedule_degrade(rules)
+    taglog.info(TAG, f"wifi degrade {mac} {p} hasta {_iso(now + secs)} ({user or '?'})")
+    detail = dict(p, action="degrade", mac=mac, board=names.get(locks.normalize_mac(mac)),
+                  until=_iso(now + secs), user=user)
+    if blockers:
+        detail.update(forced_by or {"forced": True})
+    r = status(boards)
+    r["events"] = _record_all(detail)
+    return r
+
+
+def expire_degrade_due(now: Optional[float] = None) -> bool:
+    """Saca las reglas vencidas y re-aplica las que quedan (el timer, y `resume` al arrancar el api)."""
+    now = time.time() if now is None else now
+    with _lock:
+        stored = _load_degrade()
+        if not stored:
+            return False
+        live = {m: r for m, r in stored.items() if r.get("until") is None or r["until"] > now + 0.5}
+        expired = len(live) != len(stored)
+        rc, out, _ = runner(["status"])
+        if rc == 0 and not parse_status(out)["active"]:
+            _drop_degrade_state()
+            return expired
+        try:
+            _apply_degrade(live)
+        except WifiError as e:
+            taglog.error(TAG, f"no se pudo re-aplicar la degradación: {e.message}")
+            return False
+        _save_degrade(live)
+        _schedule_degrade(live)
+    if expired:
+        taglog.info(TAG, "wifi degrade: venció")
+        _record_all({"action": "degrade-off", "mac": None, "reason": "vencida", "user": None})
+    return expired

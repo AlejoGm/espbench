@@ -9,6 +9,9 @@
 #                            de wifi.conf, o el único dongle USB que no es la salida del bench.
 #   espbench-wifi up         prende la red (conexión de NM "espbench-wifi")
 #   espbench-wifi down       la apaga
+#   espbench-wifi degrade    degrada el WiFi de placas puntuales (por MAC, sin tocar a las demás): por stdin el
+#                            set COMPLETO de reglas, una por línea, "mac delay_ms jitter_ms loss_pct rate_kbit limit"
+#                            (rate_kbit y limit 0 = sin tope). Reemplaza lo que hubiera: stdin vacío lo quita todo.
 #   espbench-wifi status     key=value, después "--- stations" (iw station dump) y "--- leases" (dnsmasq de NM)
 #
 # Ni el SSID ni la clave van en el repo: quedan solo en el bench. Sin $ESP_BASE/wifi.conf (IFACE, SSID,
@@ -17,7 +20,7 @@
 # wlan0). La conexión es autoconnect=false: al bootear la red está apagada.
 #
 # Solo para tests: ESPBENCH_WIFI_TEST=1 (sin chequeo de root), ESPBENCH_NM_DIR, ESPBENCH_NM_LEASES_DIR,
-# ESPBENCH_SYS_NET.
+# ESPBENCH_SYS_NET, ESPBENCH_IFB.
 set -euo pipefail
 
 ESP_BASE="${ESP_BASE:-/opt/esp}"
@@ -27,6 +30,8 @@ NM_DIR="${ESPBENCH_NM_DIR:-/etc/NetworkManager/system-connections}"
 LEASES_DIR="${ESPBENCH_NM_LEASES_DIR:-/var/lib/NetworkManager}"
 SYS_NET="${ESPBENCH_SYS_NET:-/sys/class/net}"
 KEYFILE="$NM_DIR/$CON.nmconnection"
+IFB="${ESPBENCH_IFB:-ifb0}"
+MAX_DEGRADE=15   # un prio de 16 bandas: la 1 es el tráfico sin degradar
 
 die() { echo "espbench-wifi: $*" >&2; exit 1; }
 
@@ -170,6 +175,80 @@ cmd_configure() {
     echo "ok"
 }
 
+# ---------- degradación ----------
+# Cada regla es una banda de un `prio` con un `netem` colgado, elegida por MAC (flower), no por IP: la IP la
+# da el DHCP y cambia. Baja (AP -> placa): prio en la interfaz del dongle. Sube (placa -> AP): se espeja a un
+# ifb con mirred y el mismo esquema. El tráfico sin regla cae en la banda 1 y no se toca.
+
+clear_degrade() {
+    tc qdisc del dev "$IFACE" root >/dev/null 2>&1 || true
+    tc qdisc del dev "$IFACE" ingress >/dev/null 2>&1 || true
+    tc qdisc del dev "$IFB" root >/dev/null 2>&1 || true
+    ip link set "$IFB" down >/dev/null 2>&1 || true
+}
+
+# tc que, si falla, deja todo limpio: media degradación (una sola dirección, o sin filtro) es peor que ninguna.
+tcx() { tc "$@" || { clear_degrade; die "tc $* falló: se quitó lo parcial"; }; }
+
+degrade_rules() { tc qdisc show dev "$IFACE" 2>/dev/null | grep -c netem || true; }
+
+is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
+check_rule() {   # mac delay jitter loss rate limit
+    [[ "$1" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || die "MAC inválida: '$1'"
+    local v
+    for v in "$2" "$3" "$5" "$6"; do is_uint "$v" || die "valor inválido en la regla de $1: '$v'"; done
+    [[ "$4" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "pérdida inválida en la regla de $1: '$4'"
+    [ "$2" -le 5000 ] && [ "$3" -le 5000 ] || die "delay y jitter hasta 5000 ms"
+    [ "$(echo "$4" | awk '{print ($1 <= 50)}')" = 1 ] || die "pérdida hasta 50 %"
+    { [ "$5" -eq 0 ] || { [ "$5" -ge 8 ] && [ "$5" -le 1000000 ]; }; } || die "ancho de banda: 0 (sin tope) o 8 a 1000000 kbit"
+    [ "$6" -le 100000 ] || die "limit hasta 100000 paquetes"
+}
+
+netem_args() {   # delay jitter loss rate limit
+    local a="delay ${1}ms ${2}ms loss ${3}%"
+    [ "$4" -gt 0 ] && a="$a rate ${4}kbit"
+    [ "$5" -gt 0 ] && a="$a limit $5"
+    echo "$a"
+}
+
+cmd_degrade() {
+    need_root
+    load_conf
+    local line mac delay jitter loss rate limit extra rules=() i band zeros
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "${line// }" ] || continue
+        read -r mac delay jitter loss rate limit extra <<< "$line"
+        [ -n "${limit:-}" ] && [ -z "${extra:-}" ] || die "regla mal formada (mac delay jitter loss rate limit): '$line'"
+        mac="$(echo "$mac" | tr 'A-F' 'a-f')"
+        check_rule "$mac" "$delay" "$jitter" "$loss" "$rate" "$limit"
+        rules+=("$mac $delay $jitter $loss $rate $limit")
+    done
+    [ "${#rules[@]}" -le "$MAX_DEGRADE" ] || die "hasta $MAX_DEGRADE placas degradadas a la vez"
+    clear_degrade
+    if [ "${#rules[@]}" -eq 0 ]; then echo ok; return 0; fi
+    is_active || die "el WiFi está apagado: no hay nada que degradar"
+    modprobe ifb numifbs=1 >/dev/null 2>&1 || true
+    ip link set "$IFB" up || die "no se pudo levantar $IFB (¿falta el módulo ifb?)"
+    zeros="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+    tcx qdisc add dev "$IFACE" root handle 1: prio bands 16 priomap $zeros
+    tcx qdisc add dev "$IFACE" handle ffff: ingress
+    tcx qdisc add dev "$IFB" root handle 1: prio bands 16 priomap $zeros
+    i=0
+    for line in "${rules[@]}"; do
+        read -r mac delay jitter loss rate limit <<< "$line"
+        i=$((i + 1)); band=$((i + 1))
+        # shellcheck disable=SC2046
+        tcx qdisc add dev "$IFACE" parent "1:$band" handle "${band}0:" netem $(netem_args "$delay" "$jitter" "$loss" "$rate" "$limit")
+        tcx filter add dev "$IFACE" parent 1: protocol all prio "$band" flower dst_mac "$mac" classid "1:$band"
+        tcx filter add dev "$IFACE" parent ffff: protocol all prio "$band" flower src_mac "$mac"             action mirred egress redirect dev "$IFB"
+        # shellcheck disable=SC2046
+        tcx qdisc add dev "$IFB" parent "1:$band" handle "${band}0:" netem $(netem_args "$delay" "$jitter" "$loss" "$rate" "$limit")
+        tcx filter add dev "$IFB" parent 1: protocol all prio "$band" flower src_mac "$mac" classid "1:$band"
+    done
+    echo ok
+}
+
 cmd_up() {
     need_root
     load_conf
@@ -182,6 +261,7 @@ cmd_up() {
 cmd_down() {
     need_root
     load_conf
+    clear_degrade
     if is_active; then
         nmcli con down "$CON" >/dev/null 2>&1 || die "no se pudo apagar la red"
     fi
@@ -205,6 +285,7 @@ cmd_status() {
     echo "channel=$CHANNEL"
     echo "present=$present"
     echo "active=$active"
+    echo "degrade_rules=$(degrade_rules)"
     echo "--- stations"
     if [ "$active" = 1 ]; then iw dev "$IFACE" station dump 2>/dev/null || true; fi
     echo "--- leases"
@@ -216,6 +297,7 @@ case "${1:-}" in
     configure) cmd_configure ;;
     up)        cmd_up ;;
     down)      cmd_down ;;
+    degrade)   cmd_degrade ;;
     status)    cmd_status ;;
-    *)         echo "uso: espbench-wifi setup|configure|up|down|status" >&2; exit 2 ;;
+    *)         echo "uso: espbench-wifi setup|configure|up|down|degrade|status" >&2; exit 2 ;;
 esac

@@ -107,7 +107,7 @@
         var menu = document.getElementById('wifi-menu');
         if (!EB.wifiView(wifi)) { menu.classList.add('hidden'); return; }
         // Con el formulario abierto no se re-renderiza: se perdería lo escrito.
-        if (!menu.classList.contains('hidden') && !wifiBusy && wifiMode !== 'config' && wifi.configured !== false)
+        if (!menu.classList.contains('hidden') && !wifiBusy && wifiMode === 'menu' && wifi.configured !== false)
             menu.innerHTML = EB.wifiMenuHtml(wifi, wifiHours);
     }
 
@@ -170,6 +170,38 @@
           .then(function() { wifiBusy = false; renderWifi(); });
     }
 
+    var wifiDegradeMac = null;
+
+    function wifiDegradeSave(menu) {
+        var q = function (n) { return menu.querySelector('[name=' + n + ']').value; };
+        var v = {delay_ms: q('delay_ms'), jitter_ms: q('jitter_ms'), loss_pct: q('loss_pct'), rate_kbit: q('rate_kbit')};
+        var errEl = menu.querySelector('[data-err]');
+        var err = EB.wifiDegradeCheck(v);
+        if (err) { errEl.textContent = err; return; }
+        var body = Object.assign(lockPair(), {action: 'set', mac: wifiDegradeMac, for_s: +q('for_min') * 60,
+            delay_ms: +v.delay_ms || 0, jitter_ms: +v.jitter_ms || 0, loss_pct: +v.loss_pct || 0, rate_kbit: +v.rate_kbit || 0});
+        wifiBusy = true;
+        errEl.textContent = 'Aplicando…';
+        wifiSend(body, 'api/wifi/degrade').then(function(res) {
+            if (!res) { errEl.textContent = ''; return; }
+            if (res[0] >= 400) { errEl.textContent = EB.errorText(res[1], res[0]); return; }
+            wifi = res[1];
+            wifiMode = 'menu';
+            menu.innerHTML = EB.wifiMenuHtml(wifi, wifiHours);
+        }).catch(function() { errEl.textContent = 'Error de conexión'; })
+          .then(function() { wifiBusy = false; renderWifi(); });
+    }
+
+    function wifiUndegrade(mac) {
+        wifiBusy = true;
+        wifiSend(Object.assign(lockPair(), {action: 'clear', mac: mac}), 'api/wifi/degrade').then(function(res) {
+            if (!res) return;
+            if (res[0] >= 400) { alert('No se pudo quitar la degradación: ' + EB.errorText(res[1], res[0])); return; }
+            wifi = res[1];
+        }).catch(function() { alert('No se pudo quitar la degradación: error de conexión'); })
+          .then(function() { wifiBusy = false; renderWifi(); });
+    }
+
     document.getElementById('bench-chips').addEventListener('click', function(e) {
         if (!e.target.closest('#wifi-chip')) return;
         var menu = document.getElementById('wifi-menu');
@@ -189,6 +221,9 @@
         if (!b || wifiBusy) return;
         if (b.dataset.pick) { wifiHours = +b.dataset.pick; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours); return; }
         if (b.dataset.cfg) { wifiMode = 'config'; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours, null, 'config'); return; }
+        if (b.dataset.degrade) { wifiMode = 'degrade'; wifiDegradeMac = b.dataset.degrade; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours, null, 'degrade', wifiDegradeMac); return; }
+        if (b.dataset.apply) { wifiDegradeSave(this); return; }
+        if (b.dataset.undegrade) { wifiUndegrade(b.dataset.undegrade); return; }
         if (b.dataset.cancel) { wifiMode = 'menu'; this.innerHTML = EB.wifiMenuHtml(wifi, wifiHours); return; }
         if (b.dataset.save) { wifiSave(this); return; }
         if (b.dataset.act) wifiAct(b.dataset.act, +(b.dataset.hours || wifiHours));
