@@ -408,7 +408,8 @@ class Archiver:
                     os.fsync(raw.fileno())
             got = h.hexdigest()
             if not expected or got != expected:
-                raise ShaMismatch(f"{rel}: sha256 {got[:12]}… ≠ {expected[:12] or '?'}… (no se guarda ni se ackea)")
+                raise ShaMismatch(f"{rel}: sha256 {got[:12]}… ≠ {expected[:12] or '?'}… "
+                                  "(no se guarda ni se ackea)")
             if mtime:
                 os.utime(tmp, (mtime, mtime))
             os.replace(tmp, dest)
