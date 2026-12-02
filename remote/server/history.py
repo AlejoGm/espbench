@@ -65,21 +65,29 @@ def _read_result(jobdir: pathlib.Path) -> Optional[dict]:
 def list_jobs(tty_name: str, mac: Optional[str], limit: int = 30) -> list:
     """Flasheos del device, el más reciente primero. `ok` es None en jobs
     anteriores a result.json (no se sabe cómo terminaron)."""
-    jobs = []
-    for d in _job_dirs(tty_name, mac):
-        r = _read_result(d) or {}
-        jobs.append({
-            "job_id": d.name,
-            "ts": job_timestamp(d.name) or r.get("requested_at"),
-            "finished_at": r.get("finished_at"),
-            "ok": r.get("ok"),
-            "status": r.get("status"),
-            "user": r.get("user"),
-            "error": r.get("error"),
-            "message": r.get("message") or r.get("error_hint"),
-            "missing_app": r.get("missing_app"),
-            "has_log": (d / "job.log").exists(),
-        })
+    return sort_jobs([job_entry(d) for d in _job_dirs(tty_name, mac)], limit)
+
+
+def job_entry(d: pathlib.Path, job_id: Optional[str] = None) -> dict:
+    """Un flasheo del historial, desde su directorio (job.log, result.json). `job_id`: si el directorio se llama
+    distinto (el archivo de bench-master le pone el bench adelante)."""
+    job_id = job_id or d.name
+    r = _read_result(d) or {}
+    return {
+        "job_id": job_id,
+        "ts": job_timestamp(job_id) or r.get("requested_at"),
+        "finished_at": r.get("finished_at"),
+        "ok": r.get("ok"),
+        "status": r.get("status"),
+        "user": r.get("user"),
+        "error": r.get("error"),
+        "message": r.get("message") or r.get("error_hint"),
+        "missing_app": r.get("missing_app"),
+        "has_log": (d / "job.log").exists(),
+    }
+
+
+def sort_jobs(jobs: list, limit: int = 30) -> list:
     jobs.sort(key=lambda j: j["ts"] or "", reverse=True)
     return jobs[:limit]
 
@@ -114,12 +122,19 @@ def list_sessions(tty_name: str, mac: Optional[str]) -> list:
         if not SESSION_RE.fullmatch(p.name):
             continue
         st = p.stat()
-        ident = events.read_log_id(p)
-        out.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime,
-                    "current": p.name == "output.log",
-                    "session": ident[0] if ident else None, "segment": ident[1] if ident else 0})
-    # La actual primero; después por sesión (el id empieza con la hora de inicio) y segmento, del más nuevo al más
-    # viejo. Sin header (logs viejos), por el nombre, que lleva la hora de la rotación.
+        out.append(session_entry(p.name, st.st_size, st.st_mtime, events.read_log_id(p)))
+    return sort_sessions(out)
+
+
+def session_entry(name: str, size: int, mtime: float, ident) -> dict:
+    """Una sesión del historial. `ident`: (sesión, segmento) de su header, o None."""
+    return {"name": name, "size": size, "mtime": mtime, "current": name == "output.log",
+            "session": ident[0] if ident else None, "segment": ident[1] if ident else 0}
+
+
+def sort_sessions(out: list) -> list:
+    """La actual primero; después por sesión (el id empieza con la hora de inicio) y segmento, del más nuevo al más
+    viejo. Sin header (logs viejos), por el nombre, que lleva la hora de la rotación."""
     out.sort(key=lambda s: (s["current"], s["session"] or s["name"][len("output_"):], s["segment"], s["name"]),
              reverse=True)
     return out
@@ -155,6 +170,11 @@ def _tail(path: pathlib.Path, limit: Optional[int] = None) -> Optional[str]:
             return f.read().decode("utf-8", errors="replace")
     except OSError:
         return None
+
+
+def read_tail(path: pathlib.Path) -> Optional[str]:
+    """Lo que se devuelve de un log (la cola, hasta MAX_READ). Lo usa también el archivo de bench-master."""
+    return _tail(path)
 
 
 def read_session(tty_name: str, mac: Optional[str], name: str) -> Optional[str]:
