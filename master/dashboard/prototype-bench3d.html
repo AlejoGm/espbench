@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<!--
+  PROTOTIPO DESCARTABLE — no es producción. Rama prototype/bench-3d (spec bench-v3, D14 + modo TV).
+  Pregunta: ¿cómo se ve un bench en 3D en el master / modo TV, con estado en tiempo real?
+  Tres variantes en esta misma página, ?variant=A|B|C (flechas ← → o la barra de abajo):
+    A · Banco: la mesa con el hub USB y las placas enchufadas (un bench, vista isométrica).
+    B · Rack: cada placa es un cajón de un rack, con su actividad en el frente (un bench, vista TV).
+    C · Constelación: todos los benches orbitando al master; los eventos viajan como pulsos.
+  Datos simulados en vivo (sin backend). Abrirlo directo en el navegador o servido por bench-master en
+  /prototype-bench3d.html.
+-->
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PROTOTIPO · bench 3D</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+<style>
+    :root { --page: #0F1122; --card: #181B30; --row: #20243C; --line: #2A2F4A; --ink: #EEF0FA; --ink2: #A3A8C3; --ink3: #6E7493;
+            --ok: #1FB57A; --bad: #E5484D; --flash: #7B6CF6; --test: #3CC3D8; --warn: #E39A2D; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; overflow: hidden; background: var(--page); color: var(--ink); font: 14px/1.45 Manrope, system-ui, sans-serif; }
+    #stage { position: fixed; inset: 0; }
+    #stage canvas { display: block; }
+    .hud { position: fixed; z-index: 5; pointer-events: none; }
+    .tl { top: 16px; left: 18px; }
+    .tl .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; background: var(--warn); color: #3a2300; font-weight: 800; font-size: 11px; letter-spacing: .04em; }
+    .tl h1 { font-size: 20px; font-weight: 800; margin-top: 6px; }
+    .tl .sub { color: var(--ink2); font-size: 12.5px; }
+    .panel { position: fixed; z-index: 5; top: 16px; right: 16px; width: 300px; max-height: calc(100vh - 100px); overflow: auto;
+             background: rgba(24,27,48,.86); backdrop-filter: blur(6px); border: 1px solid var(--line); border-radius: 16px; padding: 14px; }
+    .panel h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink3); margin: 4px 0 8px; }
+    .feed { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+    .ev { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; animation: in .4s ease-out; }
+    .ev .dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; flex: none; }
+    .ev .when { color: var(--ink3); font-family: 'JetBrains Mono', monospace; font-size: 11px; margin-left: auto; flex: none; }
+    @keyframes in { from { opacity: 0; transform: translateX(10px); } }
+    pre.sel { font: 11.5px/1.5 'JetBrains Mono', monospace; color: var(--ink2); white-space: pre-wrap; }
+    .open { display: inline-block; margin-top: 8px; font-size: 12px; color: var(--flash); }
+    .legend { position: fixed; z-index: 5; left: 18px; bottom: 18px; display: flex; gap: 12px; color: var(--ink2); font-size: 12px; pointer-events: none; }
+    .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+    .switcher { position: fixed; z-index: 10; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px;
+                background: #fff; color: #111; border-radius: 999px; padding: 6px; box-shadow: 0 6px 24px rgba(0,0,0,.4); font-weight: 700; font-size: 13px; }
+    .switcher button { width: 32px; height: 32px; border-radius: 50%; border: none; background: #111; color: #fff; cursor: pointer; font-size: 16px; }
+    .switcher span { padding: 0 8px; white-space: nowrap; }
+    /* Etiquetas 3D (CSS2D) */
+    .lbl { font-size: 12px; font-weight: 700; color: var(--ink); text-align: center; white-space: nowrap; pointer-events: none;
+           text-shadow: 0 1px 6px rgba(0,0,0,.8); }
+    .lbl small { display: block; font-weight: 600; font-size: 10.5px; color: var(--ink2); }
+    .pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; margin-top: 2px; }
+    .own { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px 3px 3px; border-radius: 999px; background: rgba(15,17,34,.85);
+           border: 1px solid var(--line); font-size: 11px; font-weight: 700; pointer-events: none; white-space: nowrap; }
+    .uav { position: relative; display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 12px; }
+    .uav .bot { position: absolute; right: -5px; bottom: -4px; font-size: 9px; background: var(--card); color: var(--ink2); border-radius: 50%; padding: 1px; }
+    .bench-lbl { font-size: 14px; font-weight: 800; text-align: center; text-shadow: 0 1px 8px rgba(0,0,0,.9); pointer-events: none; }
+    .bench-lbl small { display: block; color: var(--ink2); font-weight: 600; font-size: 11px; }
+    @media (max-width: 760px) { .panel { top: auto; bottom: 70px; left: 12px; right: 12px; width: auto; max-height: 34vh; } .legend { display: none; } }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="stage"></div>
+<div class="hud tl"><span class="tag">PROTOTIPO</span><h1 id="vname"></h1><div class="sub" id="vsub"></div></div>
+<aside class="panel">
+    <h3>En vivo</h3>
+    <div class="feed" id="feed"></div>
+    <h3>Placa</h3>
+    <pre class="sel" id="sel">Click en una placa.</pre>
+</aside>
+<div class="legend"><span><i style="background:var(--ok)"></i>En línea (LED = log)</span><span><i style="background:var(--bad)"></i>Panic</span>
+    <span><i style="background:var(--flash)"></i>Flasheando</span><span><i style="background:var(--test)"></i>Tests</span><span><i style="background:#4A5072"></i>Caída</span></div>
+<div class="switcher"><button id="prev" aria-label="Variante anterior">←</button><span id="vlabel"></span><button id="next" aria-label="Variante siguiente">→</button></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+// ══ Simulación (en memoria; nada se guarda) ══════════════════════════════
+const ICONS = ['cat','dog','fish','butterfly','pig','deer','spider','bug','ghost','alien','rocket','planet','flame','cactus',
+               'mushroom','feather','snowflake','anchor','crown','cherry','pizza','coffee'];
+const AV_COLORS = ['#FF8A5B','#3BC9DB','#B197FC','#69DB7C','#F783AC','#74C0FC','#FFD43B','#9775FA'];
+function fnv(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; }
+// Mismo muñequito que EB.userAvatar (F0): dueño antes de "/" o "-", agente el resto.
+function avatarHtml(name) {
+    let i = name.indexOf('/'); if (i < 0) i = name.indexOf('-');
+    const owner = (i > 0 ? name.slice(0, i) : name).toLowerCase(), h = fnv(owner), c = AV_COLORS[Math.floor(h / ICONS.length) % 8];
+    return `<span class="uav" style="color:${c};background:${c}26"><i class="ti ti-${ICONS[h % ICONS.length]}"></i>${i > 0 ? '<i class="ti ti-robot bot"></i>' : ''}</span>`;
+}
+
+const STATE = { ok: {c: 0x1FB57A, t: 'En línea'}, panic: {c: 0xE5484D, t: 'Panic'}, flash: {c: 0x7B6CF6, t: 'Flasheando'},
+                test: {c: 0x3CC3D8, t: 'Testeando'}, off: {c: 0x4A5072, t: 'Caída'} };
+const hex = (n) => '#' + n.toString(16).padStart(6, '0');
+const USERS = ['alejo', 'facu', 'nachito', 'gus', 'alejo/ota-pr123', 'facu/ci-nightly', 'gus/wifi-degrade'];
+const NAMES = ['medidor-s3', 'lte-02', 'cooler-a', 'nvc3-01', 'modem-bg95', 'c3-wifi', 'nvh1-07', 'ota-lab', 'sigma-2', 'pilot-4',
+               'visi-11', 'lte-05', 'nvc2-3', 's3-cam', 'wifi-b', 'nvc3-09', 'test-rig', 'heladera-x', 'gw-01'];
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+let nameI = 0;
+const benches = [{name: 'sensibox', loc: 'Rosario', n: 8}, {name: 'bench-chile', loc: 'Santiago', n: 6}, {name: 'sensipi02', loc: 'Rosario', n: 5}]
+    .map((b) => Object.assign(b, {boards: []}));
+benches.forEach((b) => {
+    for (let i = 0; i < b.n; i++) b.boards.push({bench: b.name, tty: 'ttyUSB' + i, name: NAMES[nameI++ % NAMES.length], slot: i,
+        chip: pick(['esp32', 'esp32-s3', 'esp32-c3']), conn: pick(['wifi', 'lte', 'wifi+lte']), fw: '1.' + (3 + i % 3) + '.' + i,
+        state: 'ok', owner: Math.random() < .35 ? pick(USERS) : null, rate: Math.random() * 6, flash: 0, until: 0, phase: Math.random()});
+});
+benches[0].boards[3].state = 'off';
+benches[1].boards[2].state = 'panic'; benches[1].boards[2].until = Date.now() + 9000;
+const all = () => benches.flatMap((b) => b.boards);
+const listeners = [];
+function emit(kind, b, text) {
+    const ev = {kind, b, text, t: new Date()};
+    listeners.forEach((f) => f(ev));
+    const el = document.createElement('div');
+    el.className = 'ev';
+    const col = {panic: STATE.panic.c, flash: STATE.flash.c, test: STATE.test.c, ok: STATE.ok.c, reserve: 0xE39A2D, release: 0x6E7493}[kind] || 0x6E7493;
+    el.innerHTML = `<span class="dot" style="background:${hex(col)}"></span><span>${text}</span><span class="when">${ev.t.toTimeString().slice(0, 8)}</span>`;
+    const feed = document.getElementById('feed');
+    feed.prepend(el);
+    while (feed.children.length > 9) feed.lastChild.remove();
+}
+function simTick() {
+    const now = Date.now();
+    all().forEach((b) => {
+        if (b.state === 'panic' && now > b.until) { b.state = 'ok'; emit('ok', b, `<b>${b.name}</b> arrancó de nuevo`); }
+        if (b.state === 'test' && now > b.until) { b.state = 'ok'; emit('ok', b, `<b>${b.name}</b>: 16/16 tests pasaron`); }
+        if (b.state === 'flash') { b.flash += 0.18 + Math.random() * .08; if (b.flash >= 1) { b.state = 'ok'; b.flash = 0; emit('ok', b, `<b>${b.name}</b>: flash OK, ${b.fw}`); } }
+        b.rate = Math.max(0, Math.min(14, b.rate + (Math.random() - .5) * 2.5));
+    });
+    const live = all().filter((b) => b.state === 'ok');
+    const r = Math.random();
+    if (!live.length) return;
+    const b = pick(live);
+    if (r < .10) { b.state = 'panic'; b.until = now + 7000; emit('panic', b, `<b>Panic</b> en ${b.name} <span style="color:#6E7493">(${b.bench})</span>`); }
+    else if (r < .20) { b.owner = b.owner || pick(USERS); b.state = 'flash'; b.flash = 0; b.fw = '1.' + (4 + Math.floor(Math.random() * 3)) + '.0';
+                        emit('flash', b, `${avatarHtml(b.owner)} <b>${b.owner}</b> flashea ${b.name}`); }
+    else if (r < .27) { b.state = 'test'; b.until = now + 8000; emit('test', b, `<b>${b.name}</b>: corriendo tests`); }
+    else if (r < .34 && !b.owner) { b.owner = pick(USERS); emit('reserve', b, `${avatarHtml(b.owner)} <b>${b.owner}</b> reservó ${b.name}`); }
+    else if (r < .40 && b.owner) { emit('release', b, `${avatarHtml(b.owner)} ${b.owner} liberó ${b.name}`); b.owner = null; }
+}
+setInterval(simTick, 1000);
+
+// ══ Escena común ══════════════════════════════════════════════════════════
+const VARIANTS = {A: 'Banco', B: 'Rack', C: 'Constelación'};
+const SUBS = {A: 'sensibox · la mesa con el hub USB y sus placas', B: 'sensibox · cada placa es un cajón con su actividad al frente',
+              C: 'Todos los benches orbitando al master · los eventos viajan como pulsos'};
+const keys = Object.keys(VARIANTS);
+let variant = new URLSearchParams(location.search).get('variant') || 'A';
+if (!VARIANTS[variant]) variant = 'A';
+document.getElementById('vname').textContent = variant + ' · ' + VARIANTS[variant];
+document.getElementById('vsub').textContent = SUBS[variant];
+document.getElementById('vlabel').textContent = variant + ' (' + VARIANTS[variant] + ')';
+function go(d) {
+    const i = (keys.indexOf(variant) + d + keys.length) % keys.length;
+    const u = new URL(location.href); u.searchParams.set('variant', keys[i]); location.replace(u.href);
+}
+document.getElementById('prev').onclick = () => go(-1);
+document.getElementById('next').onclick = () => go(1);
+addEventListener('keydown', (e) => { if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1); });
+
+const stage = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+stage.appendChild(renderer.domElement);
+const labels = new CSS2DRenderer();
+labels.setSize(innerWidth, innerHeight);
+Object.assign(labels.domElement.style, {position: 'absolute', top: '0', pointerEvents: 'none'});
+stage.appendChild(labels.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0F1122);
+scene.fog = new THREE.Fog(0x0F1122, 30, 70);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 200);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+controls.autoRotate = !reduced;
+controls.autoRotateSpeed = 0.35;
+controls.addEventListener('start', () => { controls.autoRotate = false; });
+scene.add(new THREE.HemisphereLight(0x8890c0, 0x0b0c18, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+sun.position.set(6, 12, 8); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, {left: -14, right: 14, top: 14, bottom: -14});
+scene.add(sun);
+addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight); labels.setSize(innerWidth, innerHeight);
+});
+
+const mat = (color, o = {}) => new THREE.MeshStandardMaterial(Object.assign({color, roughness: .55, metalness: .2}, o));
+function label(html, cls = 'lbl') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; return new CSS2DObject(d); }
+function setHtml(obj, html) { if (obj._h !== html) { obj.element.innerHTML = html; obj._h = html; } }
+const stateLbl = (b) => `${b.name}<br><span class="pill" style="background:${hex(STATE[b.state].c)}33;color:${hex(STATE[b.state].c)}">${STATE[b.state].t}${b.state === 'flash' ? ' ' + Math.round(b.flash * 100) + '%' : ''}</span>`;
+const ownerLbl = (b) => b.owner ? `<span class="own">${avatarHtml(b.owner)}${b.owner}</span>` : '';
+// LED: verde que parpadea con el log, rojo latiendo con panic, violeta fijo flasheando, turquesa en tests, apagado caída.
+function ledColor(b, t, dt) {
+    b.phase += dt * (0.6 + b.rate);
+    if (b.state === 'panic') return [STATE.panic.c, 0.6 + 0.4 * Math.sin(t * 9)];
+    if (b.state === 'flash') return [STATE.flash.c, 0.8 + 0.2 * Math.sin(t * 4)];
+    if (b.state === 'test') return [STATE.test.c, (b.phase % 1) < .5 ? 1 : .2];
+    if (b.state === 'off') return [STATE.off.c, 0.05];
+    return [STATE.ok.c, (b.phase % 1) < .25 ? 1.4 : 0.15];
+}
+
+// Click → detalle de la placa (y a dónde llevaría: el monitor dentro del master, D14)
+const pickables = [];
+const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+let selected = null;
+renderer.domElement.addEventListener('pointerdown', (e) => {
+    mouse.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+    ray.setFromCamera(mouse, camera);
+    const hit = ray.intersectObjects(pickables, false)[0];
+    if (hit) { selected = hit.object.userData.board; showSel(); }
+});
+function showSel() {
+    const b = selected;
+    if (!b) return;
+    const view = {bench: b.bench, tty: b.tty, nombre: b.name, estado: b.state, chip: b.chip, conectividad: b.conn, fw: b.fw,
+                  reserva: b.owner, 'log (líneas/s)': +b.rate.toFixed(1), flash: b.state === 'flash' ? Math.round(b.flash * 100) + '%' : undefined};
+    document.getElementById('sel').innerHTML = JSON.stringify(view, null, 2).replace(/</g, '&lt;') +
+        `\n<span class="open">→ abriría /benches/${b.bench}/${b.tty} (el monitor, D14)</span>`;
+}
+setInterval(showSel, 1000);
+
+// ══ A · Banco ═════════════════════════════════════════════════════════════
+function variantA() {
+    const bench = benches[0], n = bench.boards.length, gap = 1.6;
+    camera.position.set(0, 9, 12); controls.target.set(0, 0, -0.5);
+    const table = new THREE.Mesh(new THREE.BoxGeometry(n * gap + 3, 0.4, 8), mat(0x262a44, {roughness: .8}));
+    table.position.y = -0.2; table.receiveShadow = true; scene.add(table);
+    const hub = new THREE.Mesh(new THREE.BoxGeometry(n * gap + 0.5, 0.5, 0.9), mat(0x30355a, {metalness: .5}));
+    hub.position.set(0, 0.25, -3); hub.castShadow = true; scene.add(hub);
+    const hubLbl = label(`<div class="bench-lbl">${bench.name}<small>${bench.loc} · hub USB</small></div>`, '');
+    hubLbl.position.set(0, 1.1, -3.2); scene.add(hubLbl);
+    const items = bench.boards.map((b, i) => {
+        const x = (i - (n - 1) / 2) * gap, g = new THREE.Group();
+        g.position.set(x, 0, 0.6); scene.add(g);
+        const pcb = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.08, 1.9), mat(0x163d5e, {roughness: .4}));
+        pcb.position.y = 0.04; pcb.castShadow = true; pcb.userData.board = b; g.add(pcb); pickables.push(pcb);
+        const can = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.13, 0.9), mat(0xb8c2cf, {metalness: .85, roughness: .25}));
+        can.position.set(0, 0.15, -0.25); can.castShadow = true; can.userData.board = b; g.add(can); pickables.push(can);
+        const ant = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.02, 0.3), mat(0x0d2236));
+        ant.position.set(0, 0.1, -0.85); g.add(ant);
+        const led = new THREE.Mesh(new THREE.SphereGeometry(0.07, 16, 16), new THREE.MeshStandardMaterial({color: 0x111111, emissive: 0x1FB57A}));
+        led.position.set(0.35, 0.12, 0.75); g.add(led);
+        const glow = new THREE.PointLight(0xE5484D, 0, 3); glow.position.set(0, 0.8, 0); g.add(glow);
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(1, 0.03, 0.08), new THREE.MeshStandardMaterial({color: 0x7B6CF6, emissive: 0x7B6CF6}));
+        bar.position.set(0, 0.1, 1.05); bar.visible = false; g.add(bar);
+        // cable USB hasta su puerto del hub
+        const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(x, 0.1, -0.35), new THREE.Vector3(x, 0.45, -1.6), new THREE.Vector3(x, 0.3, -2.55)]);
+        const cable = new THREE.Mesh(new THREE.TubeGeometry(curve, 20, 0.045, 8), mat(0x15172a, {roughness: .9}));
+        scene.add(cable);
+        const port = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.18, 0.1), mat(0x0b0c18)); port.position.set(x, 0.3, -2.53); scene.add(port);
+        const name = label(''); name.position.set(0, 0.3, 1.45); g.add(name);
+        const own = label('', ''); own.position.set(0, 1.2, -0.2); g.add(own);
+        return {b, g, pcb, led, glow, bar, name, own};
+    });
+    return (t, dt) => items.forEach((it) => {
+        const [c, k] = ledColor(it.b, t, dt);
+        it.led.material.emissive.setHex(c); it.led.material.emissiveIntensity = k;
+        const panic = it.b.state === 'panic';
+        it.pcb.material.emissive.setHex(panic ? 0xE5484D : it.b === selected ? 0x2a3a70 : 0x000000);
+        it.pcb.material.emissiveIntensity = panic ? 0.35 + 0.35 * Math.sin(t * 9) : 0.6;
+        it.glow.intensity = panic ? 4 + 3 * Math.sin(t * 9) : it.b.state === 'flash' ? 2 : 0;
+        it.glow.color.setHex(panic ? 0xE5484D : 0x7B6CF6);
+        it.bar.visible = it.b.state === 'flash'; it.bar.scale.x = Math.max(0.02, it.b.flash); it.bar.position.x = (it.b.flash - 1) / 2;
+        it.g.position.y = it.b.state === 'off' ? -0.05 : 0;
+        setHtml(it.name, stateLbl(it.b)); setHtml(it.own, ownerLbl(it.b));
+    });
+}
+
+// ══ B · Rack ══════════════════════════════════════════════════════════════
+function variantB() {
+    const bench = benches[0], n = bench.boards.length, h = 0.62, top = (n - 1) * h / 2;
+    camera.position.set(4.5, 1.5, 9); controls.target.set(0, 0, 0);
+    controls.autoRotate = false;
+    [-2.75, 2.75].forEach((x) => {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.25, n * h + 1, 2.6), mat(0x30355a, {metalness: .6})); post.position.set(x, 0, -0.9); scene.add(post);
+    });
+    const back = new THREE.Mesh(new THREE.BoxGeometry(5.6, n * h + 1, 0.1), mat(0x15172a)); back.position.set(0, 0, -2.2); scene.add(back);
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(14, 0.2, 10), mat(0x181b30, {roughness: .9})); floor.position.y = -top - 0.9; floor.receiveShadow = true; scene.add(floor);
+    const title = label(`<div class="bench-lbl">${bench.name}<small>${bench.loc} · ${n} placas</small></div>`, ''); title.position.set(0, top + 0.95, 0); scene.add(title);
+    const items = bench.boards.map((b, i) => {
+        const g = new THREE.Group(); g.position.set(0, top - i * h, 0); scene.add(g);
+        const body = new THREE.Mesh(new THREE.BoxGeometry(5.1, h * 0.8, 2.2), mat(0x20243c)); body.position.z = -1; body.castShadow = true; g.add(body);
+        const front = new THREE.Mesh(new THREE.BoxGeometry(5.3, h * 0.86, 0.12), mat(0x262a44, {metalness: .4}));
+        front.position.z = 0.12; front.userData.board = b; g.add(front); pickables.push(front);
+        const led = new THREE.Mesh(new THREE.SphereGeometry(0.07, 16, 16), new THREE.MeshStandardMaterial({color: 0x111111, emissive: 0x1FB57A}));
+        led.position.set(-2.35, 0, 0.22); g.add(led);
+        // ecualizador: actividad del log al frente
+        const eq = Array.from({length: 16}, (_, k) => {
+            const m = new THREE.Mesh(new THREE.BoxGeometry(0.09, 1, 0.04), new THREE.MeshStandardMaterial({color: 0x1FB57A, emissive: 0x1FB57A, emissiveIntensity: .7}));
+            m.position.set(-0.6 + k * 0.13, 0, 0.2); g.add(m); return m;
+        });
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(5.1, 0.05, 0.03), new THREE.MeshStandardMaterial({color: 0x7B6CF6, emissive: 0x7B6CF6}));
+        bar.position.set(0, -h * 0.36, 0.2); bar.visible = false; g.add(bar);
+        const name = label(''); name.position.set(-1.35, 0, 0.3); g.add(name);
+        const own = label('', ''); own.position.set(2.2, 0, 0.3); g.add(own);
+        return {b, g, front, led, eq, bar, name, own};
+    });
+    return (t, dt) => items.forEach((it) => {
+        const b = it.b, [c, k] = ledColor(b, t, dt);
+        it.led.material.emissive.setHex(c); it.led.material.emissiveIntensity = k;
+        const panic = b.state === 'panic';
+        // un panic saca el cajón para afuera; vuelve solo
+        it.g.position.z += ((panic ? 0.7 : 0) - it.g.position.z) * Math.min(1, dt * 6);
+        it.front.material.emissive.setHex(panic ? 0xE5484D : b === selected ? 0x2a3a70 : 0);
+        it.front.material.emissiveIntensity = panic ? 0.3 + 0.3 * Math.sin(t * 9) : 0.7;
+        it.eq.forEach((m, k2) => {
+            const live = b.state === 'ok' || b.state === 'test';
+            const v = live ? 0.08 + Math.abs(Math.sin(t * (2 + b.rate * 0.6) + k2 * 0.7 + b.slot)) * Math.min(1, b.rate / 8) * 0.38 : 0.03;
+            m.scale.y = v; m.material.emissive.setHex(b.state === 'test' ? 0x3CC3D8 : panic ? 0xE5484D : 0x1FB57A);
+        });
+        it.bar.visible = b.state === 'flash'; it.bar.scale.x = Math.max(0.02, b.flash); it.bar.position.x = (b.flash - 1) * 2.55;
+        setHtml(it.name, `<span style="text-align:left;display:block">${stateLbl(b)}</span>`); setHtml(it.own, ownerLbl(b));
+    });
+}
+
+// ══ C · Constelación ══════════════════════════════════════════════════════
+function variantC() {
+    camera.position.set(0, 11, 16); controls.target.set(0, 0, 0);
+    const master = new THREE.Mesh(new THREE.IcosahedronGeometry(0.9, 1), mat(0xFF8A1F, {emissive: 0xFF8A1F, emissiveIntensity: .5, flatShading: true}));
+    scene.add(master);
+    const ml = label('<div class="bench-lbl">bench-master<small>sensibox</small></div>', ''); ml.position.set(0, 1.6, 0); scene.add(ml);
+    const grid = new THREE.PolarGridHelper(10, 12, 6, 64, 0x2A2F4A, 0x20243C); grid.position.y = -1.2; scene.add(grid);
+    const pulses = [];
+    const cores = benches.map((bench, j) => {
+        const a = j / benches.length * Math.PI * 2 + 0.4, pos = new THREE.Vector3(Math.cos(a) * 7, 0, Math.sin(a) * 7);
+        const core = new THREE.Mesh(new THREE.SphereGeometry(0.55, 32, 32), mat(0x1FB57A, {emissive: 0x1FB57A, emissiveIntensity: .6}));
+        core.position.copy(pos); scene.add(core);
+        const lb = label(`<div class="bench-lbl">${bench.name}<small>${bench.loc} · ${bench.boards.length} placas</small></div>`, '');
+        lb.position.copy(pos).add(new THREE.Vector3(0, 1.1, 0)); scene.add(lb);
+        const spoke = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), pos]),
+                                     new THREE.LineBasicMaterial({color: 0x363C5C})); scene.add(spoke);
+        const boards = bench.boards.map((b, i) => {
+            const m = new THREE.Mesh(new THREE.SphereGeometry(0.2, 20, 20), new THREE.MeshStandardMaterial({color: 0x222, emissive: 0x1FB57A}));
+            m.userData.board = b; scene.add(m); pickables.push(m);
+            const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([pos, pos]), new THREE.LineBasicMaterial({color: 0x2A2F4A}));
+            scene.add(line);
+            const own = label('', ''); m.add(own); own.position.set(0, 0.45, 0);
+            return {b, m, line, a0: i / bench.boards.length * Math.PI * 2, own};
+        });
+        return {bench, core, pos, boards};
+    });
+    const find = (b) => { for (const c of cores) for (const x of c.boards) if (x.b === b) return [c, x]; return []; };
+    // Los eventos viajan: flash = pulso violeta master → bench → placa; panic = onda roja en la placa.
+    listeners.push((ev) => {
+        const [c, x] = find(ev.b); if (!c) return;
+        if (ev.kind === 'flash' || ev.kind === 'reserve') {
+            const p = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 12), new THREE.MeshBasicMaterial({color: ev.kind === 'flash' ? 0x9b8cff : 0xE39A2D}));
+            scene.add(p); pulses.push({p, path: [new THREE.Vector3(), c.pos.clone(), x.m.position.clone()], t: 0});
+        }
+        if (ev.kind === 'panic') {
+            const r = new THREE.Mesh(new THREE.RingGeometry(0.25, 0.32, 48), new THREE.MeshBasicMaterial({color: 0xE5484D, transparent: true, side: THREE.DoubleSide}));
+            r.position.copy(x.m.position); r.lookAt(camera.position); scene.add(r); pulses.push({ring: r, t: 0});
+        }
+    });
+    const tmp = new THREE.Vector3();
+    return (t, dt) => {
+        master.rotation.y += dt * 0.4;
+        cores.forEach((c) => {
+            const worst = c.boards.some((x) => x.b.state === 'panic') ? 0xE5484D : c.boards.some((x) => x.b.state === 'flash') ? 0x7B6CF6 : 0x1FB57A;
+            c.core.material.color.setHex(worst); c.core.material.emissive.setHex(worst);
+            c.core.scale.setScalar(1 + (worst === 0xE5484D ? 0.12 * Math.sin(t * 8) : 0.03 * Math.sin(t * 2)));
+            c.boards.forEach((x) => {
+                const a = x.a0 + t * 0.15, r = 1.9;
+                x.m.position.set(c.pos.x + Math.cos(a) * r, Math.sin(t * 1.3 + x.a0 * 3) * 0.35, c.pos.z + Math.sin(a) * r);
+                x.line.geometry.setFromPoints([c.pos, x.m.position]);
+                const [col, k] = ledColor(x.b, t, dt);
+                x.m.material.emissive.setHex(col); x.m.material.emissiveIntensity = k;
+                x.m.scale.setScalar(x.b === selected ? 1.6 : x.b.state === 'panic' ? 1.3 : 1);
+                setHtml(x.own, ownerLbl(x.b));
+            });
+        });
+        for (let i = pulses.length - 1; i >= 0; i--) {
+            const q = pulses[i]; q.t += dt;
+            if (q.ring) {
+                q.ring.scale.setScalar(1 + q.t * 6); q.ring.material.opacity = Math.max(0, 1 - q.t / 1.2);
+                if (q.t > 1.2) { scene.remove(q.ring); pulses.splice(i, 1); }
+                continue;
+            }
+            const f = Math.min(1, q.t / 1.6), seg = f < .6 ? 0 : 1, u = seg ? (f - .6) / .4 : f / .6;
+            tmp.copy(q.path[seg]).lerp(q.path[seg + 1], u); q.p.position.copy(tmp);
+            if (f >= 1) { scene.remove(q.p); pulses.splice(i, 1); }
+        }
+    };
+}
+
+const update = {A: variantA, B: variantB, C: variantC}[variant]();
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+    const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+    update(t, dt);
+    controls.update();
+    renderer.render(scene, camera);
+    labels.render(scene, camera);
+});
+</script>
+</body>
+</html>
