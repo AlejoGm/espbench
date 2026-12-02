@@ -1314,27 +1314,38 @@
     // Una barra por hora (la más vieja a la izquierda), coloreada por lo peor que pasó en esa hora.
     // acked: las primeras `acked` horas terminaron antes del ACK (van atenuadas).
     // Con barras de varias horas (aggregateBuckets) cada una dice su rango y va atenuada si terminó antes del ACK.
-    function activityBarsHtml(buckets, acked) {
+    // Tooltip de una barra (o celda del mapa de calor) y si quedó antes del ACK: {title, before}.
+    function bucketInfo(b, i, hours, acked) {
+        var h0 = b._n ? b._h0 : i, len = b._n || 1;
+        var ago = len > 1 ? hoursText(hours - h0) + ' – ' + hoursText(hours - h0 - len) : hoursText(hours - h0);
+        var before = h0 + len - 1 < (acked || 0);
+        var parts = [];
+        if (b.boot) parts.push(b.boot + (b.boot === 1 ? ' reinicio' : ' reinicios'));
+        if (b.panic) parts.push(b.panic + (b.panic === 1 ? ' panic' : ' panics'));
+        if (b.boot_loop) parts.push('boot loop');
+        if (b.flash) parts.push(b.flash + (b.flash === 1 ? ' flash' : ' flashes'));
+        if (b.test) parts.push(b.test + (b.test === 1 ? ' test' : ' tests') + (b.test_fail ? ' (' + b.test_fail + ' fallaron)' : ''));
+        if (b.test_boot || b.test_panic) parts.push('en los tests: ' + [b.test_boot ? b.test_boot + ' reinicios' : '',
+                                                     b.test_panic ? b.test_panic + ' panics' : ''].filter(Boolean).join(', '));
+        if (b.reserve) parts.push('reservada');
+        var title = 'Hace ' + ago + (parts.length ? ': ' + parts.join(', ') : ': sin novedades') +
+                    (before && parts.length ? ' (antes del ACK)' : '');
+        return {title: title, before: before};
+    }
+
+    // Horas que cubren los buckets (agregados o no).
+    function bucketHours(buckets) {
         var n = (buckets || []).length;
-        var hours = n && buckets[n - 1]._n ? buckets[n - 1]._h0 + buckets[n - 1]._n : n;
+        return n && buckets[n - 1]._n ? buckets[n - 1]._h0 + buckets[n - 1]._n : n;
+    }
+
+    function activityBarsHtml(buckets, acked) {
+        var hours = bucketHours(buckets);
         return (buckets || []).map(function (b, i) {
             var k = barKind(b);
-            var h0 = b._n ? b._h0 : i, len = b._n || 1;
-            var ago = len > 1 ? hoursText(hours - h0) + ' – ' + hoursText(hours - h0 - len) : hoursText(hours - h0);
-            var before = h0 + len - 1 < (acked || 0);
-            var parts = [];
-            if (b.boot) parts.push(b.boot + (b.boot === 1 ? ' reinicio' : ' reinicios'));
-            if (b.panic) parts.push(b.panic + (b.panic === 1 ? ' panic' : ' panics'));
-            if (b.boot_loop) parts.push('boot loop');
-            if (b.flash) parts.push(b.flash + (b.flash === 1 ? ' flash' : ' flashes'));
-            if (b.test) parts.push(b.test + (b.test === 1 ? ' test' : ' tests') + (b.test_fail ? ' (' + b.test_fail + ' fallaron)' : ''));
-            if (b.test_boot || b.test_panic) parts.push('en los tests: ' + [b.test_boot ? b.test_boot + ' reinicios' : '',
-                                                         b.test_panic ? b.test_panic + ' panics' : ''].filter(Boolean).join(', '));
-            if (b.reserve) parts.push('reservada');
-            var title = 'Hace ' + ago + (parts.length ? ': ' + parts.join(', ') : ': sin novedades') +
-                        (before && parts.length ? ' (antes del ACK)' : '');
-            return '<span class="' + (k + (b.reserve ? ' resv' : '') + (b.test_fail ? ' tfail' : '') + (before ? ' acked' : '')).trim() + '" style="height:' +
-                   (k ? BAR_H[k] : 8) + '%" title="' + escapeHtml(title) + '"></span>';
+            var inf = bucketInfo(b, i, hours, acked);
+            return '<span class="' + (k + (b.reserve ? ' resv' : '') + (b.test_fail ? ' tfail' : '') + (inf.before ? ' acked' : '')).trim() + '" style="height:' +
+                   (k ? BAR_H[k] : 8) + '%" title="' + escapeHtml(inf.title) + '"></span>';
         }).join('');
     }
 
@@ -1909,6 +1920,355 @@
         return {ok: true, text: t, error: null};
     }
 
+    // ── Dashboard v3 (spec bench-v3 §7.2): KPIs, matriz de disponibilidad, mapa de calor y tabla ──
+    // Todo recibe ctx = {catalog, act, now}: catalog es el catálogo (o una función d → el de su bench, en
+    // bench-master), act(d) la actividad de la placa ({buckets, totals, acked} de /api/activity) y now en ms.
+
+    function ctxCatalog(ctx, d) {
+        var c = ctx && ctx.catalog;
+        return typeof c === 'function' ? c(d) : c || null;
+    }
+    function ctxAct(ctx, d) { return (ctx && ctx.act && ctx.act(d)) || null; }
+    function boardName(d) { return d.device_key || d.tty_name || d.mac || ''; }
+
+    // KPIs (reemplazan las pestañas). Cada uno filtra la grilla (kpiMatch); en la URL como ?kpi=.
+    // online: sin problemas (lo que no está en "con problemas"); down: las placas de benches que no responden.
+    var KPIS = [
+        {id: 'online', label: 'En línea', icon: 'activity'},
+        {id: 'free', label: 'Libres', icon: 'circle-check'},
+        {id: 'reserved', label: 'Reservadas', icon: 'lock'},
+        {id: 'problems', label: 'Con problemas', icon: 'alert-triangle'},
+        {id: 'avoid', label: 'No tocar / rotas', icon: 'hand-stop'},
+        {id: 'down', label: 'Benches caídos', icon: 'server-off'}
+    ];
+
+    function kpiMatch(d, id, ctx) {
+        var now = ctx && ctx.now;
+        switch (id) {
+            case 'online': return !boardProblem(d, now);
+            case 'free': return boardFree(d, ctxCatalog(ctx, d), now);
+            case 'reserved': var l = lockInfo(d, now); return !!(l && l.reservation);
+            case 'problems': return boardProblem(d, now);
+            case 'avoid': return boardStatus(d, now, ctxCatalog(ctx, d)).cls === 'avoid';
+            case 'down': return d.bench_online === false;
+            default: return true;
+        }
+    }
+
+    // Un ?kpi= que no existe es "todas".
+    function pickKpi(v) { return KPIS.some(function (k) { return k.id === v; }) ? v : ''; }
+
+    /*
+     * Los números de la franja. benches: la lista de bench-master (sin ella, en la Pi, no hay "benches caídos").
+     * → {total, online, free, reserved, problems, avoid, down (placas de benches caídos), benches, benchesDown}
+     */
+    function boardKpis(devices, ctx, benches) {
+        var out = {total: (devices || []).length, benches: benches ? benches.length : null,
+                   benchesDown: benches ? benches.filter(function (b) { return !b.online; }).length : null};
+        KPIS.forEach(function (k) {
+            out[k.id] = (devices || []).filter(function (d) { return kpiMatch(d, k.id, ctx); }).length;
+        });
+        return out;
+    }
+
+    /*
+     * La franja de KPIs: botones data-kpi (el activo con .on; click otra vez = todas). opts: {benches: mostrar
+     * benches caídos (bench-master), tv: sin botones}. "No tocar" solo si hay alguna (o está elegido).
+     */
+    function kpiStripHtml(k, active, opts) {
+        opts = opts || {};
+        var tiles = [
+            {id: 'online', value: k.online + '<small>/' + k.total + '</small>', level: k.total && k.online < k.total ? '' : 'ok',
+             title: k.online + ' de ' + k.total + ' placas sin problemas'},
+            {id: 'free', value: String(k.free), level: k.total && !k.free ? 'warn' : 'ok', title: 'Sanas y sin reserva ni lock: lo que elegiría pick'},
+            {id: 'reserved', value: String(k.reserved), level: '', title: 'Con una reserva vigente'},
+            {id: 'problems', value: String(k.problems), level: k.problems ? 'bad' : '', title: 'Panic, boot loop, sin log, reset anormal, caídas u offline'}
+        ];
+        if (k.avoid || active === 'avoid') tiles.push({id: 'avoid', value: String(k.avoid), level: '', title: 'Estado no tocar o roto: pick no las elige'});
+        if (opts.benches && k.benches !== null) {
+            tiles.push({id: 'down', value: k.benchesDown + '<small>/' + k.benches + '</small>', level: k.benchesDown ? 'bad' : '',
+                        title: k.benchesDown ? k.down + ' placas en benches que no responden' : 'Todos los benches responden'});
+        }
+        var tag = opts.tv ? 'div' : 'button';
+        return tiles.map(function (t) {
+            var kp = KPIS.filter(function (x) { return x.id === t.id; })[0];
+            return '<' + tag + ' class="kpi' + (t.level ? ' ' + t.level : '') + (t.id === active ? ' on' : '') + '"' +
+                   (opts.tv ? '' : ' data-kpi="' + t.id + '" aria-pressed="' + (t.id === active) + '"') +
+                   ' title="' + escapeHtml(t.title) + '"><span class="kpi-l"><i class="ti ti-' + kp.icon + '" aria-hidden="true"></i>' +
+                   escapeHtml(kp.label) + '</span><b>' + t.value + '</b></' + tag + '>';
+        }).join('');
+    }
+
+    // ── Matriz de disponibilidad chip × conectividad (bench-master) ──
+
+    // Valores de una categoría en una placa; sin ninguno, [''] ("Sin chip").
+    function cellValues(d, cat) {
+        var v = propValues((d.props || {})[cat]);
+        return v.length ? v : [''];
+    }
+
+    function matrixAxis(cat, catalog, seen, empty) {
+        var c = (catalog || []).filter(function (x) { return x.id === cat; })[0];
+        var order = c ? (c.values || []).map(function (v) { return [v.id, v.label || v.id]; }) : [];
+        var ids = order.map(function (o) { return o[0]; });
+        Object.keys(seen).sort().forEach(function (id) { if (id && ids.indexOf(id) < 0) order.push([id, id]); });
+        if (seen['']) order.push(['', empty]);
+        return order.filter(function (o) { return seen[o[0]]; }).map(function (o) { return {id: o[0], label: o[1]}; });
+    }
+
+    /*
+     * Libres / total por chip (filas) y conectividad (columnas). Una placa con varios valores en una categoría
+     * multi (WiFi y LTE) cuenta en cada celda, como groupBoards. Libre = boardFree (el criterio de pick), con el
+     * catálogo del bench de la placa. Orden: el del catálogo (ctx.order, o ctx.catalog si no es una función; en el
+     * master, la unión de los catálogos);
+     * las sin valor al final. → {rows, cols, cells: {chip: {conn: {free, total}}}}
+     */
+    function availabilityMatrix(devices, ctx) {
+        var cells = {}, rowSeen = {}, colSeen = {};
+        (devices || []).forEach(function (d) {
+            var free = boardFree(d, ctxCatalog(ctx, d), ctx && ctx.now);
+            cellValues(d, 'chip').forEach(function (r) {
+                cellValues(d, 'conectividad').forEach(function (c) {
+                    rowSeen[r] = colSeen[c] = true;
+                    var row = cells[r] = cells[r] || {};
+                    var cell = row[c] = row[c] || {free: 0, total: 0};
+                    cell.total++;
+                    if (free) cell.free++;
+                });
+            });
+        });
+        var cat = ctx && (ctx.order || (typeof ctx.catalog !== 'function' ? ctx.catalog : null));
+        return {rows: matrixAxis('chip', cat, rowSeen, 'Sin chip'), cols: matrixAxis('conectividad', cat, colSeen, 'Sin conectividad'),
+                cells: cells};
+    }
+
+    // Color de una celda: rojo sin libres, ámbar si quedan menos de la mitad, verde si no.
+    function matrixLevel(free, total) {
+        if (!total) return '';
+        if (!free) return 'bad';
+        return free * 2 < total ? 'warn' : 'ok';
+    }
+
+    // La celda elegida (?cell=chip|conectividad; '' = sin valor). '' o null: sin filtro.
+    function matrixMatch(d, cell) {
+        if (!cell) return true;
+        var i = cell.indexOf('|');
+        if (i < 0) return true;
+        return cellValues(d, 'chip').indexOf(cell.slice(0, i)) >= 0 && cellValues(d, 'conectividad').indexOf(cell.slice(i + 1)) >= 0;
+    }
+
+    function matrixCellLabel(m, cell) {
+        var i = (cell || '').indexOf('|');
+        if (i < 0) return '';
+        var r = m.rows.filter(function (x) { return x.id === cell.slice(0, i); })[0];
+        var c = m.cols.filter(function (x) { return x.id === cell.slice(i + 1); })[0];
+        return (r ? r.label : cell.slice(0, i) || 'Sin chip') + ' × ' + (c ? c.label : cell.slice(i + 1) || 'Sin conectividad');
+    }
+
+    // La matriz como tabla: cada celda con placas es un botón data-cell="chip|conn" (libres/total).
+    function matrixHtml(m, active) {
+        if (!m.rows.length) return '';
+        return '<table class="matrix"><thead><tr><th></th>' + m.cols.map(function (c) {
+            return '<th scope="col">' + (c.id ? '<i class="ti ti-' + propIcon('conectividad', c.id) + '" aria-hidden="true"></i>' : '') + escapeHtml(c.label) + '</th>';
+        }).join('') + '</tr></thead><tbody>' + m.rows.map(function (r) {
+            return '<tr><th scope="row">' + escapeHtml(r.label) + '</th>' + m.cols.map(function (c) {
+                var x = (m.cells[r.id] || {})[c.id];
+                if (!x) return '<td></td>';
+                var key = r.id + '|' + c.id;
+                return '<td><button class="mx ' + matrixLevel(x.free, x.total) + (key === active ? ' on' : '') + '" data-cell="' + escapeHtml(key) + '" title="' +
+                       escapeHtml(r.label + ' × ' + c.label + ': ' + x.free + (x.free === 1 ? ' libre' : ' libres') + ' de ' + x.total) + '"><b>' + x.free + '</b>/' + x.total + '</button></td>';
+            }).join('') + '</tr>';
+        }).join('') + '</tbody></table>';
+    }
+
+    // ── Mapa de calor: una fila por placa, una columna por hora (por 4 h en 7 d) ──
+
+    // El peor evento de un bucket: panic/boot loop > reinicio > tests que fallaron > flash > tests.
+    function heatKind(b) {
+        if (!b) return '';
+        if (b.panic || b.boot_loop) return 'panic';
+        if (b.boot) return 'boot';
+        if (b.test_fail) return 'tfail';
+        if (b.flash) return 'flash';
+        if (b.test || b.test_boot || b.test_panic) return 'test';
+        return '';
+    }
+    var STATUS_WEIGHT = {bad: 300, warn: 200, off: 100};
+
+    /*
+     * Filas del mapa de calor, ordenadas por problemas: primero el estado (bad, warn, off), después cuántos
+     * panics/boot loops y reinicios sin ACK hay en el rango. Sana = sin problema de estado y sin panic ni boot
+     * loop después del ACK: van aparte (colapsadas). → {rows: [{d, status, cells: [{kind, title, acked, resv}],
+     * score}], healthy: [...], hours}
+     */
+    function heatRows(devices, ctx) {
+        var now = ctx && ctx.now, hours = 0;
+        var all = (devices || []).map(function (d) {
+            var a = ctxAct(ctx, d) || {};
+            var raw = a.buckets || [];
+            var bs = aggregateBuckets(raw, raw.length > 48 ? 4 : 1) || [];
+            var span = bucketHours(bs);
+            if (span > hours) hours = span;
+            var bad = 0, boots = 0;
+            var cells = bs.map(function (b, i) {
+                var inf = bucketInfo(b, i, span, a.acked);
+                if (!inf.before) {
+                    bad += (b.panic || 0) + (b.boot_loop ? 1 : 0);
+                    boots += b.boot || 0;
+                }
+                return {kind: heatKind(b), title: inf.title, acked: inf.before, resv: !!b.reserve};
+            });
+            var st = boardStatus(d, now, ctxCatalog(ctx, d));
+            var score = (STATUS_WEIGHT[st.cls] || 0) + bad * 10 + boots;
+            return {d: d, status: st, cells: cells, score: score, healthy: !STATUS_WEIGHT[st.cls] && !bad};
+        });
+        var byName = function (x, y) { return boardName(x.d).localeCompare(boardName(y.d)) || String(x.d.bench || '').localeCompare(String(y.d.bench || '')); };
+        return {rows: all.filter(function (r) { return !r.healthy; }).sort(function (x, y) { return y.score - x.score || byName(x, y); }),
+                healthy: all.filter(function (r) { return r.healthy; }).sort(byName), hours: hours};
+    }
+
+    /*
+     * El mapa de calor. opts: {href(d) (el monitor; la fila es un link), bench (mostrar el bench, bench-master),
+     * expanded (las sanas también; si no, una fila "+N sanas" con data-act="heat-expand"), tv (sin links)}.
+     */
+    function heatmapHtml(h, opts) {
+        opts = opts || {};
+        function row(r) {
+            var d = r.d, tag = opts.tv || !opts.href ? 'div' : 'a';
+            return '<' + tag + ' class="hrow' + (r.healthy ? ' sana' : '') + '"' + (tag === 'a' ? ' href="' + escapeHtml(opts.href(d)) + '"' : '') +
+                   ' data-tty="' + escapeHtml(d.tty_name) + '"' + (d.bench ? ' data-bench="' + escapeHtml(d.bench) + '"' : '') + '>' +
+                   '<span class="hname" title="' + escapeHtml([boardName(d), d.bench, d.tty_name].filter(Boolean).join(' · ')) + '"><b>' + escapeHtml(boardName(d)) + '</b>' +
+                   (opts.bench && d.bench ? '<small>' + escapeHtml(d.bench) + '</small>' : '') + '</span>' +
+                   '<span class="status ' + r.status.cls + '">' + escapeHtml(r.status.text) + '</span>' +
+                   '<span class="hcells">' + (r.cells.length ? r.cells.map(function (c) {
+                       return '<i class="' + (c.kind + (c.resv ? ' resv' : '') + (c.acked ? ' acked' : '')).trim() + '" title="' + escapeHtml(c.title) + '"></i>';
+                   }).join('') : '<em>sin actividad</em>') + '</span></' + tag + '>';
+        }
+        var html = '<div class="heat-axis"><span></span><span></span><span class="hcells"><small>hace ' + escapeHtml(hoursText(h.hours || 24)) +
+                   '</small><small>ahora</small></span></div>' + h.rows.map(row).join('');
+        if (!h.rows.length && h.healthy.length && !opts.expanded && !opts.tv) html += '<div class="heat-ok">Ninguna con problemas en el rango.</div>';
+        if (h.healthy.length) {
+            html += opts.expanded || !h.rows.length && opts.tv ? h.healthy.map(row).join('')
+                  : '<' + (opts.tv ? 'div' : 'button') + ' class="heat-more"' + (opts.tv ? '' : ' data-act="heat-expand"') + '>+' + h.healthy.length +
+                    (h.healthy.length === 1 ? ' sana' : ' sanas') + '</' + (opts.tv ? 'div' : 'button') + '>';
+        }
+        if (opts.expanded && h.healthy.length && !opts.tv) html += '<button class="heat-more" data-act="heat-collapse">Ocultar las sanas</button>';
+        return '<div class="heat' + (opts.tv ? ' tv' : '') + '">' + html + '</div>';
+    }
+
+    // ── Tabla: una fila por placa, columnas ordenables ──
+
+    var TABLE_COLS = [
+        {id: 'status', label: 'Estado'}, {id: 'name', label: 'Placa'}, {id: 'bench', label: 'Bench', master: true},
+        {id: 'chip', label: 'Chip'}, {id: 'fw', label: 'Firmware'}, {id: 'flash', label: 'Último flash', dir: 'desc'},
+        {id: 'lock', label: 'Lock'}, {id: 'uptime', label: 'Encendida', dir: 'desc'}, {id: 'panics', label: 'Panics', dir: 'desc'}
+    ];
+    // Estado de peor a mejor (orden ascendente = lo que hay que mirar primero).
+    var STATUS_RANK = {bad: 0, warn: 1, off: 2, flash: 3, test: 4, avoid: 5, ok: 6};
+
+    function uptimeSeconds(d, now) {
+        var r = d && d.health && d.health.last_reset, t = r && parseLocal(r.ts);
+        if (!t || d.state !== 'monitoring') return null;
+        return Math.max(0, ((now === undefined ? Date.now() : now) - t.getTime()) / 1000);
+    }
+
+    function boardPanics(d, ctx) {
+        var a = ctxAct(ctx, d);
+        if (a && a.buckets) return activityTotals(a.buckets).panic;
+        return (d.health && d.health.panics) || 0;
+    }
+
+    function chipLabel(d, ctx) {
+        var cat = (ctxCatalog(ctx, d) || []).filter(function (c) { return c.id === 'chip'; })[0];
+        return propValues((d.props || {}).chip).map(function (v) {
+            var f = cat ? (cat.values || []).filter(function (x) { return x.id === v; })[0] : null;
+            return f && f.label ? f.label : v;
+        }).join(', ');
+    }
+
+    // Valor de una columna para ordenar (null = vacío: va al final en los dos sentidos).
+    function tableValue(d, col, ctx) {
+        var now = ctx && ctx.now;
+        switch (col) {
+            case 'status': return STATUS_RANK[boardStatus(d, now, ctxCatalog(ctx, d)).cls];
+            case 'name': return boardName(d).toLowerCase();
+            case 'bench': return d.bench ? String(d.bench).toLowerCase() : null;
+            case 'chip': return chipLabel(d, ctx).toLowerCase() || null;
+            case 'fw': return [d.fw_project, d.fw_version].filter(Boolean).join(' ').toLowerCase() || null;
+            case 'flash': var f = d.last_flash_ts && parseLocal(d.last_flash_ts); return f ? f.getTime() : null;
+            case 'lock': var l = lockInfo(d, now); return l ? l.user.toLowerCase() : null;
+            case 'uptime': return uptimeSeconds(d, now);
+            case 'panics': return boardPanics(d, ctx);
+            default: return null;
+        }
+    }
+
+    // Columna y sentido: ?sort no válido → estado ascendente (lo peor arriba).
+    function pickSort(col, dir) {
+        return {col: TABLE_COLS.some(function (c) { return c.id === col; }) ? col : 'status', dir: dir === 'desc' ? 'desc' : 'asc'};
+    }
+
+    // Click en un encabezado: la misma columna invierte el sentido; otra arranca en el suyo (los números que
+    // importan —panics, último flash, encendida— de mayor a menor).
+    function sortToggle(sort, col) {
+        if (sort && sort.col === col) return {col: col, dir: sort.dir === 'asc' ? 'desc' : 'asc'};
+        var c = TABLE_COLS.filter(function (x) { return x.id === col; })[0];
+        return pickSort(col, c && c.dir);
+    }
+
+    // Ordena (copia): por la columna, vacíos al final, empate por nombre y bench.
+    function sortBoards(devices, col, dir, ctx) {
+        var sign = dir === 'desc' ? -1 : 1;
+        return (devices || []).map(function (d) { return {d: d, v: tableValue(d, col, ctx)}; }).sort(function (a, b) {
+            var an = a.v === null || a.v === undefined, bn = b.v === null || b.v === undefined;
+            if (an !== bn) return an ? 1 : -1;
+            if (!an && a.v !== b.v) return (typeof a.v === 'number' ? a.v - b.v : String(a.v).localeCompare(String(b.v))) * sign;
+            return boardName(a.d).localeCompare(boardName(b.d)) || String(a.d.bench || '').localeCompare(String(b.d.bench || ''));
+        }).map(function (x) { return x.d; });
+    }
+
+    /*
+     * La tabla. opts: {sort: {col, dir}, master (columna bench), href(d) (monitor), ctx}. Encabezados: botones
+     * data-sort con aria-sort. Filas data-tty / data-bench; el nombre es el link al monitor.
+     */
+    function boardTableHtml(devices, opts) {
+        opts = opts || {};
+        var ctx = opts.ctx || {}, now = ctx.now, sort = opts.sort || pickSort();
+        var cols = TABLE_COLS.filter(function (c) { return !c.master || opts.master; });
+        return '<div class="btable-wrap"><table class="btable"><thead><tr>' + cols.map(function (c) {
+            var on = sort.col === c.id;
+            return '<th scope="col"' + (on ? ' aria-sort="' + (sort.dir === 'desc' ? 'descending' : 'ascending') + '"' : '') + '><button data-sort="' + c.id + '"' +
+                   (on ? ' class="on"' : '') + '>' + escapeHtml(c.label) + (on ? '<i class="ti ti-chevron-' + (sort.dir === 'desc' ? 'down' : 'up') + '" aria-hidden="true"></i>' : '') +
+                   '</button></th>';
+        }).join('') + '</tr></thead><tbody>' + devices.map(function (d) {
+            var st = boardStatus(d, now, ctxCatalog(ctx, d)), lock = lockInfo(d, now), fl = flashInfo(d, now);
+            var up = uptimeText(uptimeParts(d, now)), pn = boardPanics(d, ctx);
+            var cell = {
+                status: '<span class="status ' + st.cls + '">' + escapeHtml(st.text) + '</span>',
+                name: '<a href="' + escapeHtml(opts.href ? opts.href(d) : 'device.html?tty=' + encodeURIComponent(d.tty_name)) + '"><b>' + escapeHtml(boardName(d)) +
+                      '</b></a><small>' + escapeHtml(d.tty_name || '') + '</small>',
+                bench: escapeHtml(d.bench || ''),
+                chip: escapeHtml(chipLabel(d, ctx) || '—'),
+                fw: '<span title="' + escapeHtml([d.fw_project, d.fw_idf ? 'ESP-IDF ' + d.fw_idf : ''].filter(Boolean).join(' · ')) + '">' + escapeHtml(d.fw_version || '—') + '</span>',
+                flash: fl ? '<span title="' + escapeHtml(fl.title) + '">' + (fl.mark ? '<span class="' + (fl.ok ? 'ok-mark' : 'fail-mark') + '">' + fl.mark + '</span> ' : '') +
+                            escapeHtml(fl.when) + (fl.user ? ' ' + avatarHtml(fl.user) : '') + '</span>' : '—',
+                lock: lock ? '<span class="lock" title="' + escapeHtml(lock.title) + '">' + avatarHtml(lock.user) + escapeHtml(lock.user) + '</span>' : '',
+                uptime: escapeHtml(up || '—'),
+                panics: pn ? '<b class="fail-mark">' + pn + '</b>' : '<span class="dim">0</span>'
+            };
+            return '<tr data-tty="' + escapeHtml(d.tty_name) + '"' + (d.bench ? ' data-bench="' + escapeHtml(d.bench) + '"' : '') + ' class="st-' + st.cls + '">' +
+                   cols.map(function (c) { return '<td class="c-' + c.id + '">' + cell[c.id] + '</td>'; }).join('') + '</tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+
+    // Vistas de la grilla: ?view= gana a la recordada (eb.view).
+    var VIEWS = [['cards', 'Cards', 'layout-grid'], ['table', 'Tabla', 'table'], ['heat', 'Calor', 'grid-dots']];
+    function pickView(fromUrl, stored) {
+        var ok = VIEWS.map(function (v) { return v[0]; });
+        if (ok.indexOf(fromUrl) >= 0) return fromUrl;
+        return ok.indexOf(stored) >= 0 ? stored : 'cards';
+    }
+
     // ── Monitor (device.html): a dónde vuelve y la nota y propiedades en el header ──
 
     /*
@@ -2142,6 +2502,11 @@
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,
         monitorNav: monitorNav, navFilterHref: navFilterHref, metaSupported: metaSupported, hasFeature: hasFeature,
         ALERT_KINDS: ALERT_KINDS, masterAlerts: masterAlerts, reservationsByUser: reservationsByUser,
+        KPIS: KPIS, kpiMatch: kpiMatch, pickKpi: pickKpi, boardKpis: boardKpis, kpiStripHtml: kpiStripHtml,
+        availabilityMatrix: availabilityMatrix, matrixLevel: matrixLevel, matrixMatch: matrixMatch, matrixHtml: matrixHtml,
+        matrixCellLabel: matrixCellLabel, heatKind: heatKind, heatRows: heatRows, heatmapHtml: heatmapHtml,
+        TABLE_COLS: TABLE_COLS, tableValue: tableValue, pickSort: pickSort, sortToggle: sortToggle, sortBoards: sortBoards, boardTableHtml: boardTableHtml,
+        VIEWS: VIEWS, pickView: pickView, bucketInfo: bucketInfo,
         monitorMetaHtml: monitorMetaHtml, META_OFF_TITLE: META_OFF_TITLE,
         areaChartSvg: areaChartSvg,
         TEST_RESULTS: TEST_RESULTS, TEST_FAILED: TEST_FAILED, testView: testView, testBarHtml: testBarHtml,

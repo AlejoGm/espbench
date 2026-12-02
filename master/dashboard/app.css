@@ -82,3 +82,4 @@ a.lrow:hover, button.lrow:hover { border-color: var(--line2); }
     .brow .mchips { flex-basis: 100%; order: 3; }
     .ragent { margin-left: 8px; }
 }
+body.tv .tv-link { display: none; }

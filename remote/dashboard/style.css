@@ -892,3 +892,91 @@ body.device-page.with-nav { padding-left: calc(var(--nav-w) + 10px); }
     .device-header .crumbs a, .device-header .crumbs > .ti { display: none; }
     .app-main { padding: 16px; }
 }
+
+/* ══ Dashboard v3 (§7.2): KPIs, matriz, mapa de calor, tabla, modo TV ═══ */
+
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.kpi {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 14px 16px; border-radius: var(--r-md);
+    background: var(--card); border: 2px solid transparent; box-shadow: var(--shadow); text-align: left; color: var(--ink);
+}
+button.kpi:hover { border-color: var(--line2); }
+.kpi.on { border-color: var(--ink); }
+.kpi-l { display: flex; align-items: center; gap: 6px; color: var(--ink2); font-size: 12.5px; font-weight: 600; }
+.kpi b { font-size: 28px; font-weight: 800; letter-spacing: -.02em; line-height: 1.1; }
+.kpi b small { font-size: 16px; color: var(--ink3); font-weight: 700; }
+.kpi.ok b { color: var(--ok); }
+.kpi.warn b { color: var(--warn); }
+.kpi.bad { background: var(--bad-bg); } .kpi.bad b, .kpi.bad .kpi-l { color: var(--bad); }
+
+.filter-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 6px 0 12px; border-radius: 999px; background: var(--ink); color: var(--page); font-size: 13px; font-weight: 600; }
+.filter-chip button { border: none; background: none; color: inherit; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; }
+
+.matrix-card { padding: 18px 20px; }
+.matrix-wrap { overflow-x: auto; }
+.matrix { border-collapse: separate; border-spacing: 6px; font-size: 13px; }
+.matrix th { color: var(--ink2); font-weight: 600; text-align: left; white-space: nowrap; padding: 0 6px; }
+.matrix thead th { text-align: center; }
+.matrix th .ti { margin-right: 4px; }
+.matrix td { padding: 0; }
+.mx { min-width: 76px; height: 38px; border-radius: var(--r-sm); border: 2px solid transparent; font-size: 13px; color: var(--ink2); background: var(--row); }
+.mx b { font-size: 16px; }
+.mx.ok { background: var(--ok-bg); color: var(--ok); }
+.mx.warn { background: var(--warn-bg); color: var(--warn); }
+.mx.bad { background: var(--bad-bg); color: var(--bad); }
+.mx.on { border-color: var(--ink); }
+
+.heat { display: flex; flex-direction: column; gap: 4px; background: var(--card); border-radius: var(--r-lg); padding: 16px 18px; box-shadow: var(--shadow); }
+.hrow, .heat-axis { display: grid; grid-template-columns: minmax(120px, 220px) 120px 1fr; align-items: center; gap: 12px; padding: 3px 6px; border-radius: var(--r-sm); }
+a.hrow:hover { background: var(--row); }
+.heat-axis { color: var(--ink3); font-size: 11.5px; padding-bottom: 0; }
+.heat-axis .hcells { justify-content: space-between; }
+.hname { min-width: 0; display: flex; align-items: baseline; gap: 6px; overflow: hidden; white-space: nowrap; }
+.hname b { overflow: hidden; text-overflow: ellipsis; }
+.hname small { color: var(--ink3); }
+.hrow .status { justify-self: start; }
+.hcells { display: flex; gap: 2px; min-width: 0; }
+.hcells i { flex: 1; height: 22px; border-radius: 3px; background: var(--row); }
+.hcells i.boot { background: var(--warn); opacity: .55; }
+.hcells i.panic { background: var(--bad); }
+.hcells i.tfail { background: var(--bad); opacity: .55; }
+.hcells i.flash { background: var(--flash); }
+.hcells i.test { background: var(--test); }
+.hcells i.resv { box-shadow: inset 0 -3px 0 var(--warn); }
+.hcells i.acked { opacity: .3; }
+.hcells em { color: var(--ink3); font-size: 12px; }
+.heat-more { align-self: flex-start; margin: 6px 0 0 6px; border: none; background: none; color: var(--ink2); font-weight: 600; font-size: 13px; }
+button.heat-more:hover { color: var(--ink); }
+
+.btable-wrap { overflow-x: auto; background: var(--card); border-radius: var(--r-lg); box-shadow: var(--shadow); }
+.btable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.btable th { text-align: left; padding: 0; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--card); }
+.btable th button { width: 100%; height: 40px; padding: 0 12px; border: none; background: none; color: var(--ink2); font-weight: 600; text-align: left; white-space: nowrap; display: flex; align-items: center; gap: 4px; }
+.btable th button.on, .btable th button:hover { color: var(--ink); }
+.btable td { padding: 7px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: middle; }
+.btable tr:last-child td { border-bottom: none; }
+.btable tr:hover td { background: var(--row); }
+.btable .c-name a { font-weight: 700; }
+.btable .c-name small { color: var(--ink3); margin-left: 6px; }
+.btable .uav { vertical-align: middle; }
+.btable .lock { max-width: 22ch; }
+
+/* Modo TV (?tv=1): KPIs + mapa de calor, letra grande, sin menú ni interacción */
+body.tv { font-size: 17px; }
+body.tv .app-main, body.tv .page { max-width: none; padding: 24px 32px; }
+body.tv .kpi b { font-size: 44px; }
+body.tv .kpi-l { font-size: 16px; }
+body.tv .hcells i { height: 30px; }
+body.tv .hrow, body.tv .heat-axis { grid-template-columns: minmax(160px, 300px) 150px 1fr; }
+body.tv .status { font-size: 15px; }
+body.tv a, body.tv button { pointer-events: none; }
+
+@media (max-width: 760px) {
+    .hrow, .heat-axis { grid-template-columns: minmax(90px, 1fr) auto; }
+    .hrow .hcells, .heat-axis .hcells { grid-column: 1 / -1; }
+    .heat-axis span:nth-child(-n+2) { display: none; }
+    .kpis { grid-template-columns: repeat(2, 1fr); }
+    .kpi b { font-size: 24px; }
+}
+.boards-view { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.heat-ok { color: var(--ok); font-weight: 600; padding: 6px; }

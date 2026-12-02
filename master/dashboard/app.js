@@ -172,102 +172,134 @@
 
     // ── grilla de placas ──
     /*
-     * La grilla con pestañas, búsqueda (?q=), agrupar (?group=), rango y las cards; edita nota, propiedades, nombre y
-     * ACK de cada placa en su bench (con su catálogo). opts.bench: solo las de ese bench (la pestaña Placas del bench).
+     * Las placas (dashboard v3, spec bench-v3 §7.2): franja de KPIs que filtran (?kpi=), la matriz de disponibilidad
+     * chip × conectividad (opts.matrix; click filtra con ?cell=), búsqueda (?q=), y la vista (?view=, se recuerda en
+     * eb.view): Cards (con agrupar, ?group=), Tabla (columnas ordenables, eb.sort) o Calor (mapa de calor; las sanas
+     * colapsadas). Edita nota, propiedades, nombre y ACK de cada placa en su bench (con su catálogo).
+     * opts.bench: solo las de ese bench (la pestaña Placas del bench). opts.tv: KPIs + calor, sin controles.
      */
     function boardsView(host, opts) {
         opts = opts || {};
-        var only = opts.bench || null, master = !only;
-        var filter = 'all', renaming = null;
+        var only = opts.bench || null, master = !only, tv = !!opts.tv;
+        var params = new URLSearchParams(location.search);
+        var renaming = null, heatOpen = false;
+        var kpi = EB.pickKpi(params.get('kpi'));
+        var cell = params.get('cell') || '';
+        var view = tv ? 'heat' : EB.pickView(params.get('view'), lsGet('eb.view') || null);
+        var sort = (function () { var s = lsGet('eb.sort').split(':'); return EB.pickSort(s[0], s[1]); })();
         var GROUP_KEY = master ? 'eb.group.master' : 'eb.group.bench';
-        var groupBy = (function () {
-            return EB.pickGroup(new URLSearchParams(location.search).get('group'), lsGet(GROUP_KEY) || null, master);
-        })();
+        var groupBy = EB.pickGroup(params.get('group'), lsGet(GROUP_KEY) || null, master);
 
+        host.classList.add('boards-view');
         host.innerHTML =
+            '<div class="kpis" data-v="kpis" role="group" aria-label="Filtrar por estado"></div>' +
+            (opts.matrix && !tv ? '<section class="card matrix-card hidden" data-v="matrix-card"><div class="card-h"><div><h2>Disponibilidad</h2>' +
+                '<div class="sub">Placas libres / total por chip y conectividad · click filtra</div></div></div><div class="matrix-wrap" data-v="matrix"></div></section>' : '') +
+            (tv ? '' :
             '<div class="section-h">' +
                 (opts.title ? '<h2>' + esc(opts.title) + '</h2>' : '') +
-                '<div class="tabs" data-v="tabs"></div>' +
+                '<span data-v="chips"></span>' +
                 '<label class="search"><i class="ti ti-search" aria-hidden="true"></i>' +
                     '<input data-v="search" type="search" placeholder="Buscar placa, SN, nota, @usuario o chip:esp32-s3" autocomplete="off"><kbd>/</kbd></label>' +
             '</div>' +
             '<div class="section-h">' +
-                '<label class="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar' +
+                '<div class="seg" data-v="view" role="group" aria-label="Vista">' + EB.VIEWS.map(function (v) {
+                    return '<button data-view="' + v[0] + '" title="' + esc(v[1]) + '"><i class="ti ti-' + v[2] + '" aria-hidden="true"></i> ' + esc(v[1]) + '</button>';
+                }).join('') + '</div>' +
+                '<label class="group-sel" data-v="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar' +
                     '<select data-v="group" aria-label="Agrupar las placas">' + EB.groupOptions(master).map(function (o) {
                         return '<option value="' + o[0] + '"' + (o[0] === groupBy ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
                     }).join('') + '</select></label>' +
                 '<div class="seg" data-v="range" role="group" aria-label="Rango de las barras"><button data-h="24">24 h</button><button data-h="168">7 d</button></div>' +
-                '<div class="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span>' +
+                '<div class="legend" data-v="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span>' +
                     '<span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--test)"></i>Tests</span>' +
                     '<span><i style="background:var(--warn)"></i>Reservada</span></div>' +
-            '</div>' +
-            '<section class="boards" data-v="boards"></section>' +
+            '</div>') +
+            '<div data-v="body"></div>' +
             '<div class="empty hidden" data-v="empty"></div>';
         var $ = function (k) { return host.querySelector('[data-v="' + k + '"]'); };
-        var search = $('search');
-        var q0 = new URLSearchParams(location.search).get('q');
-        if (q0) search.value = q0;
+        var search = $('search') || {value: ''};
+        if (params.get('q') && !tv) search.value = params.get('q');
 
         function catalogOf(d) { return extra(d.bench).catalog || null; }
-        var TABS = [
-            ['all', 'Todas', function () { return true; }],
-            ['problems', 'Con problemas', function (d) { var c = EB.boardStatus(d).cls; return c === 'bad' || c === 'warn' || c === 'off'; }],
-            ['reserved', 'Reservadas', function (d) { var l = EB.lockInfo(d); return !!(l && l.reservation); }],
-            // estado no-tocar / roto (EB.avoided) con el catálogo de su bench. La pestaña aparece si hay alguna.
-            ['avoid', 'No tocar / rotas', function (d) { return EB.boardStatus(d, undefined, catalogOf(d)).cls === 'avoid'; }]
-        ];
-
+        function actOf(d) { return ((extra(d.bench).activity || {}).devices || {})[d.tty_name] || null; }
+        function ctx() { return {catalog: catalogOf, act: actOf, now: Date.now(), order: only ? extra(only).catalog || null : state.catalog}; }
         function mine() { return state.devices.filter(function (d) { return !only || d.bench === only; }); }
+        function textOf(d) {
+            return [d.device_key, d.bench, d.bench_location, d.tty_name, d.sn, d.mac, d.hw_model, d.fw_project, d.fw_version,
+                    d.last_flash_user, d.lock_user, d.note, d.note_by, EB.propsSearchText(d.props)].filter(Boolean).join(' ').toLowerCase();
+        }
+        function searched(list) {
+            var q = search.value;
+            return list.filter(function (d) {
+                var l = EB.lockInfo(d);
+                return EB.searchMatch(q, textOf(d), d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
+            });
+        }
 
-        function syncRange() {
+        function syncControls() {
             host.querySelectorAll('[data-v="range"] button').forEach(function (b) { b.classList.toggle('on', +b.dataset.h === hours); });
+            host.querySelectorAll('[data-v="view"] button').forEach(function (b) { b.classList.toggle('on', b.dataset.view === view); });
+            if ($('group-sel')) $('group-sel').classList.toggle('hidden', view !== 'cards');
+            if ($('range')) $('range').classList.toggle('hidden', view === 'table');
+            if ($('legend')) $('legend').classList.toggle('hidden', view === 'table');
         }
 
         function render() {
             if (renaming || EBMeta.editing()) return;
-            syncRange();
-            var devices = mine(), q = search.value;
-            var tab = TABS.filter(function (t) { return t[0] === filter; })[0];
-            $('tabs').innerHTML = TABS.map(function (t) {
-                var n = devices.filter(t[2]).length;
-                if (t[0] === 'avoid' && !n && filter !== 'avoid') return '';
-                return '<button class="tab' + (t[0] === filter ? ' on' : '') + '" data-tab="' + t[0] + '">' + t[1] + '<b>' + n + '</b></button>';
-            }).join('');
-            // Texto libre (también la nota y los valores de las propiedades) y "cat:valor" (click en un chip).
-            var shown = devices.filter(function (d) {
-                var l = EB.lockInfo(d);
-                var text = [d.device_key, d.bench, d.bench_location, d.tty_name, d.sn, d.mac, d.hw_model, d.fw_project, d.fw_version,
-                            d.last_flash_user, d.lock_user, d.note, d.note_by, EB.propsSearchText(d.props)].filter(Boolean).join(' ').toLowerCase();
-                return tab[2](d) && EB.searchMatch(q, text, d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
-            });
-            // Agrupar con la unión de los catálogos; cada card con el de su bench. Por bench, la card no repite el bench.
-            var groupCatalog = only ? extra(only).catalog || null : state.catalog;
-            $('boards').innerHTML = EB.groupBoards(shown, groupBy, groupCatalog).map(function (g) {
-                return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function (d) {
-                    var ex = extra(d.bench), act = ((ex.activity || {}).devices || {})[d.tty_name];
-                    var online = d.bench_online !== false;
-                    var meta = online && ex.catalogStatus !== undefined && EB.metaSupported(d, ex.catalogStatus, ex.version) !== false;
-                    return EB.boardCardHtml(d, {buckets: act && act.buckets, totals: act && act.totals, acked: act && act.acked,
-                                                bench: d.bench, location: d.bench_location, benchTag: master && groupBy !== 'bench',
-                                                catalog: ex.catalog || null, meta: meta, rename: meta,
-                                                href: EBNav.monitorHref(d.bench, d.tty_name),
-                                                direct: d.bench_url ? d.bench_url + '/device.html?tty=' + encodeURIComponent(d.tty_name) : null});
-                }).join('');
-            }).join('');
-            var empty = $('empty');
-            empty.classList.toggle('hidden', devices.length > 0 || !state.loaded);
-            empty.innerHTML = master ? (state.benches.length ? '<b>No hay placas</b>Enchufá un ESP32 a un bench: aparece solo.'
-                                                             : '<b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.')
-                                     : '<b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.';
+            if (!tv) syncControls();
+            var c = ctx(), all = searched(mine());
+            var inCell = all.filter(function (d) { return EB.matrixMatch(d, cell); });
+            var k = EB.boardKpis(inCell, c, master ? state.benches : null);
+            $('kpis').innerHTML = EB.kpiStripHtml(k, kpi, {benches: master, tv: tv});
+            if ($('matrix')) {
+                var m = EB.availabilityMatrix(all, c);
+                $('matrix-card').classList.toggle('hidden', !m.rows.length || (m.rows.length === 1 && m.cols.length === 1 && !m.rows[0].id && !m.cols[0].id));
+                $('matrix').innerHTML = EB.matrixHtml(m, cell);
+                $('chips').innerHTML = cell ? '<span class="filter-chip">' + esc(EB.matrixCellLabel(m, cell)) +
+                                              '<button data-act="clear-cell" aria-label="Sacar el filtro"><i class="ti ti-x"></i></button></span>' : '';
+            }
+            var shown = inCell.filter(function (d) { return EB.kpiMatch(d, kpi, c); });
+            var body = $('body');
+            var href = function (d) { return EBNav.monitorHref(d.bench, d.tty_name); };
+            if (view === 'table') {
+                body.innerHTML = shown.length ? EB.boardTableHtml(EB.sortBoards(shown, sort.col, sort.dir, c), {master: master, sort: sort, href: href, ctx: c}) : '';
+            } else if (view === 'heat') {
+                body.innerHTML = shown.length ? EB.heatmapHtml(EB.heatRows(shown, c), {href: href, bench: master, expanded: heatOpen, tv: tv}) : '';
+            } else {
+                // Agrupar con la unión de los catálogos; cada card con el de su bench. Por bench, la card no repite el bench.
+                body.innerHTML = '<section class="boards">' + EB.groupBoards(shown, groupBy, c.order).map(function (g) {
+                    return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function (d) {
+                        var ex = extra(d.bench), act = actOf(d);
+                        var online = d.bench_online !== false;
+                        var meta = online && ex.catalogStatus !== undefined && EB.metaSupported(d, ex.catalogStatus, ex.version) !== false;
+                        return EB.boardCardHtml(d, {buckets: act && act.buckets, totals: act && act.totals, acked: act && act.acked,
+                                                    bench: d.bench, location: d.bench_location, benchTag: master && groupBy !== 'bench',
+                                                    catalog: ex.catalog || null, meta: meta, rename: meta, href: href(d),
+                                                    direct: d.bench_url ? d.bench_url + '/device.html?tty=' + encodeURIComponent(d.tty_name) : null});
+                    }).join('');
+                }).join('') + '</section>';
+            }
+            var empty = $('empty'), devices = mine();
+            empty.classList.toggle('hidden', shown.length > 0 || !state.loaded);
+            empty.innerHTML = !devices.length ? (master ? (state.benches.length ? '<b>No hay placas</b>Enchufá un ESP32 a un bench: aparece solo.'
+                                                                              : '<b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.')
+                                                       : '<b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.')
+                                         : '<b>Ninguna placa con este filtro</b>Probá con otro, o sacá la búsqueda.';
         }
 
         function syncUrl() {
             var u = new URL(location.href);
-            if (search.value) u.searchParams.set('q', search.value); else u.searchParams.delete('q');
-            if (groupBy) u.searchParams.set('group', groupBy); else u.searchParams.delete('group');
+            var set = function (k, v) { if (v) u.searchParams.set(k, v); else u.searchParams.delete(k); };
+            set('q', search.value); set('group', groupBy); set('kpi', kpi); set('cell', cell);
+            set('view', view === 'cards' ? '' : view);
             history.replaceState(null, '', u.pathname + u.search + u.hash);
         }
         function setSearch(q) { search.value = q; syncUrl(); render(); }
+
+        listeners.push(render);
+        render();
+        if (tv) return {render: render};
 
         search.addEventListener('input', function () { syncUrl(); render(); });
         $('group').addEventListener('change', function () {
@@ -278,11 +310,36 @@
         });
         $('range').addEventListener('click', function (e) {
             var b = e.target.closest('button[data-h]');
-            if (b) { setHours(+b.dataset.h); syncRange(); }
+            if (b) { setHours(+b.dataset.h); syncControls(); }
         });
-        $('tabs').addEventListener('click', function (e) {
-            var t = e.target.closest('[data-tab]');
-            if (t) { filter = t.dataset.tab; render(); }
+        $('view').addEventListener('click', function (e) {
+            var b = e.target.closest('button[data-view]');
+            if (!b || b.dataset.view === view) return;
+            view = b.dataset.view;
+            lsSet('eb.view', view);
+            syncUrl();
+            render();
+        });
+        $('kpis').addEventListener('click', function (e) {
+            var b = e.target.closest('[data-kpi]');
+            if (!b) return;
+            kpi = b.dataset.kpi === kpi ? '' : b.dataset.kpi;     // click en el activo: todas
+            syncUrl();
+            render();
+        });
+        host.addEventListener('click', function (e) {
+            var mx = e.target.closest('[data-cell]');
+            if (mx) { cell = mx.dataset.cell === cell ? '' : mx.dataset.cell; syncUrl(); render(); return; }
+            if (e.target.closest('[data-act="clear-cell"]')) { cell = ''; syncUrl(); render(); return; }
+            var th = e.target.closest('[data-sort]');
+            if (th) {
+                sort = EB.sortToggle(sort, th.dataset.sort);
+                lsSet('eb.sort', sort.col + ':' + sort.dir);
+                render();
+                return;
+            }
+            var hx = e.target.closest('[data-act="heat-expand"], [data-act="heat-collapse"]');
+            if (hx) { heatOpen = hx.dataset.act === 'heat-expand'; render(); }
         });
         document.addEventListener('keydown', function (e) {
             if (!host.offsetParent) return;      // en una pestaña oculta
@@ -292,7 +349,7 @@
 
         // Acciones de las cards: copiar, renombrar, nota y propiedades, ACK, filtrar por el usuario del lock o por
         // una propiedad (chip → cat:valor). Todo va a su bench por el proxy.
-        $('boards').addEventListener('click', function (e) {
+        $('body').addEventListener('click', function (e) {
             var card = e.target.closest('.board');
             if (!card) return;
             var d = state.devices.filter(function (x) { return x.tty_name === card.dataset.tty && x.bench === card.dataset.bench; })[0];
@@ -343,19 +400,17 @@
             inp.addEventListener('blur', function () { done(true); });
         }
 
-        listeners.push(render);
-        render();
         return {render: render};
     }
 
     // ── arranque de cada página ──
 
     var started = false;
-    // opts.extra: también lo de cada bench (salud, actividad, catálogo...); sin eso, solo benches y placas.
+    // opts.tv: modo TV (sin el menú lateral).
     function start(opts) {
         opts = opts || {};
         var r = EBNav.route(location.pathname);
-        EBNav.mount(r);
+        if (!opts.tv) EBNav.mount(r);
         listeners.push(function () {
             var list = alerts();
             EBNav.setBadge('alertas', problemCount(list));
