@@ -97,3 +97,31 @@ bench-master y el bench nuevo (identidad, URLs relativas, proxy, `host: auto`): 
       muestra la línea y el fan prende recién arriba de 70 °C (`vcgencmd measure_temp`).
 - [ ] `devremote --cleanup` y después `espbench logs <dev> --around <cursor de una sesión borrada>` →
       `cursor_expired` (esperado: los eventos quedan, el log no).
+
+## P4 — archivo para el master (bench-v3 F3)
+
+Lo que los tests en host no pueden ver: el api corriendo como `sfypi`, `sudo -n` de verdad, el reloj de la Pi y un
+disco lleno de verdad.
+
+- [ ] Segmentos por día: una placa que queda monitoreando de un día a otro → después de las 00:00 hay un
+      `devices/<MAC>/output_<sesión>_0.log` y el `output.log` empieza con `sesión <id> tty=<tty> segmento 1`;
+      `espbench logs <dev> --since <cursor de ayer>` sigue hasta hoy sin cortar, y el log en vivo del dashboard
+      no perdió ni repitió líneas a la medianoche.
+- [ ] Segmentos por tamaño: con un firmware muy verboso (o el tope bajado a mano en `device.py` para la prueba),
+      el segmento se cierra a los ~50 MB y los cursores nuevos son `c:<sesión>:<n>:<offset>`; el visor de un
+      evento de un segmento anterior abre su archivo (⤓ baja el segmento correcto).
+- [ ] Binarios (D8): después de un `espbench flash` (y de uno que falla), `ls devices/<MAC>/jobs/<job>/` muestra solo
+      `job.log`, `result.json` y `firmware.elf`; `current.elf` sigue y decodifica un backtrace.
+- [ ] `curl -H "Authorization: Bearer $(sudo cat /opt/esp/api_token)" localhost:8080/api/archive/manifest`: lista
+      sesiones, segmentos y jobs con sha256, y `sha256sum` del archivo coincide. El primer manifest de un bench con
+      muchos logs viejos contesta en pocos segundos (`pending` > 0 hasta terminar de hashear).
+- [ ] `GET /api/archive/file?path=../api_token` y `?path=devices/<MAC>/output.log` → 400.
+- [ ] `POST /api/archive/ack` con el sha256 de un segmento viejo → se borra de verdad (el api como `sfypi`,
+      `sudo -n` corre `cleanup.py --archive`); el último cerrado de la placa y `output.log` quedan; un ack con otro
+      sha256 → `rejected: sha256_mismatch` y no se borra nada.
+- [ ] `meta/archive_index.json` y `meta/archive_acked.json` los escribe `sfypi` (no root) y el api los puede reescribir
+      después de una limpieza.
+- [ ] Disco > 90 % (llenarlo con un archivo grande en un USB de prueba o en una Pi de descarte):
+      `sudo /opt/esp/venv/bin/python -m server.cleanup --archive --dry-run --base /opt/esp` muestra lo más viejo con
+      `disk`; sin `--dry-run` lo borra hasta bajar del 90 % y queda un evento `cleanup` con `unarchived: true` en la
+      placa (pestaña Eventos del dashboard).
