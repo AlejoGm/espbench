@@ -15,7 +15,8 @@
 # Config $ESP_BASE/bench-master.conf: PORT (8090), ALLOW_HOSTS (nombres separados por coma), HOST (vacío =
 # la IP de Tailscale al arrancar). Usuarios (spec bench-v3 §7.4): su copia de users.json en
 # $ESP_BASE/meta/master-users.json (`espbench users push` la escribe) y la clave del usuario benchmaster en
-# $ESP_BASE/master.key (del usuario del servicio, 600), si existe.
+# $ESP_BASE/master.key (del usuario del servicio, 600), si existe; la del usuario de rol scheduler (cola de espera,
+# D11) en $ESP_BASE/master-scheduler.key.
 # Solo para tests: ESPBENCH_MASTER_TEST=1 (sin root ni systemctl reales).
 set -euo pipefail
 
@@ -96,6 +97,8 @@ cmd_run() {
     # Clave del usuario benchmaster (rol archiver) para leer benches en mode required (spec bench-v3 §7.4): la usan
     # el BenchCache y el archiver (salvo --archive-auth-file)
     [ -f "$ESP_BASE/master.key" ] && args+=(--users-key-file "$ESP_BASE/master.key")
+    # Clave del usuario de rol scheduler: la cola de espera del master pone holds en los benches (D11)
+    [ -f "$ESP_BASE/master-scheduler.key" ] && args+=(--scheduler-key-file "$ESP_BASE/master-scheduler.key")
     cd "$(repo_dir)"
     exec "$VENV/bin/python" "${args[@]}"
 }

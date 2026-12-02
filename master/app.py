@@ -47,6 +47,7 @@ REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
 import common  # noqa: E402
+from master import queue  # noqa: E402
 from client import benches  # noqa: E402
 from client.benches import Bench  # noqa: E402
 from master import archive  # noqa: E402
@@ -347,18 +348,22 @@ def _version() -> str:
 def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                http: Optional[httpx.AsyncClient] = None, ws_connect: Callable = websockets.connect,
                allowed_hosts: Optional[Set[str]] = LOCAL_HOSTS, users_file: Optional[pathlib.Path] = None,
-               archiver: Optional["archive.Archiver"] = None, archive_dir=None) -> FastAPI:
+               archiver: Optional["archive.Archiver"] = None, archive_dir=None,
+               scheduler_auth: Optional[str] = None) -> FastAPI:
     """`poll_s=0` no arranca el poll (tests). `http` y `ws_connect` son inyectables para
     probar el proxy contra un bench falso. `allowed_hosts`: ver _OnlyFromThisPage. `users_file`: la copia de
     users.json del master (PUT /api/users la escribe; sin él, el master no guarda usuarios).
     `archiver`: el hilo del archivo (master/archive.py; arranca con la app). `archive_dir`: leer el archivo de los
-    benches offline sin archiver (default: el del archiver)."""
+    benches offline sin archiver (default: el del archiver). `scheduler_auth`: el Bearer de rol `scheduler` con que
+    la cola (queue.py, D11) pone y saca los holds en los benches."""
     cache = cache if cache is not None else BenchCache()
     http = http if http is not None else httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
     users = MasterUsers(users_file)
     app = FastAPI(title="bench-master")
     app.state.cache = cache
     app.state.users = users
+    wait_queue = queue.Queue(cache, http, scheduler_auth)
+    app.state.queue = wait_queue
     app.add_middleware(_MasterLogin, users=users, cache=cache)
     app.add_middleware(_OnlyFromThisPage, allowed=allowed_hosts)
 
@@ -366,6 +371,7 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
         while True:
             try:
                 await cache.refresh()
+                await wait_queue.tick()     # la cola de espera: retener placas que se liberaron (D11)
             except RuntimeError:     # el loop se está cerrando (shutdown)
                 return
             except Exception as e:   # un scan roto no puede matar el poll
@@ -607,6 +613,7 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                 pass   # el browser ya cerró
 
     archive.install(app, cache, archiver, archive_dir)      # /api/archive/status, /api/board/{key}/history
+    queue.install(app, wait_queue, lambda request: users.verify(request.headers.get("authorization")))   # /api/queue
 
     # ---------- frontend ----------
     app.mount("/shared", _NoCacheStatic(directory=str(SHARED_DIR)), name="shared")

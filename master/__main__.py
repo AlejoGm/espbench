@@ -14,7 +14,7 @@ from master.app import LOCAL_HOSTS, BenchCache, create_app
 MASTER_USER = "benchmaster"
 
 
-def bench_authorization(key_file=None, env=None):
+def bench_authorization(key_file=None, env=None, env_key="ESPBENCH_MASTER_KEY", user=MASTER_USER):
     """El Bearer con que el master lee los benches (spec bench-v3 §4.5 y §7.4): el usuario `benchmaster` (rol
     archiver). La clave sale de --users-key-file (una línea: la clave, o `usuario:clave`) o de ESPBENCH_MASTER_KEY.
     None sin clave (benches sin users.json, o en optional: se leen como siempre)."""
@@ -22,12 +22,13 @@ def bench_authorization(key_file=None, env=None):
     text = ""
     if key_file:
         text = pathlib.Path(key_file).read_text(encoding="utf-8").strip()
-    elif env.get("ESPBENCH_MASTER_KEY"):
-        text = env["ESPBENCH_MASTER_KEY"].strip()
+    elif env.get(env_key):
+        text = env[env_key].strip()
     if not text:
         return None
+    default_user = user
     user, sep, key = text.partition(":")
-    return f"Bearer {user}:{key}" if sep else f"Bearer {MASTER_USER}:{text}"
+    return f"Bearer {user}:{key}" if sep else f"Bearer {default_user}:{text}"
 
 
 def allowed_hosts(host: str, extra=()) -> "set | None":
@@ -52,6 +53,9 @@ def main():
     ap.add_argument("--users-file", default=os.environ.get("ESPBENCH_MASTER_USERS")
                     or str(pathlib.Path.home() / ".config" / "espbench-master-users.json"),
                     help="copia de users.json del master (la escribe `espbench users push`)")
+    ap.add_argument("--scheduler-key-file", help="clave del usuario de rol scheduler (la cola de espera pone los "
+                                                 "holds; `usuario:clave`, o la clave del usuario `scheduler`; o "
+                                                 "ESPBENCH_MASTER_SCHEDULER_KEY)")
     ap.add_argument("--users-key-file", help="clave del usuario benchmaster para leer los benches "
                                              "(o ESPBENCH_MASTER_KEY)")
     ap.add_argument("--archive-dir", default=archive.DEFAULT_DIR,
@@ -69,8 +73,9 @@ def main():
     bench_auth = bench_authorization(args.users_key_file)
     cache = BenchCache(authorization=bench_auth)
     archiver = None if args.no_archive else make_archiver(args, cache, bench_auth)
+    scheduler = bench_authorization(args.scheduler_key_file, env_key="ESPBENCH_MASTER_SCHEDULER_KEY", user="scheduler")
     uvicorn.run(create_app(cache=cache, poll_s=args.poll, allowed_hosts=allowed, users_file=args.users_file,
-                           archiver=archiver, archive_dir=args.archive_dir),
+                           archiver=archiver, archive_dir=args.archive_dir, scheduler_auth=scheduler),
                 host=args.host, port=args.port, log_level="warning")
 
 

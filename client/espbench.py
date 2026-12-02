@@ -474,6 +474,9 @@ def cmd_pick(c: lib.Client, a, out: Out) -> int:
     nota primero), en cualquier bench. --reserve: la reserva; si otro la toma en el medio, la siguiente."""
     _validate(a)
     where = _where_args(c, a)
+    if getattr(a, "wait", None):
+        a.reserve = True
+        lib.parse_duration(a.wait, "--wait")
     if a.reserve:
         c.config.require_creds("pick --reserve")
     devs, errors = _all_boards(c, a)
@@ -499,11 +502,54 @@ def cmd_pick(c: lib.Client, a, out: Out) -> int:
         if skipped:
             r["skipped"] = skipped
         return out.emit(r, _human_kv)
+    if getattr(a, "wait", None):
+        return _pick_wait(c, a, out, where, skipped)
     what = " que cumpla " + " ".join(f"{k}={v or ''}" for k, v in where) if where else ""
     matching = sum(1 for d in devs if lib.matches_where(d, where))
     raise EspbenchError("not_found", f"ninguna placa libre{what} ({len(devs)} placas, {matching} cumplen el filtro, "
                                      f"{len(skipped)} tomadas en el medio): `espbench ls --json` para ver por qué",
                         data={"skipped": skipped} if skipped else None)
+
+
+def _pick_wait(c: lib.Client, a, out: Out, where: list, skipped: list) -> int:
+    """pick --wait (spec bench-v3 §7.5, D11): sin placa libre, a la cola de bench-master (ESPBENCH_MASTER). El master
+    la retiene 5 min a mi nombre (hold) apenas se libera una que cumple; acá se espera por long-poll y se reclama con
+    mi propia clave (reserve en el bench). Si se vence la espera, se sale de la cola: queue_timeout."""
+    master = os.environ.get("ESPBENCH_MASTER", "").strip().rstrip("/")
+    if not master:
+        raise EspbenchError("bad_request", "pick --wait usa la cola de bench-master: ESPBENCH_MASTER=http://<master>:8090")
+    if not c.config.authenticated:
+        raise EspbenchError("bad_request", "pick --wait necesita tu usuario (ESPBENCH_USER + ESPBENCH_KEY)")
+    limit = lib.parse_duration(a.wait, "--wait")
+    mc = lib.Client(dataclasses.replace(c.config, host=master, sources=dict(c.config.sources)), log=out.log)
+    flt = " ".join(f"{k}:{v or ''}" for k, v in where)
+    entry = (mc.request("POST", "/api/queue", body={"filter": flt, "ttl_s": max(1, int(limit))}) or {})["entry"]
+    out.log(f"en la cola de bench-master ({flt or 'cualquier placa libre'}), posición {entry.get('position', '?')}")
+    deadline = time.monotonic() + limit
+    try:
+        while entry.get("state") == "waiting" and time.monotonic() < deadline:
+            wait = max(1, min(25, int(deadline - time.monotonic())))
+            entry = (mc.request("GET", f"/api/queue/{entry['id']}", {"wait": wait}) or {}).get("entry") or entry
+        if entry.get("state") != "held":
+            raise EspbenchError("queue_timeout", f"no se liberó ninguna placa{(' que cumpla ' + flt) if flt else ''} "
+                                                 f"en {a.wait} (cola: {entry.get('state')})")
+        h = entry["hold"]
+        bc = lib.Client(dataclasses.replace(c.config, host=h["url"], sources=dict(c.config.sources)), log=out.log)
+        board = bc.resolve(h["mac"] or h["tty"], write=True)
+        res = bc.reserve(board, int(lib.parse_duration(a.ttl, "--ttl")))
+    except BaseException:
+        if entry.get("state") == "waiting":
+            try:
+                mc.request("DELETE", f"/api/queue/{entry['id']}")
+            except EspbenchError:
+                pass
+        raise
+    out.extra["bench"] = h["bench"]
+    r = {"ok": True, "board": board.label, "bench": h["bench"], "tty": board.tty, "mac": board.mac, "reserved": True,
+         "lock_user": res.get("user"), "lock_expires": res.get("expires"), "queued": True}
+    if skipped:
+        r["skipped"] = skipped
+    return out.emit(r, _human_kv)
 
 
 def cmd_note(c: lib.Client, a, out: Out) -> int:
@@ -1134,6 +1180,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reserve", action="store_true", help="además la reserva (si otro la toma, la siguiente)")
     sp.add_argument("--include-mine", action="store_true", help="también las que ya tengo reservadas")
     sp.add_argument("--ttl", default="30m", help="vencimiento de la reserva (default 30m)")
+    sp.add_argument("--wait", metavar="D", help="sin placa libre: esperar hasta D en la cola de bench-master "
+                                                "(ESPBENCH_MASTER) y reservarla apenas se libere (implica --reserve)")
 
     sp = add("note", cmd_note, "nota de la placa (aviso: \"testeando, no tocar\")")
     sp.add_argument("text", nargs="?", help="texto (hasta 200 caracteres)")

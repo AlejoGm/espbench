@@ -960,3 +960,99 @@ def test_release_agent_and_all(cli, monkeypatch, bench):
     code, r = cli("release", "--all", user="alejo")
     assert code == 0 and [x["holder"] for x in r["released"]] == ["alejo/b"] and locks.read("ttyUSB1") is None
     assert cli("release", user="alejo")[1]["error"] == "bad_request"
+
+
+# ---------- pick --wait: la cola de bench-master (D11) ----------
+
+class _FakeMaster:
+    """Un bench-master de mentira por HTTP: POST /api/queue deja la entrada esperando; el GET con wait la da por
+    retenida después de poner un hold de verdad en el bench (como el scheduler del master)."""
+
+    def __init__(self, bench, hold, scheduler_auth):
+        import http.server
+        import threading
+        fake = self
+        self.calls = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, obj, code=200):
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                fake.calls.append(("POST", self.path, body, self.headers.get("Authorization")))
+                fake.entry = {"id": "q1", "principal": "alejo", "filter": body.get("filter"), "state": "waiting",
+                              "position": 1}
+                self._send({"ok": True, "entry": fake.entry})
+
+            def do_GET(self):
+                fake.calls.append(("GET", self.path, None, None))
+                if hold and fake.entry["state"] == "waiting":
+                    from server import api
+                    import asyncio
+                    asyncio.run(api.device_hold("ttyUSB0", {"principal": "alejo"}, authorization=scheduler_auth))
+                    fake.entry.update(state="held", hold={"bench": "sim", "url": bench.host, "tty": "ttyUSB0",
+                                                          "mac": "AA:BB:CC:DD:EE:01"})
+                self._send({"ok": True, "entry": fake.entry})
+
+            def do_DELETE(self):
+                fake.calls.append(("DELETE", self.path, None, None))
+                self._send({"ok": True})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+def test_pick_wait_end_to_end(cli, monkeypatch, bench):
+    """Sin placa libre: a la cola; el master la retiene (hold de verdad en el bench) y el CLI la reclama con su clave."""
+    import common
+    from server import paths
+    doc = common.empty_users_doc()
+    doc, key = common.users_change(doc, "add", "alejo")
+    doc, skey = common.users_change(doc, "add", "scheduler", "scheduler")
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    master = _FakeMaster(bench, hold=True, scheduler_auth=f"Bearer scheduler:{skey}")
+    try:
+        monkeypatch.setenv("ESPBENCH_MASTER", master.url)
+        monkeypatch.setenv("ESPBENCH_KEY", key)
+        code, r = cli("pick", "--wait", "30s", "--where", "chip=esp32-c3", "--ttl", "10m", user="alejo")
+        assert code == 0, r
+        assert r["queued"] and r["reserved"] and r["lock_user"] == "alejo" and r["tty"] == "ttyUSB0"
+        lock = locks.read("ttyUSB0")
+        assert lock.kind is None and lock.user == "alejo"
+        assert master.calls[0][0] == "POST" and master.calls[0][2]["filter"] == "chip:esp32-c3"
+        assert master.calls[0][3] == f"Bearer alejo:{key}"
+    finally:
+        master.close()
+
+
+def test_pick_wait_timeout_leaves_the_queue(cli, monkeypatch, bench):
+    import common
+    from server import paths
+    doc, key = common.users_change(common.empty_users_doc(), "add", "alejo")
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    master = _FakeMaster(bench, hold=False, scheduler_auth=None)
+    try:
+        monkeypatch.setenv("ESPBENCH_MASTER", master.url)
+        monkeypatch.setenv("ESPBENCH_KEY", key)
+        code, r = cli("pick", "--wait", "1s", "--where", "chip=esp32-c3", user="alejo")
+        assert (code, r["error"]) == (4, "queue_timeout")
+        assert master.calls[-1][0] == "DELETE"
+        monkeypatch.delenv("ESPBENCH_MASTER")
+        assert cli("pick", "--wait", "1s", "--where", "chip=esp32-c3", user="alejo")[1]["error"] == "bad_request"
+    finally:
+        master.close()
