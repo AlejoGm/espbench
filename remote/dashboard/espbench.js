@@ -1417,6 +1417,13 @@
         if (h.load) out.push({icon: 'activity', value: String(h.load['1m']).replace('.', ','), label: 'carga',
                               level: h.load['1m'] >= h.load.cpus ? 'warn' : ''});
         if (h.uptime_s != null) out.push({icon: 'clock', value: fmtDur(h.uptime_s), label: 'encendida', level: ''});
+        // Alimentación de la Pi (get_throttled): roja con undervoltage ahora, ámbar si hubo desde que prendió.
+        if (h.power) {
+            var p = h.power;
+            out.push({icon: 'bolt', label: 'alimentación',
+                      value: p.undervoltage_now ? 'baja ahora' : p.undervoltage_since_boot ? 'hubo baja' : 'OK',
+                      level: p.undervoltage_now ? 'bad' : p.undervoltage_since_boot ? 'warn' : ''});
+        }
         return out;
     }
 

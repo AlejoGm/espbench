@@ -1,7 +1,7 @@
 """
 benchinfo.py — lo que el dashboard muestra del bench entero (no de una placa):
 
-- `health()`: la máquina (temperatura, RAM, disco, carga, uptime, modelo). Lee
+- `health()`: la máquina (temperatura, RAM, disco, carga, uptime, modelo y, en una Pi, undervoltage). Lee
   /proc y /sys; en una máquina sin esos archivos (Mac, tests) cada dato que falta
   queda en None. Sirve para una Pi y para una PC x86 (temperatura de la CPU y
   modelo del DMI: ver `_cpu_temp` y `_model`).
@@ -17,13 +17,15 @@ benchinfo.py — lo que el dashboard muestra del bench entero (no de una placa):
 import datetime as dt
 import os
 import pathlib
+import re
 import shutil
+import subprocess
 import functools
 import math
 import socket
 import time
 import uuid
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from server import events, paths, testrun
 
@@ -108,8 +110,45 @@ def _model(r: pathlib.Path) -> Optional[str]:
     return board
 
 
-def health(root: str = "/", disk_path: Optional[str] = None) -> dict:
+# Alimentación de la Pi. `vcgencmd get_throttled` (grupo video, el de sfypi) da todos los bits: 0 undervoltage,
+# 1 frecuencia limitada, 2 throttled, 3 límite de temperatura (ahora); 16-19 lo mismo pero "pasó desde que prendió".
+# Sin vcgencmd, el hwmon rpi_volt (in0_lcrit_alarm) dice solo si hay undervoltage ahora. Los bits se borran al
+# reiniciar: un corte que apaga la Pi no queda (para eso, `uptime_s` y el journal).
+def _vcgencmd_throttled() -> Optional[int]:
+    try:
+        r = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.fullmatch(r"throttled=(0x[0-9a-fA-F]+)", r.stdout.strip()) if r.returncode == 0 else None
+    return int(m.group(1), 16) if m else None
+
+
+def _power(r: pathlib.Path, throttled_reader: Optional[Callable[[], Optional[int]]]) -> Optional[dict]:
+    """Undervoltage y throttling de la Pi; None si no es una Pi. Sin vcgencmd, `*_since_boot` y `throttled` en None."""
+    v = throttled_reader() if throttled_reader else None
+    if v is not None:
+        return {
+            "throttled": hex(v),
+            "undervoltage_now": bool(v & 0x1),
+            "undervoltage_since_boot": bool(v & 0x10000),
+            "throttled_now": bool(v & 0xE),
+            "throttled_since_boot": bool(v & 0xE0000),
+        }
+    for h in sorted((r / "sys/class/hwmon").glob("hwmon*")):
+        if _read(h, "name") == "rpi_volt":
+            alarm = _read(h, "in0_lcrit_alarm")
+            if alarm in ("0", "1"):
+                return {"throttled": None, "undervoltage_now": alarm == "1", "undervoltage_since_boot": None,
+                        "throttled_now": None, "throttled_since_boot": None}
+    return None
+
+
+def health(root: str = "/", disk_path: Optional[str] = None,
+           throttled_reader: Optional[Callable[[], Optional[int]]] = None) -> dict:
+    """throttled_reader: lo que da `vcgencmd get_throttled`; por defecto, vcgencmd de verdad solo con root "/"."""
     r = pathlib.Path(root)
+    if throttled_reader is None and root == "/":
+        throttled_reader = _vcgencmd_throttled
     temp = _cpu_temp(r)
     mem = _meminfo(_read(r, "proc/meminfo"))
     uptime = _read(r, "proc/uptime")
@@ -137,6 +176,7 @@ def health(root: str = "/", disk_path: Optional[str] = None) -> dict:
         "disk": disk,
         "load": load,
         "uptime_s": int(float(uptime.split()[0])) if uptime else None,
+        "power": _power(r, throttled_reader),
     }
 
 

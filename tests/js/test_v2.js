@@ -108,6 +108,15 @@ test('benchChips: valores, RAM y niveles', () => {
     assert.equal(EB.benchChips({temp_c: 82})[0].level, 'bad');
 });
 
+test('benchChips: alimentación de la Pi (undervoltage)', () => {
+    const pw = (now, boot) => EB.benchChips({power: {throttled: '0x0', undervoltage_now: now, undervoltage_since_boot: boot}})[0];
+    assert.deepEqual([pw(false, false).value, pw(false, false).level], ['OK', '']);
+    assert.deepEqual([pw(false, true).value, pw(false, true).level], ['hubo baja', 'warn']);
+    assert.deepEqual([pw(true, true).value, pw(true, true).level], ['baja ahora', 'bad']);
+    assert.equal(pw(true, true).label, 'alimentación');
+    assert.deepEqual(EB.benchChips({power: null}), []);
+});
+
 test('boardCardHtml: card completa, escapada, con acciones', () => {
     const html = EB.boardCardHtml(dev({device_key: '<b>x</b>', lock_user: 'ana'}), {now: NOW, rename: true,
         buckets: Array(24).fill(0).map(() => ({boot: 0, panic: 0, flash: 0, boot_loop: 0, reserve: 0}))});

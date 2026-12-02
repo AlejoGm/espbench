@@ -180,6 +180,12 @@ info "Instalando espbench-wifi en /usr/local/bin/..."
 cp "$REMOTE_DIR/infra/espbench-wifi" /usr/local/bin/espbench-wifi
 chmod +x /usr/local/bin/espbench-wifi
 
+# espbench-master: bench-master en este bench, para el equipo. Se instala siempre pero no corre: se
+# activa a mano (sudo espbench-master enable), y el servicio solo arranca si existe bench-master.conf.
+info "Instalando espbench-master en /usr/local/bin/..."
+cp "$REMOTE_DIR/infra/espbench-master" /usr/local/bin/espbench-master
+chmod +x /usr/local/bin/espbench-master
+
 # espbench-update: se instala con cp + mv (no cp encima): si este install lo
 # corre el propio espbench-update, no se le pisa el archivo mientras corre.
 info "Instalando espbench-update en /usr/local/bin/..."
@@ -209,6 +215,11 @@ if ! id sfypi &>/dev/null; then
     useradd -m -s /bin/bash sfypi
     usermod -aG dialout sfypi
 fi
+# video: `vcgencmd get_throttled` (undervoltage de la Pi en /api/bench/health). Un sfypi creado por el
+# Raspberry Pi Imager ya lo tiene; uno creado acá, no. El dashboard lo toma al reiniciarse (espbench-update lo reinicia).
+if getent group video >/dev/null; then
+    usermod -aG video sfypi
+fi
 echo "sfypi ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/sfypi
 chmod 440 /etc/sudoers.d/sfypi
 info "sfypi: sudo sin password configurado"
@@ -221,6 +232,9 @@ cp "$REMOTE_DIR/infra/devremote.service" /etc/systemd/system/devremote.service
 
 info "Instalando servicio systemd dashboard..."
 cp "$REMOTE_DIR/infra/dashboard.service" /etc/systemd/system/dashboard.service
+
+info "Instalando servicio bench-master (inactivo salvo espbench-master enable)..."
+cp "$REMOTE_DIR/infra/bench-master.service" /etc/systemd/system/bench-master.service
 
 info "Instalando servicio de hotplug espbench-attach@..."
 cp "$REMOTE_DIR/infra/espbench-attach@.service" /etc/systemd/system/espbench-attach@.service
