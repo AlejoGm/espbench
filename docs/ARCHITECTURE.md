@@ -824,7 +824,9 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   `update`, `cleanup`, `wifi`, `wifi-degrade`, `test`, `logcat`, `reserve`; `api.FEATURES`, solo se agregan). La UI
   decide con `EB.hasFeature` qué pedir y qué mostrar; un bench sin `features` (anterior) da `null` y la UI sigue como
   antes (el 404 de `/api/properties`, `EB.metaSupported`).
-- **La app (D14)**: menú lateral (`nav.js`) con Placas (`/`, la grilla de todas), Benches (`/benches`; cada uno en
+- **La app (D14)**: menú lateral (`nav.js`) con Placas (`/`, el dashboard v3: KPIs que filtran, matriz de disponibilidad
+  chip × conectividad, vistas Cards / Tabla / Calor y modo TV `?tv=1`; el dashboard de respaldo de la Pi tiene lo
+  mismo salvo la matriz y lo multi-bench), Benches (`/benches`; cada uno en
   `/benches/<n>` con pestañas Resumen, Placas, WiFi, Propiedades y Mantenimiento), Reservas (por usuario con sus
   agentes), Alertas y Ajustes. El monitor de una placa abre adentro (`/benches/<n>/<tty>`, el `device.html` de este
   clone) con migas `Benches › <bench> › <placa>`. Las páginas de un bench llevan `<base href="/bench/<n>/">` (lo pone

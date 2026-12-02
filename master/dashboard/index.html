@@ -23,6 +23,7 @@
     <header class="page-h">
         <h1>Placas</h1>
         <span class="when dim" id="when"></span>
+        <a class="pill sm tv-link" href="/?tv=1" title="Modo TV: KPIs y mapa de calor en grande, para una pantalla en la pared" style="margin-left:auto"><i class="ti ti-device-tv" aria-hidden="true"></i>TV</a>
     </header>
     <a class="alert-strip hidden" id="alert-strip" href="/alertas"></a>
     <div id="boards-view"></div>
@@ -30,11 +31,15 @@
 
 <script>
     var esc = EB.escapeHtml;
-    EBApp.start();
-    EBApp.boardsView(document.getElementById('boards-view'));
+    // Modo TV (?tv=1): KPIs + mapa de calor, letra grande, sin menú ni interacción; se actualiza solo (los polls).
+    var tv = new URLSearchParams(location.search).get('tv') === '1';
+    document.body.classList.toggle('tv', tv);
+    EBApp.start({tv: tv});
+    EBApp.boardsView(document.getElementById('boards-view'), {matrix: true, tv: tv});
 
     // Lo último que falló (sin flashes): un vistazo; la lista completa está en Alertas.
     EBApp.on(function() {
+        if (tv) return;
         var list = EBApp.alerts().filter(function(a) { return a.type !== 'flash'; });
         var el = document.getElementById('alert-strip');
         el.classList.toggle('hidden', !list.length);

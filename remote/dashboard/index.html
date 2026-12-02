@@ -16,6 +16,7 @@
     <script src="bench.js"></script>
 </head>
 <body>
+<!-- ?tv=1: modo TV (KPIs + mapa de calor, letra grande, sin interacción) -->
 <div class="page">
     <header class="topbar">
         <h1>espbench</h1>
@@ -27,21 +28,23 @@
     <!-- Cabecera del bench (bench.js: la misma que la página del bench en bench-master) -->
     <section class="card bench-head" id="bench-head"></section>
 
+    <!-- KPIs que filtran (?kpi=): reemplazan las pestañas -->
+    <div class="kpis" id="kpis" role="group" aria-label="Filtrar por estado"></div>
     <div class="section-h">
         <h2>Placas</h2>
-        <div class="tabs" id="tabs"></div>
-        <label class="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar
+        <div class="seg" id="view" role="group" aria-label="Vista"></div>
+        <label class="group-sel" id="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar
             <select id="group" aria-label="Agrupar las placas"></select></label>
         <div class="seg" id="range" role="group" aria-label="Rango de las barras"><button data-h="24">24 h</button><button data-h="168">7 d</button></div>
-        <div class="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span><span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--test)"></i>Tests</span><span><i style="background:var(--warn)"></i>Reservada</span></div>
+        <div class="legend" id="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span><span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--test)"></i>Tests</span><span><i style="background:var(--warn)"></i>Reservada</span></div>
     </div>
-    <section class="boards" id="boards"></section>
-    <div class="empty hidden" id="empty"><b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.</div>
+    <div id="boards"></div>
+    <div class="empty hidden" id="empty"></div>
 </div>
 
 <script>
     var esc = EB.escapeHtml;
-    var devices = [], activity = {}, filter = 'all', renaming = null, benchName = '', features = null;   // features: /api/version (EB.hasFeature)
+    var devices = [], activity = {}, renaming = null, heatOpen = false, benchName = '', features = null;   // features: /api/version (EB.hasFeature)
 
     // Rango de las barras de las cards: 24 h o 7 d (/api/activity acepta hasta 168 h). Se recuerda.
     var RANGE_KEY = 'eb.range';
@@ -80,13 +83,20 @@
         render();
     });
 
-    var TABS = [
-        ['all', 'Todas', function() { return true; }],
-        ['problems', 'Con problemas', function(d) { var c = EB.boardStatus(d).cls; return c === 'bad' || c === 'warn' || c === 'off'; }],
-        ['reserved', 'Reservadas', function(d) { var l = EB.lockInfo(d); return !!(l && l.reservation); }],
-        // estado no-tocar / roto (EB.avoided): sana pero no se elige. La pestaña aparece si hay alguna.
-        ['avoid', 'No tocar / rotas', function(d) { return EB.boardStatus(d, undefined, EBMeta.catalog()).cls === 'avoid'; }]
-    ];
+    // Dashboard v3 (§7.2): KPIs que filtran (?kpi=), vistas Cards / Tabla / Calor (?view=, eb.view), orden de la
+    // tabla (eb.sort) y modo TV (?tv=1). La matriz chip × conectividad es solo de bench-master.
+    var params0 = new URLSearchParams(location.search);
+    var tv = params0.get('tv') === '1';
+    var kpi = EB.pickKpi(params0.get('kpi'));
+    var view = tv ? 'heat' : EB.pickView(params0.get('view'), lsGet('eb.view') || null);
+    var sort = (function() { var x = lsGet('eb.sort').split(':'); return EB.pickSort(x[0], x[1]); })();
+    function lsGet(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+    function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+    document.body.classList.toggle('tv', tv);
+    if (tv) document.querySelectorAll('.topbar .search, .section-h, #bench-head').forEach(function(el) { el.classList.add('hidden'); });
+    document.getElementById('view').innerHTML = EB.VIEWS.map(function(v) {
+        return '<button data-view="' + v[0] + '" title="' + esc(v[1]) + '"><i class="ti ti-' + v[2] + '" aria-hidden="true"></i> ' + esc(v[1]) + '</button>';
+    }).join('');
 
     function getJson(url) {
         return fetch(url).then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
@@ -111,23 +121,42 @@
             .filter(Boolean).join(' ').toLowerCase();
     }
 
+    function syncControls() {
+        document.querySelectorAll('#view button').forEach(function(b) { b.classList.toggle('on', b.dataset.view === view); });
+        document.getElementById('group-sel').classList.toggle('hidden', view !== 'cards');
+        document.getElementById('range').classList.toggle('hidden', view === 'table');
+        document.getElementById('legend').classList.toggle('hidden', view === 'table');
+    }
+
     // No se re-renderiza con un rename o un editor de nota/propiedades abierto (se perdería lo escrito).
     function render() {
         if (renaming || EBMeta.editing()) return;
-        var q = document.getElementById('search').value;
+        syncControls();
+        var q = tv ? '' : document.getElementById('search').value;
         var catalog = EBMeta.catalog();
-        var tab = TABS.filter(function(t) { return t[0] === filter; })[0];
-        document.getElementById('tabs').innerHTML = TABS.map(function(t) {
-            var n = devices.filter(t[2]).length;
-            if (t[0] === 'avoid' && !n && filter !== 'avoid') return '';
-            return '<button class="tab' + (t[0] === filter ? ' on' : '') + '" data-tab="' + t[0] + '">' + t[1] + '<b>' + n + '</b></button>';
-        }).join('');
-        var shown = devices.filter(function(d) {
+        var ctx = {catalog: catalog, act: function(d) { return activity[d.tty_name] || null; }, now: Date.now()};
+        var all = devices.filter(function(d) {
             var l = EB.lockInfo(d);
-            return tab[2](d) && EB.searchMatch(q, searchText(d), d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
+            return EB.searchMatch(q, searchText(d), d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
         });
+        document.getElementById('kpis').innerHTML = EB.kpiStripHtml(EB.boardKpis(all, ctx), kpi, {tv: tv});
+        var shown = all.filter(function(d) { return EB.kpiMatch(d, kpi, ctx); });
+        var empty = document.getElementById('empty');
+        empty.classList.toggle('hidden', shown.length > 0);
+        empty.innerHTML = devices.length ? '<b>Ninguna placa con este filtro</b>Probá con otro, o sacá la búsqueda.'
+                                         : '<b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.';
+        var boards = document.getElementById('boards');
+        var href = function(d) { return 'device.html?tty=' + encodeURIComponent(d.tty_name); };
+        if (view === 'table') {
+            boards.innerHTML = shown.length ? EB.boardTableHtml(EB.sortBoards(shown, sort.col, sort.dir, ctx), {sort: sort, href: href, ctx: ctx}) : '';
+            return;
+        }
+        if (view === 'heat') {
+            boards.innerHTML = shown.length ? EB.heatmapHtml(EB.heatRows(shown, ctx), {href: href, expanded: heatOpen, tv: tv}) : '';
+            return;
+        }
         // Agrupada: un encabezado por grupo (ocupa la fila de la grilla); una placa con WiFi y LTE va en los dos.
-        document.getElementById('boards').innerHTML = EB.groupBoards(shown, groupBy, catalog).map(function(g) {
+        boards.innerHTML = '<section class="boards">' + EB.groupBoards(shown, groupBy, catalog).map(function(g) {
             return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function(d) {
                 var a = activity[d.tty_name];
                 // bench viejo (sin /api/properties): sin botones de nota ni propiedades
@@ -135,8 +164,7 @@
                 return EB.boardCardHtml(d, {buckets: a && a.buckets, totals: a && a.totals, acked: a && a.acked,
                                             rename: true, meta: meta, catalog: catalog});
             }).join('');
-        }).join('');
-        document.getElementById('empty').classList.toggle('hidden', devices.length > 0);
+        }).join('') + '</section>';
     }
 
     function loadDevices() {
@@ -147,14 +175,37 @@
         return getJson('api/activity?hours=' + h).then(function(a) { if (h === hours) { activity = a.devices || {}; render(); } }).catch(function() {});
     }
 
-    document.getElementById('tabs').addEventListener('click', function(e) {
-        var t = e.target.closest('[data-tab]');
-        if (t) { filter = t.dataset.tab; render(); }
+    // KPIs: click filtra; click en el activo vuelve a todas.
+    document.getElementById('kpis').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-kpi]');
+        if (!b) return;
+        kpi = b.dataset.kpi === kpi ? '' : b.dataset.kpi;
+        syncQuery(); render();
     });
-    // La búsqueda va en ?q= (replaceState): "← Placas" del monitor vuelve a esta URL con el filtro puesto.
+    document.getElementById('view').addEventListener('click', function(e) {
+        var b = e.target.closest('button[data-view]');
+        if (!b || b.dataset.view === view) return;
+        view = b.dataset.view;
+        lsSet('eb.view', view);
+        syncQuery(); render();
+    });
+    // Orden de la tabla y las sanas del mapa de calor
+    document.getElementById('boards').addEventListener('click', function(e) {
+        var th = e.target.closest('[data-sort]');
+        if (th) {
+            sort = EB.sortToggle(sort, th.dataset.sort);
+            lsSet('eb.sort', sort.col + ':' + sort.dir);
+            render();
+            return;
+        }
+        var hx = e.target.closest('[data-act="heat-expand"], [data-act="heat-collapse"]');
+        if (hx) { heatOpen = hx.dataset.act === 'heat-expand'; render(); }
+    });
+    // La búsqueda, el KPI y la vista van en la URL (replaceState): "← Placas" del monitor vuelve a esta URL con el filtro puesto.
     function syncQuery() {
         var u = new URL(location.href), q = document.getElementById('search').value;
-        if (q) u.searchParams.set('q', q); else u.searchParams.delete('q');
+        var set = function(k, v) { if (v) u.searchParams.set(k, v); else u.searchParams.delete(k); };
+        set('q', q); set('kpi', kpi); set('view', view === 'cards' ? '' : view);
         history.replaceState(null, '', u.pathname + u.search + u.hash);
     }
     document.getElementById('search').addEventListener('input', function() { syncQuery(); render(); });
