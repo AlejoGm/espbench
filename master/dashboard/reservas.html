@@ -63,7 +63,8 @@
                 (d.bench_online === false ? '' :
                     (renew && l.reservation && !l.hold ? '<button class="pill sm" data-act="renew" title="Renovar 1 h"><i class="ti ti-clock-plus" aria-hidden="true"></i>Renovar</button>' : '') +
                     (l.hold && mine(l.user) ? '<button class="pill sm" data-act="claim" title="Tomarla: pasa a ser tu reserva (1 h)"><i class="ti ti-hand-grab" aria-hidden="true"></i>Tomarla</button>' : '') +
-                    '<button class="pill sm" data-act="release" title="Liberar"><i class="ti ti-lock-open" aria-hidden="true"></i>Liberar</button>' +
+                    // Con login, Liberar solo en lo propio (lo mío o de mis agentes); lo de otro se fuerza. Sin login, el par decide.
+                    (!me() || mine(l.user) ? '<button class="pill sm" data-act="release" title="Liberar"><i class="ti ti-lock-open" aria-hidden="true"></i>Liberar</button>' : '') +
                     (canForce ? '<button class="icon-btn" data-act="force" title="Forzar: soltar la reserva o el lock de otro (queda registrado)"><i class="ti ti-alert-triangle"></i></button>' : '')) +
             '</div></div>';
     }
