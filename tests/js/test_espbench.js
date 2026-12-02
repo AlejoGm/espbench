@@ -601,3 +601,14 @@ test('avoided / cardState / summarize: estado no-tocar o roto no cuenta como ok'
     const c = EB.summarize([nt, base, {...base, props: {estado: 'roto'}}]);
     assert.equal(c.ok, 1); assert.equal(c.avoid, 2);
 });
+
+test('archiveNotice: aviso del monitor con el historial del archivo de bench-master', () => {
+    const now = new Date(2026, 11, 2, 18, 0, 0).getTime();
+    const iso = d => d.toISOString();
+    assert.equal(EB.archiveNotice(iso(new Date(2026, 11, 2, 14, 5)), now),
+                 'bench offline: historial respaldado hasta las 14:05');
+    assert.equal(EB.archiveNotice(iso(new Date(2026, 10, 30, 9, 7)), now),
+                 'bench offline: historial respaldado hasta el 30/11 a las 09:07');
+    assert.equal(EB.archiveNotice(null, now), 'bench offline: historial respaldado');
+    assert.equal(EB.archiveNotice('basura', now), 'bench offline: historial respaldado');
+});
