@@ -1,9 +1,10 @@
 # Spec — espbench v3: usuarios, agentes, master central y dashboard
 
-Estado: **propuesta** · sin implementar · 2026-12-01
+Estado: **propuesta, decisiones tomadas** · sin implementar · 2026-12-02
 
 Sale de una charla con Alejo (2026-12-01) y de una revisión de UX del código (dashboard del bench, monitor, bench-master,
-CLI e infra). Lo marcado **[decidir]** es propuesta, no decisión: la lista está en §8.
+CLI e infra). Las decisiones (D1–D12) se tomaron con Alejo el 2026-12-02: la lista está en §8 y cada una se cita donde
+aplica.
 
 Base: `main` en 0.58.0, con bench-master corriendo como servicio en la sensibox
 ([#21 — "feat(master): run bench-master on a bench for the whole team"](https://github.com/AlejoGm/espbench/pull/21)).
@@ -135,7 +136,7 @@ Hoy: `devremote` usa flags como verbos, `espbench-master` usa subcomandos, `espb
 sin argumentos va a la rama del clone y `espbench-update` sin argumentos va al PIN/release. Y hay dos limpiezas
 (`devremote --cleanup` y `server/cleanup.py`) con reglas distintas.
 
-**[decidir]** Un comando de administración con subcomandos, `espbench-admin`:
+**Decidido (D2)**: un comando de administración con subcomandos, `espbench-admin`:
 
 ```text
 espbench-admin status                 # = devremote --status
@@ -166,7 +167,7 @@ Cada bench valida solo (no le pregunta al master): si el master se cae, los benc
   "updated": "2026-12-01T10:00:00-03:00",
   "updated_by": "alejo",
   "users": {
-    "alejo": {"key_sha256": "9f2c…", "role": "admin", "name": "Alejo", "max_boards": 8, "disabled": false},
+    "alejo": {"key_sha256": "9f2c…", "role": "admin", "name": "Alejo", "disabled": false},
     "facu":  {"key_sha256": "41ab…", "role": "user",  "name": "Facu"},
     "benchmaster": {"key_sha256": "c3d0…", "role": "archiver", "name": "bench-master (sensibox)"}
   }
@@ -174,13 +175,14 @@ Cada bench valida solo (no le pregunta al master): si el master se cae, los benc
 ```
 
 - **Claves**: las genera la herramienta (`secrets.token_urlsafe(24)`, 192 bits) y se muestran **una sola vez**. Se
-  guarda el sha256. Con claves aleatorias de ese tamaño no hace falta un KDF lento (pbkdf2/scrypt): no hay diccionario
-  que probar, y la Pi no paga 100 ms por pedido. **[decidir]**
+  guarda el sha256 (D1). Con claves aleatorias de ese tamaño no hace falta un KDF lento (pbkdf2/scrypt): no hay
+  diccionario que probar, y la Pi no paga 100 ms por pedido.
 - `version` sube con cada cambio: sirve para que un `push` viejo no pise uno nuevo (§4.6) y para F4.
 - `mode`:
   - `optional` (default al crear el archivo): se aceptan escrituras autenticadas **y** las de hoy (par
-    `lock_user`/`lock_token`, `api_token`). Sirve para migrar sin cortar a nadie.
-  - `required`: toda escritura necesita usuario. El `api_token` queda solo como admin heredado (§4.7).
+    `lock_user`/`lock_token`, `api_token`), y las lecturas siguen abiertas. Sirve para migrar sin cortar a nadie.
+  - `required`: **todo pedido** necesita usuario, también las lecturas y el WebSocket (D3, §4.5). El `api_token` queda
+    solo como admin heredado (§4.7).
 - Sin archivo: todo como hoy.
 - Nombres: usuario `[a-z][a-z0-9-]{1,31}`; agente `[a-z0-9][a-z0-9._-]{0,47}`.
 
@@ -212,30 +214,41 @@ El **principal** de un pedido es `usuario` o `usuario/agente`. El **dueño** es 
 |---|---|---|
 | `P == H` | sí | sí |
 | `P` es el dueño de `H` (alejo sobre `alejo/ota`) | sí | sí, sin forzar |
-| `P` es agente del dueño `H` (`alejo/ota` sobre una de `alejo`) | **[decidir]** sí | no |
+| `P` es agente del dueño `H` (`alejo/ota` sobre una de `alejo`) | sí | sí (D4: actúa como su usuario) |
 | `P` y `H` son agentes hermanos (`alejo/a` vs `alejo/b`) | no (409 `locked`, "la tiene tu agente b") | no |
 | Otro usuario | no (423/409, como hoy) | solo con Forzar |
 
 - **Forzar** pasa a ser de rol `admin`, o del dueño sobre sus propios agentes (que ya no necesita forzar). Queda el
   evento `release` con `by` como hoy.
-- **Cupo**: `max_boards` por usuario (default **[decidir]** 6), contando reservas y locks de todos sus agentes en ese
-  bench. Al pasarse: 409 `quota`, con la lista de lo que tiene.
+- **Sin cupo por ahora (D5).** El dashboard muestra cuántas placas tiene cada usuario (con sus agentes). Si aparecen
+  peleas por placas, se agrega `max_boards` por usuario en `users.json` y un 409 `quota`; un cupo entre benches
+  necesita al master (F4).
 
 ### 4.4 Roles
 
 | Endpoint | Sin auth (`optional`) | `user` | `admin` | `archiver` |
 |---|---|---|---|---|
-| `GET` (estado, log, eventos, sesiones, WebSocket) | sí | sí | sí | sí |
+| `GET` (estado, log, eventos, sesiones, WebSocket) | sí en `optional`, no en `required` | sí | sí | sí |
 | send, command, reset, test, reserve, release, devremote-reset, flash TCP | con par (como hoy) | sí | sí | no |
 | `PATCH devices/{mac}` (nota, props, ack), `POST properties/.../values` | con `api_token` | sí | sí | no |
 | `DELETE properties/...`, `unlock {force}`, update, cleanup, `PATCH bench`, location | con `api_token` | no | sí | no |
 | `PUT /api/users`, `GET /api/users` (sin hashes) | no | no (`GET`: sí) | sí | no |
 | `/api/archive/*` (F3) | no | no | sí | sí |
 
+`scheduler` (F4, el master): solo lee y crea o borra locks de espera (`hold`, §7.5); no escribe en placas ni reserva.
+
 ### 4.5 Lecturas
 
-**[decidir]** Siguen abiertas en el bench (la tailnet + ACL ya filtran, y agentes y scripts leen sin credenciales).
-En el master se pide login también para leer a partir de F4 (§7.4).
+**Decidido (D3): login en todo**, bench y master, también para leer. Rige en `mode: required`; en `optional` las
+lecturas siguen abiertas para no cortar a nadie durante la migración.
+
+- CLI y agentes ya tienen la clave: la mandan en todos los pedidos, no solo en las escrituras.
+- **WebSocket**: el navegador no puede poner `Authorization` en un WebSocket. El dashboard pide un ticket de un solo uso
+  (`POST /api/ws-ticket` → `{ticket}`, vence en 30 s) y abre `ws/device/<tty>?ticket=<ticket>`. El CLI puede mandar el
+  header.
+- **Proxy del master**: reenvía `Authorization` y el `?ticket=` tal cual; el ticket lo emite el bench, no el master.
+- Herramientas que leen sin usuario hoy (scripts, `tests/benchsim.py`, el `BenchCache` del master): el master usa su
+  usuario `benchmaster` (§6.7), que con rol `archiver` también puede leer; el benchsim corre sin `users.json`.
 
 ### 4.6 Administración y distribución
 
@@ -309,8 +322,15 @@ Una sesión es "este agente está vivo trabajando". La crea el cliente; el bench
 
 - **Heartbeat**: cualquier pedido autenticado con esa sesión actualiza `last_seen`; además
   `POST /api/sessions/{id}/heartbeat` (lo que hace `espbench agent ping`).
-- **Lease** **[decidir]** 15 min + gracia 5 min. Tiene que cubrir un `idf.py build` largo sin llamadas al bench;
-  igual es mucho mejor que 24 h.
+- **Lease (D6)**: 15 min + 5 min de gracia. Tiene que cubrir un `idf.py build` largo sin llamadas al bench; igual es
+  mucho mejor que 24 h.
+- **Aviso antes de soltar (D6)**: el bench no puede llamar al agente (no inicia conexiones y el CLI no queda
+  escuchando), así que avisa al **dueño humano**:
+  - Vencido el lease, la sesión pasa a `stale` (sin señal) y queda así durante la gracia.
+  - El master muestra una notificación del sistema al dueño (la Notification API que ya usa para alertas):
+    "alejo/ota-pr123 sin señal hace 15 min: se suelta en 5 · Mantener". **Mantener** renueva la sesión
+    (`POST /api/sessions/{id}/keep`, dueño o admin), como un heartbeat del humano.
+  - Cada respuesta del CLI con sesión trae `session.expires_in`; el CLI avisa por stderr cuando quedan menos de 5 min.
 - **Reaper** en el api (tarea cada 30 s): sesión con `last_seen + lease + gracia < ahora` → libera todos los locks con
   ese `session` y registra `release` con `reason: lease_expired`. Borra el archivo de la sesión.
 - Fin explícito: `DELETE /api/sessions/{id}` (`espbench agent stop`) libera todo lo de la sesión.
@@ -321,7 +341,8 @@ Una sesión es "este agente está vivo trabajando". La crea el cliente; el bench
 - Una reserva hecha con sesión vence en el `expires` pedido **o** cuando muere la sesión, lo que pase primero.
 - **El lock del flash deja de ser permanente**:
   - con sesión: muere con la sesión;
-  - sin sesión (un humano con `deploy.py`): **[decidir]** reserva de 4 h renovable, en vez de permanente.
+  - sin sesión (un humano con `deploy.py`): reserva de 4 h renovable, en vez de permanente (D7). Volver a flashear o
+    reservar la renueva.
   - `esp32_tmux.sh` sigue borrando locks sin vencimiento al relanzar (solo quedan los heredados).
 
 ### 5.3 Endpoints
@@ -329,6 +350,7 @@ Una sesión es "este agente está vivo trabajando". La crea el cliente; el bench
 ```text
 GET    /api/sessions[?user=alejo]       # sesiones vivas + sus placas
 POST   /api/sessions/{id}/heartbeat
+POST   /api/sessions/{id}/keep          # "Mantener": el dueño renueva una sesión sin señal
 DELETE /api/sessions/{id}               # dueño de la sesión, su usuario, o admin
 POST   /api/device/{tty}/reserve        # + session, + handoff_note opcional en release
 ```
@@ -371,74 +393,110 @@ reglas de hermanos, cupo.
   permite (`tag:benchmaster → tag:bench tcp:8080`). Un bench que empuje necesitaría una regla `tag:bench → master` y
   rompe "un bench no inicia conexiones".
 - El bench **no sabe** que existe un master: expone su archivo y acepta acks. Si el master no está, nada cambia.
+- **Lo que se ve en vivo y lo que lee un agente sale siempre de la Pi**, del archivo que se está escribiendo, que el
+  archivo nunca toca ni borra. Respaldar no puede romper una prueba en curso.
 - **Todo se guarda por MAC**: si una placa pasa de un bench a otro, su historial sigue siendo uno.
 
-### 6.2 Qué se respalda
+### 6.2 Sesiones partidas en segmentos (D12)
+
+Hoy una sesión de log dura lo que vive el proceso de la placa: rota solo al reiniciar la sesión o la Pi. Una placa
+puede pasar semanas con un único `output.log` que la Pi no puede borrar aunque el master ya lo tenga.
+
+- `DeviceLog` parte la sesión en **segmentos**: al cambiar el día o al pasar 50 MB, cierra el segmento y abre otro.
+  `output.log` sigue siendo el que se escribe; los cerrados quedan como `output_<sesión>_<n>.log` (el último segmento de
+  una sesión que termina sigue rotando a `output_<sesión>.log`, como hoy, para no romper lectores).
+- El cursor lleva la sesión, el segmento y el offset dentro del segmento. Un cursor de hoy (sin segmento) se lee como
+  segmento 0. `/log`, `/events?since=` y el WebSocket recorren segmentos dentro de la misma sesión.
+- El header de sesión se repite al abrir cada segmento (`segmento N de la sesión X`), para que cada archivo se entienda
+  solo.
+- Tests: rotación por tamaño y por día con reloj inyectado, cursores que cruzan segmentos, el tail del WebSocket que no
+  pierde ni duplica líneas al rotar.
+
+### 6.3 Qué se respalda
 
 | Qué | Dónde en la Pi | Cómo |
 |---|---|---|
-| Sesiones de log rotadas | `devices/<MAC>/output_<sesión>.log` | Inmutables: una vez, con sha256 |
+| Sesiones y segmentos cerrados | `devices/<MAC>/output_<sesión>[_<n>].log` | Inmutables: una vez, con sha256 |
+| Segmento en curso | `devices/<MAC>/output.log` | Solo crece: incremental por offset (§6.6) |
 | Eventos | `devices/<MAC>/events.jsonl` | Solo crece: incremental por offset |
-| Jobs terminados | `devices/<MAC>/jobs/job_*/` | Inmutables: `job.log`, `result.json`; **[decidir]** `artifact.zip` y `firmware.elf` |
-| Sesión en curso | `devices/<MAC>/output.log` | No en F3 (se respalda cuando rota) |
+| Jobs terminados | `devices/<MAC>/jobs/job_*/` | `job.log`, `result.json` y `firmware.elf` (D8) |
 | Metadatos | `devices.json`, `meta/properties.json`, nota/props | Snapshot diario |
 
-Sobre los binarios: [docs/security.md](../security.md) tiene pendiente "no guardar bins tras el flash" por propiedad
-intelectual. Llevarlos a la sensibox (lugar controlado) y borrarlos de la Pi (que puede estar en un cliente) **mejora**
-eso. Se necesitan para "volver al firmware anterior" (§7.6).
+**Binarios (D8).** Al terminar un flash, la Pi **borra los bins y el `artifact.zip`** del job: no sirven después del
+flash (si se quiere volver atrás, se manda otro firmware) y son propiedad intelectual en una máquina que puede estar en
+un cliente. Queda `current.elf` mientras sea el firmware actual, para decodificar backtraces en vivo. El master archiva
+el `.elf` de cada flash: con eso se decodifican los backtraces de sesiones viejas desde el historial. Esto resuelve el
+pendiente "no guardar bins tras el flash" de [docs/security.md](../security.md). El borrado de bins no depende del
+master: entra en F3 aunque no haya archivo.
 
-### 6.3 API del bench (rol `archiver` o `admin`)
+### 6.4 API del bench (rol `archiver` o `admin`)
 
 ```text
 GET  /api/archive/manifest?since=<seq>
-     → {"seq": 812, "items": [{"path": "devices/AABB…/output_20261130_101500.log", "kind": "session",
-                               "size": 1048576, "mtime": …, "sha256": "…"}, …]}
-GET  /api/archive/file?path=<path>                 # solo paths del manifest (lista blanca por regex)
-GET  /api/archive/events/<MAC>?offset=<bytes>      # el resto de events.jsonl desde offset
+     → {"seq": 812, "items": [{"path": "devices/AABB…/output_20261130_101500_3.log", "kind": "segment",
+                               "size": 52428800, "mtime": …, "sha256": "…"}, …]}
+GET  /api/archive/file?path=<path>                  # solo paths del manifest (lista blanca por regex)
+GET  /api/archive/tail?path=<path>&offset=<bytes>   # output.log o events.jsonl de una placa, desde offset
 POST /api/archive/ack  {"items": [{"path": "...", "sha256": "..."}]}
 ```
 
-- `seq` y los sha256 se calculan una vez y se guardan en `meta/archive_index.json` (la Pi no rehashea todo en cada
-  manifest).
+- `seq` y los sha256 se calculan una vez, al cerrar el archivo, y se guardan en `meta/archive_index.json` (la Pi no
+  rehashea todo en cada manifest).
+- Si el segmento en curso rotó desde el último `tail`, el bench contesta `rotated: true` y el path del segmento
+  cerrado; el master lo baja entero por `file` y retoma el nuevo `output.log` desde 0.
 - Ack en `meta/archive_acked.json`: path → sha256 + cuándo.
 
-### 6.4 Limpieza en la Pi
+### 6.5 Limpieza en la Pi (D9)
 
 `server/cleanup.py` suma la política del archivo:
 
-- Respaldado (con ack y el sha256 igual) y más viejo que `keep_local_days` (**[decidir]** 3) → se borra.
-- No respaldado → como hoy (manual, por días).
+- **Con ack, se borra enseguida**, salvo dos cosas que la Pi conserva siempre: el archivo que se está escribiendo y
+  **el último cerrado** (sesión o segmento). Así un agente que acaba de reiniciar la sesión todavía lee el boot que
+  falló sin pasar por el master.
+- Sin ack → como hoy (manual, por días).
 - Disco > 90 % → borra lo más viejo aunque no esté respaldado, y deja un evento `cleanup` con `unarchived: true`.
-- Corre solo con un timer (como `espbench-update.timer`) cuando el bench tiene acks.
+- El borrado por ack lo dispara el propio `POST /api/archive/ack` (no espera un timer).
 - `devremote --cleanup` pasa a llamar a `cleanup.py` (§3.8: una sola limpieza).
 
-### 6.5 Master
+### 6.6 Master: cuándo pide (D10)
 
-- Hilo `Archiver` en `master/` (al lado de `BenchCache`): cada **[decidir]** 10 min por bench online: manifest →
-  descarga lo nuevo → verifica sha256 → escribe atómico → ack.
-- Guarda en `/opt/esp/archive/` (`--archive-dir`):
+Hilo `Archiver` en `master/` (al lado de `BenchCache`). Para no cargar a la Pi:
+
+- **Sesión viva sin novedades**: el segmento en curso y los eventos se piden **cada 1 h**.
+- **Con novedades**: si en `/api/devices` o `/api/activity` (que el master ya mira cada pocos segundos) aparece un
+  panic, un reset, un boot loop o un flash, se pide esa placa enseguida, **como mucho una vez cada 10 min** por placa.
+- Sesiones y segmentos cerrados: apenas aparecen en el manifest.
+- Siempre: **un archivo por vez por bench**, con tope de **1 MB/s**, y en pausa en un bench mientras alguna de sus
+  placas está flasheando o corriendo tests.
+- Bench offline: se reintenta con backoff; al volver, retoma por offset y por `seq`.
+
+### 6.7 Master: dónde guarda
+
+En `/opt/esp/archive/` (`--archive-dir`):
 
 ```text
 archive/
 ├── devices/<MAC>/
-│   ├── sessions/<bench>__output_<sesión>.log.gz
+│   ├── sessions/<bench>__output_<sesión>[_<n>].log.gz
+│   ├── live/<bench>__output.log     # copia incremental del segmento en curso
 │   ├── events/<bench>.jsonl
-│   ├── jobs/<bench>__job_<id>/
-│   └── meta.json            # último bench, nombre, props, nota
-└── benches/<bench_id>/      # devices.json, properties.json (snapshots), estado del archiver
+│   ├── jobs/<bench>__job_<id>/      # job.log, result.json, firmware.elf
+│   └── meta.json                    # último bench, nombre, props, nota
+└── benches/<bench_id>/              # devices.json, properties.json (snapshots), estado del archiver
 ```
 
-- Retención **[decidir]** 180 días, logs en gzip. `GET /api/archive/status` en el master: tamaño, último pull por
-  bench, pendientes.
-- Credencial: usuario `benchmaster` (rol `archiver`) en `users.json`; su clave va en
-  `/opt/esp/master.conf` de la sensibox (root 600).
-- Antes de F3: medir el disco de la sensibox (`/api/bench/health` ya lo da) y el volumen de logs por día de un bench.
+- Retención: **180 días** en gzip, a confirmar después de medir el disco de la sensibox (`/api/bench/health` ya lo da)
+  y cuánto log genera un bench por día. Esa medición es el primer paso de F3.
+- `GET /api/archive/status` en el master: tamaño, último pull por bench, pendientes.
+- Credencial: usuario `benchmaster` (rol `archiver`) en `users.json`; su clave va en `/opt/esp/master.conf` de la
+  sensibox (root 600).
 
-### 6.6 Tests
+### 6.8 Tests
 
-Manifest y lista blanca (path traversal), ack con sha256 distinto (no cuenta), events por offset con rotación,
-cleanup con acks, archiver contra un bench real por uvicorn (como el punta a punta de `tests/test_master.py`), bench que
-se cae a mitad de un archivo.
+Manifest y lista blanca (path traversal), ack con sha256 distinto (no cuenta), `tail` por offset con rotación en el
+medio, cleanup con acks (nunca el archivo en curso ni el último cerrado), disparo por evento con el límite de 10 min,
+pausa durante un flash, archiver contra un bench real por uvicorn (como el punta a punta de `tests/test_master.py`),
+bench que se cae a mitad de un archivo.
 
 ---
 
@@ -477,7 +535,15 @@ validando con su copia local.
 
 ### 7.4 Login en el master
 
-El master valida contra su copia (es la canónica) y pide login también para leer. El guard de Host/Origin se queda.
+Por D3 el master pide login también para leer, y eso **no puede esperar a F4**: sus endpoints propios
+(`/api/devices`, `/api/benches`) muestran los datos de todos los benches. Desde F1:
+
+- el master recibe el mismo `users.json` que los benches (`espbench users push` lo incluye como destino) y valida con
+  esa copia cuando algún bench está en `mode: required`;
+- su `BenchCache` lee los benches con el usuario `benchmaster` (rol `archiver`, que puede leer todo);
+- el guard de Host/Origin se queda.
+
+En F4 la copia del master pasa a ser la canónica (§7.3).
 
 ### 7.5 Cola de espera
 
@@ -486,9 +552,17 @@ y se cruza con [#10 — "espbench test --pick: elegir la placa cruzando las etiq
 
 - La cola vive en el master (abarca todos los benches): `POST /api/queue {filter: "chip:esp32-s3 conectividad:lte",
   ttl_s, session}`.
-- Al liberarse una placa que cumple, el master la reserva para el primero de la cola. **[decidir]** cómo: el master no
-  guarda claves de usuarios, así que necesita un rol `scheduler` que pueda reservar `on_behalf_of` un principal (con
-  evento que lo diga), o avisa al cliente y el cliente reserva (más simple, con carrera).
+- **Retener y reclamar (D11).** Al liberarse una placa que cumple, el master no la reserva ni guarda claves de
+  usuarios: pone un **lock de espera** (`hold`) a nombre del primero de la cola y le avisa. El cliente la reclama con su
+  propia clave.
+  - `hold`: un tipo de lock nuevo, con el principal que espera y un vencimiento corto (5 min). Nadie más puede
+    reservarla ni escribirle mientras dura; el principal que espera (o su usuario) la convierte en su reserva con
+    `POST /reserve`.
+  - Para ponerlo, el master usa un rol `scheduler` que **solo** puede crear y borrar `hold` (no escribe en la placa
+    ni reserva). Queda el evento `hold` con el principal y "por la cola".
+  - Si nadie la reclama a tiempo, el `hold` vence y pasa al siguiente de la cola.
+  - Aviso: `espbench pick --wait` hace long-poll al master y reclama solo; a un humano, notificación del master con
+    "Tomarla".
 - `espbench pick --wait` usa la cola.
 
 ### 7.6 Más features (backlog priorizado)
@@ -496,28 +570,28 @@ y se cruza con [#10 — "espbench test --pick: elegir la placa cruzando las etiq
 | Feature | Datos que ya existen | Esfuerzo |
 |---|---|---|
 | **Panics agrupados por firma** ("LoadProhibited ×37, primero/último") y comparar placas con el mismo firmware: ¿es mi código o la placa? | `detail.reason/kind` de los eventos, `fw_version` | M |
-| **Volver al firmware anterior** desde un job viejo, para dejar la placa en un estado conocido | `artifact.zip` de los jobs (en el archivo, F3) | M |
 | **Placas flaky**: panics o boot loops con varios firmwares y usuarios distintos → sugerir `estado=roto` | eventos + jobs | M |
 | **Diff entre dos sesiones o boots** (el bueno y el malo) | sesiones de log | L |
 | **Uso por usuario y por placa** (horas reservadas, flasheos) | eventos `reserve`/`release`/`flash` con principal | S |
 
 ---
 
-## 8. Decisiones abiertas
+## 8. Decisiones (Alejo, 2026-12-02)
 
-| # | Tema | Propuesta | Sección |
+| # | Tema | Decisión | Sección |
 |---|---|---|---|
 | D1 | Hash de la clave | sha256 de una clave aleatoria de 192 bits, sin KDF | §4.1 |
 | D2 | Comando de administración en la Pi | `espbench-admin` con subcomandos, los actuales como alias | §3.8 |
-| D3 | Lecturas en el bench | abiertas; en el master, login desde F4 | §4.5, §7.4 |
-| D4 | Agente sobre una placa de su usuario | puede escribir, no liberar ni renovar | §4.3 |
-| D5 | Cupo por usuario | 6 placas por bench | §4.3 |
-| D6 | Lease de sesión | 15 min + 5 min de gracia | §5.1 |
+| D3 | Lecturas | **login en todo** (bench y master, también leer y el WebSocket) en `mode: required` | §4.5, §7.4 |
+| D4 | Agente sobre una placa de su usuario | **todo**, como si fuera el usuario (también liberar y renovar); entre hermanos, nada | §4.3 |
+| D5 | Cupo por usuario | **sin cupo por ahora**; solo se muestra cuántas tiene cada uno | §4.3 |
+| D6 | Lease de sesión | 15 min + 5 de gracia; al vencer, **notificación del master al dueño** con "Mantener" | §5.1 |
 | D7 | Lock del flash de un humano sin sesión | reserva de 4 h renovable | §5.2 |
-| D8 | Binarios en el archivo | sí (`artifact.zip` y `.elf`), y se borran de la Pi con el ack | §6.2 |
-| D9 | Ventana local en la Pi después del ack | 3 días | §6.4 |
-| D10 | Frecuencia del archiver / retención en el master | 10 min / 180 días, gzip | §6.5 |
-| D11 | Reserva de la cola | rol `scheduler` con `on_behalf_of` | §7.5 |
+| D8 | Binarios | **la Pi borra bins y `artifact.zip` al terminar el flash**; el master archiva solo el `.elf` de cada flash; sin "volver al firmware anterior" | §6.3 |
+| D9 | Limpieza en la Pi | **con ack se borra enseguida**, salvo el archivo en curso y el último cerrado | §6.5 |
+| D10 | Cuándo pide el master | sesión viva: cada 1 h; con panic, reset, boot loop o flash: enseguida, como mucho cada 10 min por placa; un archivo por vez, 1 MB/s, pausa durante flash o tests. Retención 180 días a confirmar midiendo | §6.6, §6.7 |
+| D11 | Cola de espera | el master pone un **lock de espera** (`hold`, 5 min) y avisa; el cliente la reclama con su clave. Rol `scheduler` que solo maneja `hold` | §7.5 |
+| D12 | Sesiones que no terminan | **partir en segmentos** por día o 50 MB | §6.2 |
 
 ---
 
@@ -530,7 +604,10 @@ F1 Usuarios y auth ──► F2 Sesiones y reservas ──┐           │
 ```
 
 - F0 y F1 pueden ir en paralelo (tocan archivos distintos salvo `auth.js` y el badge del lock: F0 primero).
-- F3 necesita de F1 solo el rol `archiver`; puede ir antes que F2.
+- F3 necesita de F1 solo el rol `archiver`; puede ir antes que F2. Dentro de F3, primero: medir disco y volumen de log,
+  borrar bins al terminar el flash (D8) y los segmentos (D12); después el archiver.
+- El login del master (§7.4) va con F1, no con F4: con `mode: required` en los benches, el master no puede quedar
+  abierto.
 - Cada fase: PR propio, tests en host (`pytest tests/`, `tests/js/`), y lo que solo se prueba en la Pi va a
   `docs/PI_CHECKLIST.md`. Al cerrar cada una, actualizar `docs/ARCHITECTURE.md` (el contrato vigente) y dejar este
   documento como histórico, como `agents-cli.md`.
