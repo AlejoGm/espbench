@@ -83,3 +83,9 @@ a.lrow:hover, button.lrow:hover { border-color: var(--line2); }
     .ragent { margin-left: 8px; }
 }
 body.tv .tv-link { display: none; }
+
+/* Reservas (F2): sesiones de agente y Soltar todo */
+.ruser-h .pill { margin-left: auto; }
+.rsess { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.rsess .pill { margin-left: auto; }
+#mine-card textarea, .ui-modal textarea { width: 100%; }

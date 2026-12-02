@@ -24,10 +24,11 @@
     function emit() { listeners.forEach(function (fn) { try { fn(state); } catch (e) { console.error(e); } }); }
 
     // ── escrituras a un bench (por el proxy) ──
-    // Antes de F1, el token de la API de cada bench va con la clave que usa auth.js en su página
-    // (eb.apiToken:/bench/<n>/). En una página del master que no es de un bench, auth.js guarda el que pide con la
-    // clave de la página: se pasa a la del bench, para que cada bench tenga el suyo. Con F1 (usuario y clave por
-    // origen) esto deja de hacer falta: EBAuth.fetch manda el usuario.
+    // Con usuario (F1, auth.js): el mismo `Bearer usuario:clave` sirve en todos los benches (users.json es uno solo):
+    // va solo (window.fetch lo agrega). Un bench que todavía no tiene users.json y sí token de la API contesta 401:
+    // ahí va su token, si está guardado. Sin usuario, el token de la API de cada bench con la clave que usa auth.js
+    // en su página (eb.apiToken:/bench/<n>/); en una página del master que no es de un bench, auth.js guarda el que
+    // pide con la clave de la página: se pasa a la del bench, para que cada bench tenga el suyo.
     var PAGE_BASE = EB.basePath(location.pathname);
     var PAGE_KEY = 'eb.apiToken' + (PAGE_BASE === '/' ? '' : ':' + PAGE_BASE);
     function tokenKey(name) { return 'eb.apiToken:' + benchUrl(name); }
@@ -36,6 +37,12 @@
 
     function benchFetch(name, url, opts) {
         var key = tokenKey(name);
+        if (EBAuth.user()) {
+            return fetch(url, opts).then(function (r) {
+                var t = lsGet(key);
+                return r.status === 401 && t ? fetch(url, EB.withToken(opts, t)) : r;
+            });
+        }
         return EBAuth.fetch(url, EB.withToken(opts, lsGet(key))).then(function (r) {
             if (PAGE_KEY !== key) {
                 var t = lsGet(PAGE_KEY);
@@ -81,6 +88,10 @@
                     has('activity') ? getJson(url('api/activity?hours=' + hours)).then(function (x) { e.activity = x; }, function () {}) : null,
                     has('update') ? getJson(url('api/update')).then(function (x) { e.update = x; }, function () {}) : null,
                     has('wifi') ? getJson(url('api/wifi')).then(function (x) { e.wifi = x; }, function () { delete e.wifi; }) : (delete e.wifi, null),
+                    // F2: sesiones de agente (vivas o sin señal) de cada bench, para Reservas y los avisos al dueño
+                    EB.hasFeature(e.version, 'sessions') ? getJson(url('api/sessions')).then(function (x) {
+                        e.sessions = (x.sessions || []).map(function (s) { return Object.assign({bench: b.name}, s); });
+                    }, function () { delete e.sessions; }) : (delete e.sessions, null),
                     // Un bench viejo no tiene /api/properties: sin catálogo propio (no suma a la unión).
                     has('props') ? fetch(url('api/properties')).then(function (r) {
                         e.catalogStatus = r.status;
@@ -159,6 +170,36 @@
             n.onclick = function () { window.focus(); if (a.href) location.href = a.href; };
         });
         seenAlerts = ids;
+    }
+
+    // ── avisos al dueño (F2, D6 y §5.5) ──
+    // Un agente mío quedó sin señal (se suelta en 5 min: "Mantener" en Reservas), o una reserva mía vence en 5 min
+    // ("Renovar" en Reservas → Mis placas). Una vez por sesión / por reserva.
+    var warned = {};
+    function sessions() {
+        var out = [];
+        Object.keys(state.extra).forEach(function (k) { out = out.concat(state.extra[k].sessions || []); });
+        return out;
+    }
+    function notifyMine() {
+        var me = window.EBAuth && EBAuth.user();
+        if (!me || !notifyOn()) return;
+        var owner = me.split('/')[0];
+        var say = function (id, title, body) {
+            if (warned[id]) return;
+            warned[id] = true;
+            var n = new Notification(title, {body: body, tag: id});
+            n.onclick = function () { window.focus(); location.href = '/reservas'; };
+        };
+        sessions().forEach(function (s) {
+            if (String(s.principal).split('/')[0] !== owner || s.status !== 'stale') return;
+            say('stale:' + s.id + ':' + (s.kept_at || ''), s.principal + ' sin señal hace ' + Math.round(s.silent_s / 60) + ' min',
+                'Se suelta en ' + Math.round(s.expires_in / 60) + ' min. Abrí Reservas para Mantenerla.');
+        });
+        EB.expiringMine(state.devices, me).forEach(function (d) {
+            say('exp:' + d.bench + '/' + d.tty_name + ':' + d.lock_expires_epoch, (d.device_key || d.tty_name) + ': la reserva vence en 5 min',
+                d.lock_user + ' en ' + d.bench + '. Abrí Reservas para renovarla.');
+        });
     }
 
     function problemCount(list) { return list.filter(function (a) { return a.type !== 'flash'; }).length; }
@@ -415,6 +456,7 @@
             var list = alerts();
             EBNav.setBadge('alertas', problemCount(list));
             notifyNew(list);
+            notifyMine();
         });
         if (started) return;
         started = true;
@@ -428,6 +470,6 @@
         reloadBench: reloadBench, bench: bench, extra: extra, benchUrl: benchUrl, benchFetch: benchFetch, benchSend: benchSend,
         tokenKey: tokenKey, metaFor: metaFor, alerts: alerts, alertRowHtml: alertRowHtml, problemCount: problemCount,
         notifyOn: notifyOn, setNotify: setNotify, boardsView: boardsView, getJson: getJson,
-        hours: function () { return hours; }, setHours: setHours
+        hours: function () { return hours; }, setHours: setHours, sessions: sessions
     };
 })();

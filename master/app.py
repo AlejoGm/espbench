@@ -13,6 +13,11 @@ pollea los benches que encuentra client/benches.py (Tailscale + config) y arma
 - /, /benches, /benches/<n>, /benches/<n>/<tty>, /reservas, /alertas, /ajustes
                             la app (D14): una sola UI para todos los benches, con
                             menú lateral; el monitor de una placa abre adentro
+- GET/PUT /api/users, GET /api/whoami   usuarios (docs/specs/bench-v3.md §7.4): el master
+                            recibe el mismo users.json que los benches y, si algún bench
+                            está en mode required (o el suyo lo está), pide login también
+                            para leer su API propia. El proxy reenvía Authorization y el
+                            ?ticket= del WebSocket: cada bench valida solo.
 
 Un bench que deja de contestar queda en la lista como offline, con el último
 snapshot de sus devices (en memoria, se pierde al reiniciar el master).
@@ -20,9 +25,15 @@ snapshot de sus devices (en memoria, se pierde al reiniciar el master).
 import asyncio
 import dataclasses
 import datetime
+import functools
+import hmac
+import json
+import os
 import pathlib
 import re
 import sys
+import tempfile
+import threading
 from typing import Callable, Dict, List, Optional, Set
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -35,6 +46,8 @@ from fastapi.staticfiles import StaticFiles
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
+import common  # noqa: E402
+from master import queue  # noqa: E402
 from client import benches  # noqa: E402
 from client.benches import Bench  # noqa: E402
 from master import archive  # noqa: E402
@@ -92,6 +105,113 @@ class _OnlyFromThisPage:
         await self.app(scope, receive, send)
 
 
+class MasterUsers:
+    """La copia de users.json del master (`--users-file`): la valida él, sin preguntarle a los benches. Se relee si
+    cambia el archivo. Sin archivo (path None o inexistente): None."""
+
+    def __init__(self, path: Optional[pathlib.Path]):
+        self.path = pathlib.Path(path) if path else None
+        self._lock = threading.Lock()
+        self._cache = (None, None)
+
+    def load(self) -> Optional[dict]:
+        if self.path is None:
+            return None
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            return None
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._lock:
+            if self._cache[0] == key:
+                return self._cache[1]
+        try:
+            doc = common.validate_users_doc(json.loads(self.path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as e:
+            print(f"[bench-master] {self.path} roto: {e}", file=sys.stderr)
+            doc = {"version": -1, "mode": "required", "users": {}}       # falla cerrado
+        with self._lock:
+            self._cache = (key, doc)
+        return doc
+
+    def verify(self, authorization) -> Optional[dict]:
+        """{user, agent?, role} si el Bearer usuario:clave vale contra esta copia; None si no."""
+        doc = self.load()
+        if not doc or not isinstance(authorization, str):
+            return None
+        scheme, _, value = authorization.strip().partition(" ")
+        name, sep, key = value.strip().partition(":")
+        if scheme.lower() != "bearer" or not sep:
+            return None
+        entry = doc["users"].get(name)
+        expected = entry["key_sha256"] if entry else "0" * 64
+        ok = hmac.compare_digest(common.hash_user_key(key).encode(), expected.encode())
+        if not ok or entry is None or entry.get("disabled"):
+            return None
+        return {"user": name, "role": entry["role"]}
+
+    @staticmethod
+    def verify_doc(doc: dict, authorization) -> Optional[dict]:
+        """verify contra un documento suelto (el que llega en el primer PUT)."""
+        tmp = MasterUsers(None)
+        tmp.load = lambda: doc
+        return tmp.verify(authorization)
+
+    def replace(self, doc: dict) -> dict:
+        """PUT /api/users: solo una versión mayor (ValueError con el motivo si no)."""
+        if self.path is None:
+            raise ValueError("este master corre sin --users-file: no guarda usuarios")
+        cur = self.load()
+        if cur is not None and doc["version"] <= cur["version"]:
+            raise ValueError(f"el master ya tiene la versión {cur['version']} (llegó la {doc['version']})")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".users.", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        return doc
+
+
+def _login_required(users: "MasterUsers", cache: "BenchCache") -> bool:
+    """D3 / §7.4: el master pide login si su users.json está en required o si algún bench lo está (sus datos
+    pasan por acá)."""
+    doc = users.load()
+    if doc is not None and doc.get("mode") == "required":
+        return True
+    return any((st.bench.users or {}).get("mode") == "required" for st in cache.states())
+
+
+class _MasterLogin:
+    """Con login obligatorio, la API propia del master (/api/*: devices, benches, resolve...) pide un usuario de su
+    users.json. Abiertos: /api/version (le dice al dashboard que pida login), /api/whoami y /api/users (con su
+    propio chequeo). El proxy (/bench/...)
+    no se toca: lo valida cada bench con el Authorization que se reenvía. Lo estático (el login) tampoco."""
+
+    OPEN = ("/api/version", "/api/whoami", "/api/users")      # /api/users chequea solo (bootstrap incluido)
+
+    def __init__(self, app, users: "MasterUsers", cache: "BenchCache"):
+        self.app = app
+        self.users = users
+        self.cache = cache
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path") or ""
+        if (scope["type"] == "http" and path.startswith("/api/") and path not in self.OPEN
+                and scope.get("method") != "OPTIONS" and _login_required(self.users, self.cache)):
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+            if self.users.verify(headers.get("authorization")) is None:
+                msg = ("este master pide usuario (Authorization: Bearer <usuario>:<clave>)" if self.users.load()
+                       else "algún bench pide usuario y este master no tiene users.json: `espbench users push`")
+                body = json.dumps({"detail": {"error": "auth", "message": msg}}).encode()
+                await send({"type": "http.response.start", "status": 401,
+                            "headers": [(b"content-type", b"application/json"),
+                                        (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
 def _now_iso() -> str:
     # Hora local sin zona, como los timestamps de los benches (EB.relTime los entiende igual).
     return datetime.datetime.now().replace(microsecond=0).isoformat()
@@ -115,7 +235,13 @@ class BenchState:
 class BenchCache:
     """Estado de todos los benches conocidos, por nombre. Se actualiza con cada scan."""
 
-    def __init__(self, scan: Callable[[], List[Bench]] = benches.scan, now: Callable[[], str] = _now_iso):
+    def __init__(self, scan: Optional[Callable[[], List[Bench]]] = None, now: Callable[[], str] = _now_iso,
+                 authorization: Optional[str] = None):
+        """`authorization`: el Bearer con que lee los benches (el usuario benchmaster, rol archiver: un bench en
+        mode required no da /api/devices sin usuario). Sin `scan`, benches.scan con ese header."""
+        if scan is None:
+            scan = (functools.partial(benches.scan, get_json=benches.authed_get_json({"Authorization": authorization}))
+                    if authorization else benches.scan)
         self._scan = scan
         self._now = now
         self._states: Dict[str, BenchState] = {}
@@ -221,22 +347,31 @@ def _version() -> str:
 
 def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                http: Optional[httpx.AsyncClient] = None, ws_connect: Callable = websockets.connect,
-               allowed_hosts: Optional[Set[str]] = LOCAL_HOSTS,
-               archiver: Optional["archive.Archiver"] = None, archive_dir=None) -> FastAPI:
+               allowed_hosts: Optional[Set[str]] = LOCAL_HOSTS, users_file: Optional[pathlib.Path] = None,
+               archiver: Optional["archive.Archiver"] = None, archive_dir=None,
+               scheduler_auth: Optional[str] = None) -> FastAPI:
     """`poll_s=0` no arranca el poll (tests). `http` y `ws_connect` son inyectables para
-    probar el proxy contra un bench falso. `allowed_hosts`: ver _OnlyFromThisPage.
+    probar el proxy contra un bench falso. `allowed_hosts`: ver _OnlyFromThisPage. `users_file`: la copia de
+    users.json del master (PUT /api/users la escribe; sin él, el master no guarda usuarios).
     `archiver`: el hilo del archivo (master/archive.py; arranca con la app). `archive_dir`: leer el archivo de los
-    benches offline sin archiver (default: el del archiver)."""
+    benches offline sin archiver (default: el del archiver). `scheduler_auth`: el Bearer de rol `scheduler` con que
+    la cola (queue.py, D11) pone y saca los holds en los benches."""
     cache = cache if cache is not None else BenchCache()
     http = http if http is not None else httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+    users = MasterUsers(users_file)
     app = FastAPI(title="bench-master")
     app.state.cache = cache
+    app.state.users = users
+    wait_queue = queue.Queue(cache, http, scheduler_auth)
+    app.state.queue = wait_queue
+    app.add_middleware(_MasterLogin, users=users, cache=cache)
     app.add_middleware(_OnlyFromThisPage, allowed=allowed_hosts)
 
     async def _poll():
         while True:
             try:
                 await cache.refresh()
+                await wait_queue.tick()     # la cola de espera: retener placas que se liberaron (D11)
             except RuntimeError:     # el loop se está cerrando (shutdown)
                 return
             except Exception as e:   # un scan roto no puede matar el poll
@@ -263,7 +398,61 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
 
     @app.get("/api/version")
     async def version():
-        return {"app": "bench-master", "version": _version()}
+        doc = users.load()
+        return {"app": "bench-master", "version": _version(),
+                "users": {"mode": doc["mode"], "version": doc["version"]} if doc else None,
+                "login": _login_required(users, cache)}
+
+    # ---------- usuarios (spec bench-v3 §7.4) ----------
+
+    def _auth_fail(status: int, error: str, message: str):
+        raise HTTPException(status_code=status, detail={"error": error, "message": message})
+
+    @app.get("/api/whoami")
+    async def whoami(request: Request):
+        authz = request.headers.get("authorization")
+        who = users.verify(authz)
+        if authz and who is None and users.load() is not None:
+            _auth_fail(401, "auth", "usuario o clave incorrectos (contra el users.json del master)")
+        agent = request.headers.get("x-espbench-agent") if who else None
+        principal = f"{who['user']}/{agent}" if who and agent else (who or {}).get("user")
+        doc = users.load()
+        return {"ok": True, "principal": principal, "user": (who or {}).get("user"), "agent": agent,
+                "role": (who or {}).get("role"), "auth": "user" if who else None,
+                "mode": doc["mode"] if doc else None, "login": _login_required(users, cache)}
+
+    @app.get("/api/users")
+    async def get_users(request: Request):
+        who = users.verify(request.headers.get("authorization"))
+        if who is None or who["role"] not in ("user", "admin"):
+            _auth_fail(401 if who is None else 403, "auth" if who is None else "forbidden",
+                       "hace falta un usuario con rol user o admin")
+        doc = users.load()
+        if doc is None:
+            _auth_fail(404, "not_found", "este master no tiene users.json")
+        return common.users_public(doc)
+
+    @app.put("/api/users")
+    async def put_users(request: Request):
+        """El mismo users.json que los benches (`espbench users push` lo incluye). Con archivo: un admin de esa
+        copia; sin archivo (bootstrap): un admin del archivo que llega. Solo una versión mayor."""
+        try:
+            new = common.validate_users_doc(await request.json())
+        except (ValueError, common.UsersError) as e:
+            _auth_fail(400, "bad_request", str(e))
+        authz = request.headers.get("authorization")
+        who = users.verify(authz) if users.load() is not None else MasterUsers.verify_doc(new, authz)
+        if who is None:
+            _auth_fail(401, "auth", "hace falta un admin (Authorization: Bearer <usuario>:<clave>)")
+        if who["role"] != "admin":
+            _auth_fail(403, "forbidden", f"{who['user']} no es admin")
+        try:
+            doc = users.replace(new)
+        except ValueError as e:
+            _auth_fail(409, "stale_version", str(e))
+        except OSError as e:
+            _auth_fail(500, "unexpected", f"no se pudo guardar users.json: {e}")
+        return {"ok": True, "version": doc["version"], "mode": doc["mode"], "users": len(doc["users"])}
 
     @app.get("/api/benches")
     async def list_benches():
@@ -384,9 +573,14 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
             await ws.close(code=4404)
             return
         target = "ws" + st.bench.url[len("http"):] + "/ws/" + path
+        if ws.url.query:                     # ?ticket= del bench (mode required): pasa tal cual
+            target += "?" + ws.url.query
+        extra = {}
+        if ws.headers.get("authorization"):  # el CLI manda el header en vez del ticket
+            extra["additional_headers"] = {"Authorization": ws.headers["authorization"]}
         await ws.accept()
         try:
-            async with ws_connect(target, open_timeout=5, max_size=None) as upstream:
+            async with ws_connect(target, open_timeout=5, max_size=None, **extra) as upstream:
                 async def downstream():
                     async for msg in upstream:
                         if isinstance(msg, bytes):
@@ -419,6 +613,7 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                 pass   # el browser ya cerró
 
     archive.install(app, cache, archiver, archive_dir)      # /api/archive/status, /api/board/{key}/history
+    queue.install(app, wait_queue, lambda request: users.verify(request.headers.get("authorization")))   # /api/queue
 
     # ---------- frontend ----------
     app.mount("/shared", _NoCacheStatic(directory=str(SHARED_DIR)), name="shared")

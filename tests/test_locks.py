@@ -107,3 +107,43 @@ def test_drop_if_other_board_keeps_flash_lock_and_reservation_without_mac():
     assert locks.drop_if_other_board("ttyUSB0", "11:22:33:44:55:66") is None
     assert locks.drop_if_other_board("ttyUSB1", "11:22:33:44:55:66") is None
     assert paths.lock_file("ttyUSB0").exists() and paths.lock_file("ttyUSB1").exists()
+
+
+# ---------- usuarios: principal y centinela ~auth (spec bench-v3 §4.3) ----------
+
+A = locks.AUTH_TOKEN
+
+
+def test_auth_lock_round_trip_with_principal():
+    """El principal va en `user` ('/' sin escape) y el token es el centinela."""
+    lock = locks.Lock("alejo/ota-pr123", A, FUTURE, "AABBCCDDEEFF")
+    assert locks.format_lock(lock) == f"alejo/ota-pr123:~auth:{FUTURE}:AABBCCDDEEFF"
+    assert locks.parse(locks.format_lock(lock)) == lock
+    assert locks.parse("alejo:~auth") == locks.Lock("alejo", A)
+
+
+def test_pair_can_not_use_the_sentinel():
+    assert not locks.valid_credential(A)
+
+
+def test_relation_table():
+    """La tabla de §4.3 con D4: el usuario sobre su agente y el agente sobre su usuario pueden; los hermanos no;
+    un par nunca es dueño de un lock autenticado ni al revés."""
+    cases = [
+        (("alejo", A), ("alejo", A), locks.SELF),
+        (("alejo/ota", A), ("alejo/ota", A), locks.SELF),
+        (("alejo/ota", A), ("alejo", A), locks.OWNER),
+        (("alejo", A), ("alejo/ota", A), locks.AGENT),
+        (("alejo/a", A), ("alejo/b", A), locks.SIBLING),
+        (("alejo", A), ("facu", A), locks.OTHER),
+        (("alejo/ota", A), ("facu/ota", A), locks.OTHER),
+        (("alejo", A), ("alejo", "t0k"), locks.OTHER),            # par con el mismo nombre: no es el usuario
+        (("alejo", "t0k"), ("alejo", A), locks.OTHER),            # lock heredado: el usuario no lo toma
+        (("alejo", "t0k"), ("alejo", "t0k"), locks.SELF),
+        (("alejo", "t0k"), ("alejo", "otro"), locks.MISMATCH),
+        (("alejo", "t0k"), ("juan", "t0k"), locks.OTHER),
+    ]
+    for (hu, ht), (pu, pt), want in cases:
+        got = locks.relation(locks.Lock(hu, ht, FUTURE), pu, pt)
+        assert got == want, (hu, pu, got)
+    assert set(locks.MINE) == {locks.SELF, locks.OWNER, locks.AGENT}

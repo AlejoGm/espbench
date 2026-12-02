@@ -193,6 +193,7 @@ class Archiver:
     directo, con reloj y sleep falsos); `start()` la repite cada `poll_s` en un hilo."""
 
     def __init__(self, root, cache, days: int = DEFAULT_DAYS, auth_file: Optional[str] = None,
+                 authorization: Optional[str] = None,
                  client: Optional[httpx.Client] = None, poll_s: float = POLL_S, rate: float = RATE,
                  live_every: float = LIVE_EVERY, trigger_every: float = TRIGGER_EVERY,
                  bytes_per_tick: int = BYTES_PER_TICK, now: Callable[[], float] = time.time,
@@ -203,6 +204,7 @@ class Archiver:
         self.cache = cache
         self.days = days
         self.auth_file = auth_file
+        self.authorization = authorization      # Bearer benchmaster:<clave> (F1): si no hay auth_file ni env
         self.client = client or httpx.Client(timeout=httpx.Timeout(60.0, connect=5.0))
         self.poll_s, self.rate = poll_s, rate
         self.live_every, self.trigger_every = live_every, trigger_every
@@ -544,14 +546,15 @@ class Archiver:
     # ----- utilidades -----
 
     def auth(self) -> Optional[str]:
-        """El valor del header Authorization: --archive-auth-file (se relee en cada pedido) o ESPBENCH_ARCHIVE_AUTH.
-        Hoy `Bearer <api_token>`; con usuarios (F1), `Bearer benchmaster:<clave>`."""
+        """El valor del header Authorization: --archive-auth-file (se relee en cada pedido), ESPBENCH_ARCHIVE_AUTH, o
+        la credencial de benchmaster del master (F1: `Bearer benchmaster:<clave>`, rol archiver; --users-key-file /
+        ESPBENCH_MASTER_KEY). Sin nada, sin header (un bench sin users.json ni token)."""
         if self.auth_file:
             try:
                 return pathlib.Path(self.auth_file).read_text().strip() or None
             except OSError:
                 return None
-        return os.environ.get(AUTH_ENV) or None
+        return os.environ.get(AUTH_ENV) or self.authorization or None
 
     def _headers(self) -> dict:
         a = self.auth()

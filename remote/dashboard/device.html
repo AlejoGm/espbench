@@ -42,6 +42,7 @@
             <div class="act-group">
                 <button class="action-btn" id="btn-more" aria-haspopup="menu" title="Más: reiniciar sesión, tema" aria-label="Más acciones"><i class="ti ti-dots"></i></button>
             </div>
+            <span class="eb-user-slot" data-eb-user></span>
         </div>
     </div>
 
@@ -454,7 +455,7 @@
         // 🔒 reserva | juan · vence en 20 min  (el "vence en" lo actualiza tickLocks)
         function lockBadge(lock) {
             return '<span class="dev-badge badge-locked" title="' + EB.escapeHtml(lock.title) + '">' +
-                   '<span class="dev-badge-label">🔒 ' + (lock.reservation ? 'reserva' : 'lock flash') + '</span>' +
+                   '<span class="dev-badge-label">' + (lock.hold ? '⏳ en espera' : '🔒 ' + (lock.reservation ? 'reserva' : 'lock flash')) + '</span>' +
                    '<span class="dev-badge-value"><span class="lock-badge-user">' + EB.avatarHtml(lock.user) + '<span class="lock-user">' + EB.escapeHtml(lock.user) + '</span></span> · <span class="lock-exp"' +
                    (lock.expires ? ' data-expires="' + EB.escapeHtml(lock.expires) + '"' : '') + '>' +
                    EB.escapeHtml(lock.text) + '</span></span></span>';
@@ -481,7 +482,10 @@
         // ── Reserva: liberar (con el par) y forzar ───────────────────────────
         // El par lock_user/lock_token se puede recordar (localStorage): con él,
         // "Liberar" no pregunta y las escrituras del dashboard salen como del dueño.
+        // Con login (F1, EBAuth) el usuario sale del Authorization: el par no hace falta (token vacío = no mandarlo).
         function getPair() {
+            var me = window.EBAuth && EBAuth.user && EBAuth.user();
+            if (me) return {user: me, token: '', auth: true};
             try {
                 var u = localStorage.getItem('eb.lockUser') || '', t = localStorage.getItem('eb.lockToken') || '';
                 return u && t ? {user: u, token: t} : null;
@@ -501,9 +505,11 @@
             });
         }
 
-        function release(user, token, remember) {
+        function release(user, token, remember, handoff) {
             var what = currentLock && !currentLock.reservation ? 'Lock del flash liberado' : 'Reserva liberada';
-            return postWrite('/release', {lock_user: user, lock_token: token}).then(function(res) {
+            var body = token ? {lock_user: user, lock_token: token} : {};
+            if (handoff !== undefined) body.handoff_note = handoff;
+            return postWrite('/release', body).then(function(res) {
                 if (!res[0]) return EB.errorText(res[2], res[1]);
                 if (remember) setPair(user, token);
                 toast(what);
@@ -551,18 +557,41 @@
         function onRelease() {
             if (!currentLock) return;
             var pair = getPair();
-            if (!pair || pair.user !== currentLock.user) { askPair(currentLock); return; }
+            if (!pair || (!pair.auth && pair.user !== currentLock.user)) { askPair(currentLock); return; }
             var lock = currentLock;
+            if (pair.auth && lastDev && lastDev.note) { releaseWithHandoff(pair); return; }
             release(pair.user, pair.token, false)
-                .then(function(err) { if (err) askPair(lock, err); })
+                .then(function(err) { if (err) { if (pair.auth) toast(err, true); else askPair(lock, err); } })
                 .catch(function() { toast('Error de conexión', true); });
+        }
+
+        // Traspaso al liberar (§5.5): la placa tiene nota → dejarla (editable) o borrarla; por defecto se borra si es
+        // del que libera (EB.handoffDefault).
+        function releaseWithHandoff(pair) {
+            var d = lastDev, def = EB.handoffDefault(d.note_by, pair.user);
+            EBUi.modal({title: 'Liberar ' + (d.device_key || tty),
+                html: '<div>La placa tiene una nota' + (d.note_by ? ' de <b>' + EB.escapeHtml(d.note_by) + '</b>' : '') + ':</div>' +
+                      '<textarea name="note" rows="2" maxlength="200" style="width:100%">' + EB.escapeHtml(d.note) + '</textarea>' +
+                      '<div class="dim">Para el que sigue: dejala (editala si querés) o borrala.</div>',
+                actions: [{id: 'cancel', label: 'Cancelar'},
+                          {id: 'keep', label: 'Dejar la nota', primary: def === 'keep'},
+                          {id: 'clear', label: 'Borrar la nota', icon: 'lock-open', primary: def === 'clear'}],
+                onAction: function(id, m) {
+                    if (id === 'cancel') return;
+                    var text = m.body.querySelector('[name=note]').value.trim();
+                    m.busy(true);
+                    release(pair.user, '', false, id === 'clear' ? null : (text !== d.note ? text : undefined))
+                        .then(function(err) { if (err) { m.busy(false); m.error(err); } else m.close(); })
+                        .catch(function() { m.busy(false); m.error('Error de conexión'); });
+                    return false;
+                }});
         }
 
         // Reservar / renovar desde el monitor (POST /reserve: volver a reservar renueva el vencimiento).
         var RESERVE_TTLS = [[1800, '30 min'], [3600, '1 h'], [4 * 3600, '4 h']];
 
         function reserve(user, token, ttl, remember) {
-            var body = {lock_user: user, lock_token: token, ttl_s: ttl};
+            var body = token ? {lock_user: user, lock_token: token, ttl_s: ttl} : {ttl_s: ttl};
             if (lastDev && lastDev.mac) body.expect_mac = lastDev.mac;
             return postWrite('/reserve', body).then(function(res) {
                 if (!res[0]) return EB.errorText(res[2], res[1]);
@@ -595,7 +624,7 @@
                 var ttl = +id;
                 if (!pair) { askPair(currentLock && act.renew ? currentLock : null, null, ttl); return; }
                 reserve(pair.user, pair.token, ttl, false)
-                    .then(function(err) { if (err) askPair(null, err, ttl); })
+                    .then(function(err) { if (err) { if (pair.auth) toast(err, true); else askPair(null, err, ttl); } })
                     .catch(function() { toast('Error de conexión', true); });
             });
         }
@@ -1177,7 +1206,7 @@
         // (reservada por otro) muestra quién y hasta cuándo, y reintenta con force.
         function postJson(path, body, action) {
             var pair = getPair();
-            var full = Object.assign(pair ? {lock_user: pair.user, lock_token: pair.token} : {}, body || {});
+            var full = Object.assign(pair && pair.token ? {lock_user: pair.user, lock_token: pair.token} : {}, body || {});
             return postWrite(path, full).then(function(res) {
                 if (res[1] !== 423 || full.force) return res;
                 return Promise.resolve(loadDeviceInfo()).then(function() {
@@ -1386,7 +1415,14 @@
         function connect() {
             if (ws) { ws.onclose = null; ws.close(); }
             setStatus('reconnecting');
-            ws = new WebSocket(EB.wsUrl(location, 'ws/device/' + encodeURIComponent(tty)));
+            // Con usuarios obligatorios (mode required) el WebSocket va con un ticket de un solo uso (EBAuth.wsUrl)
+            EBAuth.wsUrl(EB.wsUrl(location, 'ws/device/' + encodeURIComponent(tty))).then(openWs, function() {
+                reconnectTimer = setTimeout(connect, 2000);
+            });
+        }
+
+        function openWs(url) {
+            ws = new WebSocket(url);
             ws.onopen = function() {
                 setStatus('connected');
                 if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }

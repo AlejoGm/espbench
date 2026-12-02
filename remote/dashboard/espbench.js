@@ -294,10 +294,15 @@
      * el server la ignora, el dashboard también aunque todavía no haya repolleado).
      * reservation: tiene vencimiento (reserve); si no, es el lock del flash.
      */
+    // lock_kind (F2): reservation | flash (D7: el del flash vence a las 4 h, pero no bloquea la consola) | hold (la
+    // cola de bench-master retiene la placa para alguien, D11). Sin lock_kind (bench anterior): con vencimiento es
+    // una reserva; sin, el lock del flash. session: la sesión de agente que lo tiene.
     function lockInfo(d, now) {
         if (!d || !d.lock_user) return null;
+        var kind = d.lock_kind || (d.lock_expires || d.lock_expires_epoch ? 'reservation' : 'flash');
         if (!d.lock_expires && !d.lock_expires_epoch) {
-            return {user: d.lock_user, reservation: false, expires: null, until: null, text: 'sin vencimiento',
+            return {user: d.lock_user, reservation: false, kind: 'flash', expires: null, until: null,
+                    text: 'sin vencimiento', session: d.lock_session || null,
                     title: 'Lock del flash de ' + d.lock_user + ' (sin vencimiento; no bloquea la consola)'};
         }
         // epoch si está (no depende de zonas); si no, el ISO (con offset o local)
@@ -305,8 +310,44 @@
         var text = expiresText(expires, now);
         if (!text) return null;
         var until = isoLocal(parseLocal(expires).getTime() / 1000);   // hora del navegador
-        return {user: d.lock_user, reservation: true, expires: expires, until: until, text: text,
-                title: 'Reservada por ' + d.lock_user + ' hasta ' + until.replace('T', ' ')};
+        var title = kind === 'flash' ? 'Lock del flash de ' + d.lock_user + ' hasta ' + until.replace('T', ' ') +
+                                       ' (no bloquea la consola; volver a flashear lo renueva)'
+                  : kind === 'hold' ? 'En espera para ' + d.lock_user + ' (cola de bench-master) hasta ' + until.replace('T', ' ')
+                  : 'Reservada por ' + d.lock_user + ' hasta ' + until.replace('T', ' ');
+        return {user: d.lock_user, reservation: kind !== 'flash', kind: kind, hold: kind === 'hold', expires: expires,
+                until: until, text: text, session: d.lock_session || null,
+                title: title + (d.lock_session ? ' · sesión de agente' : '')};
+    }
+
+    // ── Sesiones de agente (F2, spec bench-v3 §5) ─────────────────────────
+
+    // Una sesión de GET api/sessions → cómo mostrarla: vivo, o sin señal hace N y se suelta en M (D6).
+    function sessionView(s) {
+        if (!s) return null;
+        var min = function (x) { return Math.max(0, Math.round((x || 0) / 60)); };
+        if (s.status === 'alive') return {cls: 'ok', text: 'vivo', stale: false, title: 'Sesión viva (última señal hace ' + min(s.silent_s) + ' min)'};
+        return {cls: 'warn', stale: true, text: 'sin señal hace ' + min(s.silent_s) + ' min · se suelta en ' + min(s.expires_in) + ' min',
+                title: 'Si no da señales, en ' + min(s.expires_in) + ' min se sueltan sus placas. "Mantener" la renueva.'};
+    }
+
+    // Traspaso al liberar (§5.5): si la nota es del que libera (o de su usuario), por defecto se borra; si es de otro,
+    // se deja.
+    function handoffDefault(noteBy, me) {
+        if (!noteBy || !me) return 'keep';
+        return String(noteBy).split('/')[0] === String(me).split('/')[0] ? 'clear' : 'keep';
+    }
+
+    // Lo mío (yo y mis agentes) que vence en menos de `within` segundos: el aviso de 5 min de "Mis placas".
+    function expiringMine(devices, me, now, within) {
+        within = within == null ? 300 : within;
+        now = now || Date.now() / 1000;
+        if (!me) return [];
+        return (devices || []).filter(function (d) {
+            var l = lockInfo(d, now * 1000);
+            if (!l || !l.reservation || l.hold || ['self', 'owner', 'agent'].indexOf(principalRelation(me, l.user)) < 0) return false;
+            var exp = d.lock_expires_epoch || (parseLocal(l.expires).getTime() / 1000);
+            return exp - now <= within && exp > now;
+        });
     }
 
     // Texto del confirm antes de forzar (escritura con 423, o "forzar" la reserva).
@@ -1656,15 +1697,24 @@
         return h >>> 0;
     }
 
+    // Usuarios del bench (GET api/users, F1): con ellos el dueño es lo de antes de '/' (juan-pablo es un usuario,
+    // no el agente "pablo" de juan) y users.json puede fijar el avatar ({icon, color}) para evitar choques.
+    var knownUsers = null;
+    function setKnownUsers(users) { knownUsers = users && typeof users === 'object' ? users : null; }
+
     function userAvatar(name) {
         var s = String(name || '').trim();
         if (!s) return null;
         var i = s.indexOf('/');
-        if (i < 0) i = s.indexOf('-');
+        if (i < 0 && !knownUsers) i = s.indexOf('-');
         var owner = (i > 0 ? s.slice(0, i) : s).toLowerCase(), agent = i > 0 ? s.slice(i + 1) : '';
         var h = fnv1a(owner);
-        return {owner: owner, agent: agent, icon: AVATAR_ICONS[h % AVATAR_ICONS.length],
-                color: Math.floor(h / AVATAR_ICONS.length) % AVATAR_COLORS,
+        var fixed = (knownUsers && knownUsers[owner] && knownUsers[owner].avatar) || {};
+        var icon = typeof fixed.icon === 'string' && /^[a-z0-9-]+$/.test(fixed.icon) ? fixed.icon
+                 : AVATAR_ICONS[h % AVATAR_ICONS.length];
+        var color = fixed.color >= 0 && fixed.color < AVATAR_COLORS ? fixed.color
+                  : Math.floor(h / AVATAR_ICONS.length) % AVATAR_COLORS;
+        return {owner: owner, agent: agent, icon: icon, color: color,
                 title: agent ? 'Agente ' + agent + ' de ' + owner : owner};
     }
 
@@ -1725,10 +1775,47 @@
 
     // Botón de reserva del monitor según el lock y el par recordado: Reservar (libre), Renovar (mía) o null
     // (de otro: se libera o se fuerza, no se reserva encima).
+    // Qué soy yo (me: principal logueado, "alejo" o "alejo/ota") respecto del dueño de un lock: las reglas del
+    // server (locks.relation, spec bench-v3 §4.3). self/owner/agent pueden escribir, renovar y liberar.
+    function principalRelation(me, holder) {
+        if (!me || !holder) return 'other';
+        if (me === holder) return 'self';
+        var mo = me.split('/')[0], ho = holder.split('/')[0];
+        if (mo !== ho) return 'other';
+        if (me === mo) return 'owner';
+        if (holder === ho) return 'agent';
+        return 'sibling';
+    }
+
     function reserveAction(lock, pairUser) {
         if (!lock) return {label: 'Reservar', renew: false};
-        if (pairUser && lock.user === pairUser) return {label: 'Renovar', renew: true};
+        if (['self', 'owner', 'agent'].indexOf(principalRelation(pairUser, lock.user)) >= 0) {
+            return {label: 'Renovar', renew: true};
+        }
         return null;
+    }
+
+    // ── Usuarios (F1, spec bench-v3 §4.9) ─────────────────────────────────
+
+    // Authorization de un pedido: con login (eb.auth), `Bearer usuario:clave`; si no, el token de la API (legado).
+    function authHeader(auth, token) {
+        if (auth && auth.user && auth.key) return 'Bearer ' + auth.user + ':' + auth.key;
+        return token ? 'Bearer ' + token : null;
+    }
+
+    // Lo que dice /api/version (del bench, o de bench-master) sobre usuarios: si hay (login posible), si es
+    // obligatorio (leer y el WebSocket piden usuario: mode required, o el master con algún bench así).
+    function authMode(version) {
+        var v = version || {};
+        var users = !!(v.users || v.login);
+        return {users: users, required: !!((v.users && v.users.mode === 'required') || v.login)};
+    }
+
+    function parseStoredAuth(text) {
+        try {
+            var a = JSON.parse(text || 'null');
+            return a && typeof a.user === 'string' && typeof a.key === 'string' && a.user && a.key ? a : null;
+        } catch (e) { return null; }
     }
 
     // Link permanente a un evento: abre el monitor con el visor en ese punto del log.
@@ -2408,17 +2495,27 @@
      * → [{owner, total, boards: [{d, lock}], agents: [{agent, holder, boards}]}]; usuarios y agentes en
      * orden alfabético, placas por nombre. Las sesiones con lease (F2) se suman después.
      */
-    function reservationsByUser(devices, now) {
+    // sessions (F2): [{principal, status, bench, ...}] de GET api/sessions de cada bench: cada agente lleva las
+    // suyas (`sessions`), y un agente con sesión y sin placas también aparece.
+    function reservationsByUser(devices, now, sessions) {
         var users = {};
+        var user = function (owner) { return users[owner] = users[owner] || {owner: owner, total: 0, boards: [], agents: {}}; };
+        var agentOf = function (u, a, holder) {
+            return u.agents[a] = u.agents[a] || {agent: a, holder: holder, boards: [], sessions: []};
+        };
         (devices || []).forEach(function (d) {
             var lock = lockInfo(d, now);
             if (!lock) return;
             var a = userAvatar(lock.user);
-            var u = users[a.owner] = users[a.owner] || {owner: a.owner, total: 0, boards: [], agents: {}};
+            var u = user(a.owner);
             u.total++;
             if (!a.agent) { u.boards.push({d: d, lock: lock}); return; }
-            var ag = u.agents[a.agent] = u.agents[a.agent] || {agent: a.agent, holder: lock.user, boards: []};
-            ag.boards.push({d: d, lock: lock});
+            agentOf(u, a.agent, lock.user).boards.push({d: d, lock: lock});
+        });
+        (sessions || []).forEach(function (s) {
+            var p = String(s.principal || ''), i = p.indexOf('/');
+            if (i <= 0) return;
+            agentOf(user(p.slice(0, i)), p.slice(i + 1), p).sessions.push(s);
         });
         var byName = function (x, y) {
             var nx = x.d.device_key || x.d.tty_name || '', ny = y.d.device_key || y.d.tty_name || '';
@@ -2528,7 +2625,9 @@
         activityTotals: activityTotals, activityBarsHtml: activityBarsHtml, benchChips: benchChips, boardCardHtml: boardCardHtml, boardMetaHtml: boardMetaHtml,
         aggregateBuckets: aggregateBuckets, hoursText: hoursText, userAvatar: userAvatar, avatarHtml: avatarHtml,
         flashInfo: flashInfo, copyOptions: copyOptions, busyBoards: busyBoards, resetConfirmText: resetConfirmText,
-        reserveAction: reserveAction, eventHref: eventHref,
+        reserveAction: reserveAction, eventHref: eventHref, principalRelation: principalRelation,
+        sessionView: sessionView, handoffDefault: handoffDefault, expiringMine: expiringMine,
+        setKnownUsers: setKnownUsers, authHeader: authHeader, authMode: authMode, parseStoredAuth: parseStoredAuth,
         cardProps: cardProps, propIcon: propIcon, benchTagHtml: benchTagHtml,
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,

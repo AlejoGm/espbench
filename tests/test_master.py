@@ -618,3 +618,159 @@ def test_end_to_end_real_servers():
     finally:
         msrv.should_exit = True
         bsrv.should_exit = True
+
+
+# ---------- usuarios (spec bench-v3 §4.5 y §7.4) ----------
+
+def _users_doc(mode="optional", **roles):
+    import common
+    doc = common.empty_users_doc(mode)
+    keys = {}
+    for name, role in roles.items():
+        doc, keys[name] = common.users_change(doc, "add", name, role)
+    return doc, {n: f"Bearer {n}:{k}" for n, k in keys.items()}
+
+
+def test_proxy_carries_the_user_to_the_real_bench(tmp_path):
+    """Authorization y X-Espbench-Agent llegan al server.api real por el proxy: la reserva queda a nombre del
+    principal; en mode required, sin header el bench contesta 401 y con él, los datos."""
+    from server import api as bench_api, locks, paths, runstate
+    doc, b = _users_doc("required", alejo="user")
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(__import__("json").dumps(doc))
+    runstate.write("ttyUSB0", {"mac": "AA:BB:CC:DD:EE:FF", "state": "monitoring"})
+    http = httpx.AsyncClient(transport=httpx.ASGITransport(app=bench_api.app))
+
+    async def go():
+        async with master_client(_cache(bench("pi1")), http=http) as c:
+            anon = await c.get("/bench/pi1/api/devices")
+            ok = await c.get("/bench/pi1/api/devices", headers={"Authorization": b["alejo"]})
+            res = await c.post("/bench/pi1/api/device/ttyUSB0/reserve", json={"ttl_s": 60},
+                               headers={"Authorization": b["alejo"], "X-Espbench-Agent": "ota",
+                                        "Origin": "http://localhost:8090"})
+            ticket = await c.post("/bench/pi1/api/ws-ticket", headers={"Authorization": b["alejo"]})
+            return anon, ok, res, ticket
+    anon, ok, res, ticket = run(go())
+    assert anon.status_code == 401 and ok.status_code == 200
+    assert res.status_code == 200, res.text
+    assert locks.read("ttyUSB0").user == "alejo/ota"
+    assert ticket.json()["ticket"]
+
+
+def test_ws_proxy_passes_ticket_and_authorization():
+    up = FakeUpstream([])
+
+    def connect(url, **kw):
+        up.url, up.kw = url, kw
+        return up
+
+    app = create_app(cache=_cache(bench("pi1", url="http://100.1.2.3:8080")), poll_s=0, ws_connect=connect,
+                     allowed_hosts=TC_HOST)
+    with TestClient(app).websocket_connect("/bench/pi1/ws/device/esp-slot1?ticket=abc",
+                                           headers={"Authorization": "Bearer alejo:k"}) as ws:
+        ws.send_text("ping")
+        assert ws.receive_text() == "eco:ping"
+    assert up.url == "ws://100.1.2.3:8080/ws/device/esp-slot1?ticket=abc"
+    assert up.kw["additional_headers"] == {"Authorization": "Bearer alejo:k"}
+
+
+def test_master_login_when_a_bench_is_required(tmp_path):
+    """Si algún bench está en required, la API propia del master pide un usuario de su users.json; sin
+    users.json en el master, nadie entra (falla cerrado). /api/version sigue abierto y lo dice."""
+    doc, b = _users_doc(alejo="admin", bm="archiver")
+    req = bench("pi1", DEV_A)
+    req.users = {"mode": "required", "version": 3}
+    users_file = tmp_path / "master-users.json"
+
+    async def go():
+        async with master_client(_cache(req), users_file=users_file) as c:
+            v = (await c.get("/api/version")).json()
+            no_file = await c.get("/api/devices", headers={"Authorization": b["alejo"]})
+            boot = await c.put("/api/users", json=doc, headers={"Authorization": b["alejo"]})
+            anon = await c.get("/api/devices")
+            ok = await c.get("/api/devices", headers={"Authorization": b["bm"]})
+            bad = await c.get("/api/benches", headers={"Authorization": "Bearer alejo:mal"})
+            who = (await c.get("/api/whoami", headers={"Authorization": b["alejo"]})).json()
+            stale = await c.put("/api/users", json=doc, headers={"Authorization": b["alejo"]})
+            return v, no_file, boot, anon, ok, bad, who, stale
+    v, no_file, boot, anon, ok, bad, who, stale = run(go())
+    assert v["login"] is True and v["users"] is None
+    assert no_file.status_code == 401 and "users.json" in no_file.json()["detail"]["message"]
+    assert boot.status_code == 200 and users_file.exists()
+    assert anon.status_code == 401 and ok.status_code == 200 and bad.status_code == 401
+    assert (who["principal"], who["role"]) == ("alejo", "admin")
+    assert stale.status_code == 409
+
+
+def test_master_open_while_no_bench_requires_login(tmp_path):
+    async def go():
+        async with master_client(_cache(bench("pi1", DEV_A)), users_file=tmp_path / "u.json") as c:
+            return await c.get("/api/devices"), (await c.get("/api/version")).json()
+    devs, v = run(go())
+    assert devs.status_code == 200 and v["login"] is False
+
+
+def test_master_put_users_needs_admin(tmp_path):
+    doc, b = _users_doc(alejo="admin", facu="user")
+    users_file = tmp_path / "u.json"
+    users_file.write_text(__import__("json").dumps(doc))
+    import common
+    newer, _ = common.users_change(doc, "add", "nuevo")
+
+    async def go():
+        async with master_client(_cache(), users_file=users_file) as c:
+            return (await c.put("/api/users", json=newer, headers={"Authorization": b["facu"]}),
+                    await c.put("/api/users", json=newer, headers={"Authorization": b["alejo"]}),
+                    await c.get("/api/users", headers={"Authorization": b["facu"]}))
+    no, yes, listed = run(go())
+    assert no.status_code == 403 and yes.status_code == 200
+    assert set(listed.json()["users"]) == {"alejo", "facu", "nuevo"} and "key_sha256" not in listed.text
+
+
+def test_bench_cache_reads_benches_as_benchmaster(tmp_path, monkeypatch):
+    """El BenchCache por defecto (benches.scan con la config del discovery) manda el Bearer de benchmaster
+    (rol archiver) a cada bench: uno en required no da /api/devices sin él."""
+    import json as _json
+    import client.benches as cb
+    from master.__main__ import bench_authorization
+    cfg = tmp_path / "benches.json"
+    cfg.write_text(_json.dumps({"hosts": ["pi1:8080"], "tailscale": False}))
+    monkeypatch.setenv("ESPBENCH_BENCHES_CONFIG", str(cfg))
+    seen = []
+
+    def get_json(url, timeout, headers=None):
+        seen.append((url, (headers or {}).get("Authorization")))
+        if url.endswith("/api/version"):
+            return {"app": "espbench", "version": "1", "name": "pi1", "users": {"mode": "required", "version": 1}}
+        return [DEV_A]
+    monkeypatch.setattr(cb, "http_get_json", get_json)
+    cache = BenchCache(authorization=bench_authorization(env={"ESPBENCH_MASTER_KEY": "k3y"}), now=Clock())
+    run(cache.refresh())
+    assert ("http://pi1:8080/api/devices", "Bearer benchmaster:k3y") in seen
+    assert cache.get("pi1").bench.users == {"mode": "required", "version": 1}
+    assert bench_authorization(env={}) is None
+    assert bench_authorization(env={"ESPBENCH_MASTER_KEY": "otro:k"}) == "Bearer otro:k"
+    key_file = tmp_path / "master.key"
+    key_file.write_text("k3y\n")
+    assert bench_authorization(key_file, env={}) == "Bearer benchmaster:k3y"
+
+
+def test_pages_ui_files_and_redirects_open_with_login_required(tmp_path):
+    """Con un bench en required, la app (páginas, .js/.css de la UI y las redirecciones de las URLs viejas) sigue
+    abierta: el login está en esas páginas (auth.js). Solo la API propia pide usuario."""
+    req = bench("pi1", DEV_A)
+    req.users = {"mode": "required", "version": 1}
+    http = httpx.AsyncClient(transport=httpx.ASGITransport(app=stale_ui_bench_app()))
+
+    async def go():
+        async with master_client(_cache(req), http=http, users_file=tmp_path / "u.json") as c:
+            return {u: await c.get(u) for u in ("/", "/benches/pi1", "/benches/pi1/esp-slot1", "/ajustes",
+                                                 "/bench/pi1/espbench.js", "/bench/pi1/auth.js", "/shared/auth.js",
+                                                 "/bench/pi1/", "/api/devices", "/api/version")}
+    r = run(go())
+    for u in ("/", "/benches/pi1", "/benches/pi1/esp-slot1", "/ajustes", "/bench/pi1/espbench.js",
+              "/bench/pi1/auth.js", "/shared/auth.js"):
+        assert r[u].status_code == 200, u
+    assert r["/bench/pi1/"].status_code == 307
+    assert r["/api/devices"].status_code == 401 and r["/api/version"].json()["login"] is True
+    assert "data-eb-user" in r["/shared/auth.js"].text

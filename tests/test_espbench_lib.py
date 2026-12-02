@@ -847,3 +847,131 @@ def test_locate_without_any_bench_says_why(tmp_path):
     with pytest.raises(lib.EspbenchError) as e:
         found.locate("NVC3")
     assert e.value.error == "not_found" and "no se encontró ningún bench. Tailscale caído" in e.value.message
+
+
+# ---------- usuarios (spec bench-v3 §4.2/§4.8): user/key/agent en vez del par ----------
+
+def bench_users(mode="optional", **roles) -> dict:
+    import common
+    doc = common.empty_users_doc(mode)
+    keys = {}
+    for name, role in roles.items():
+        doc, keys[name] = common.users_change(doc, "add", name, role)
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    return keys
+
+
+def user_client(bench, tmp_path, user, key, agent="", state="state") -> lib.Client:
+    env = {"ESPBENCH_USER": user, "ESPBENCH_KEY": key, "ESPBENCH_AGENT": agent}
+    config = lib.Config.load(host=bench.host, env=env, cwd=tmp_path, user_config=tmp_path / "no-config.json")
+    return lib.Client(config, poll_s=0.05, state_dir=tmp_path / state)
+
+
+def test_config_user_key_agent(tmp_path):
+    ucfg = tmp_path / "espbench.json"
+    ucfg.write_text(json.dumps({"user": "alejo", "key": "k3y"}))
+    c = lib.Config.load(host="pi", env={"ESPBENCH_AGENT": "ota"}, cwd=tmp_path, user_config=ucfg)
+    assert c.authenticated and c.principal == "alejo/ota" and c.me == "alejo/ota"
+    assert c.headers() == {"Authorization": "Bearer alejo:k3y", "X-Espbench-Agent": "ota"}
+    assert c.creds()["lock_user"] == "alejo/ota" and "k3y" not in c.creds()["lock_token"]
+    # ESPBENCH_USER sin clave: el lock_user de siempre (con ESPBENCH_LOCK_TOKEN)
+    c = lib.Config.load(host="pi", env={"ESPBENCH_USER": "alejo", "ESPBENCH_LOCK_TOKEN": "t"}, cwd=tmp_path,
+                        user_config=tmp_path / "x.json")
+    assert not c.authenticated and c.me == "alejo" and c.creds() == {"lock_user": "alejo", "lock_token": "t"}
+    assert c.headers() == {}
+
+
+def test_user_reserve_send_release_as_principal(bench, board, tmp_path):
+    keys = bench_users(alejo="user")
+    c = user_client(bench, tmp_path, "alejo", keys["alejo"], agent="ota")
+    b = c.resolve("sim-board", write=True)
+    r = c.reserve(b, 600)
+    assert r["user"] == "alejo/ota" and locks.read("ttyUSB0").token == locks.AUTH_TOKEN
+    assert c.summarize(c.resolve("sim-board").info)["available"]          # la tengo yo
+    c.send(b, "help")                                                       # require_reservation con principal
+    w = c.whoami()
+    assert (w["principal"], w["role"], w["auth"]) == ("alejo/ota", "user", "user")
+    # un hermano no la toca; el usuario sí la libera
+    sib = user_client(bench, tmp_path, "alejo", keys["alejo"], agent="otro", state="s2")
+    with pytest.raises(lib.EspbenchError) as e:
+        sib.send(sib.resolve("sim-board", write=True), "x")
+    assert e.value.error == "locked"
+    owner = user_client(bench, tmp_path, "alejo", keys["alejo"], state="s3")
+    owner.release(owner.resolve("sim-board", write=True))
+    assert locks.read("ttyUSB0") is None
+
+
+def test_user_flash_over_tcp(bench, board, tmp_path):
+    keys = bench_users(alejo="user")
+    c = user_client(bench, tmp_path, "alejo", keys["alejo"], agent="ci")
+    r = c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)
+    assert r["ok"], r
+    assert locks.read("ttyUSB0").user == "alejo/ci"
+    ev = c.board_events("AABBCCDDEE01", types="flash")["events"][-1]
+    assert ev["detail"]["user"] == "alejo/ci" and ev["detail"]["auth"] == "user"
+
+
+def test_wrong_key_is_auth(bench, board, tmp_path):
+    bench_users(alejo="user")
+    c = user_client(bench, tmp_path, "alejo", "mal")
+    with pytest.raises(lib.EspbenchError) as e:
+        c.whoami()
+    assert errcode(e) == ("auth", 10)
+
+
+def test_required_mode_reads_need_the_key(bench, board, tmp_path):
+    keys = bench_users("required", alejo="user")
+    with pytest.raises(lib.EspbenchError) as e:
+        make_client(bench, tmp_path).devices()
+    assert e.value.error == "auth"
+    assert user_client(bench, tmp_path, "alejo", keys["alejo"]).devices()
+
+
+def test_user_on_bench_without_users_uses_the_derived_pair(bench, board, tmp_path):
+    """Sin users.json el bench ignora el Bearer y toma el par derivado de la clave: el lock queda a nombre del
+    principal y el mismo cliente lo suelta."""
+    c = user_client(bench, tmp_path, "alejo", "k3y", agent="ota")
+    b = c.resolve("sim-board", write=True)
+    assert c.reserve(b, 600)["user"] == "alejo/ota"
+    assert locks.read("ttyUSB0").token == lib.derived_lock_token("alejo", "k3y")
+    c.release(b)
+    assert locks.read("ttyUSB0") is None
+
+
+# ---------- F2: sesión de agente (spec bench-v3 §5) ----------
+
+def session_client(bench, tmp_path, user, key, agent, session, state="state"):
+    env = {"ESPBENCH_USER": user, "ESPBENCH_KEY": key, "ESPBENCH_AGENT": agent, "ESPBENCH_SESSION": session,
+           "ESPBENCH_PURPOSE": "OTA del PR 123"}
+    config = lib.Config.load(host=bench.host, env=env, cwd=tmp_path, user_config=tmp_path / "no-config.json")
+    return lib.Client(config, poll_s=0.05, state_dir=tmp_path / state)
+
+
+def test_session_rides_on_every_request_and_binds_the_locks(bench, board, tmp_path):
+    from server import sessions
+    keys = bench_users(alejo="user")
+    c = session_client(bench, tmp_path, "alejo", keys["alejo"], "ota", "sess-1234-abcd")
+    assert c.config.headers()["X-Espbench-Session"] == "sess-1234-abcd"
+    c.devices()                                                     # una lectura ya la registra
+    s = sessions.get("sess-1234-abcd")
+    assert s["principal"] == "alejo/ota" and s["purpose"] == "OTA del PR 123"
+    b = c.resolve("sim-board", write=True)
+    assert c.reserve(b, 600)["session"] == "sess-1234-abcd"
+    r = c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)
+    assert r["ok"] and locks.read("ttyUSB0").session == "sess-1234-abcd"     # la reserva sigue, con su sesión
+    assert lib.agents_load(tmp_path / "state")["sess-1234-abcd"]["hosts"] == [c.config.base_url]
+    hb = c.heartbeat("sess-1234-abcd")["session"]
+    assert hb["status"] == "alive" and hb["boards"][0]["tty"] == "ttyUSB0"
+    assert c.end_session("sess-1234-abcd")["released"] == ["ttyUSB0"]
+    assert locks.read("ttyUSB0") is None
+
+
+def test_flash_without_session_is_a_4h_flash_lock(bench, board, tmp_path):
+    keys = bench_users(alejo="user")
+    c = user_client(bench, tmp_path, "alejo", keys["alejo"])
+    assert c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)["ok"]
+    lock = locks.read("ttyUSB0")
+    assert lock.kind == "flash" and lock.session is None and lock.expires > time.time() + 3.9 * 3600
+    d = c.resolve("sim-board").info
+    assert d["lock_kind"] == "flash"

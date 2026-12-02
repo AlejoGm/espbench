@@ -82,6 +82,11 @@ def properties_file() -> pathlib.Path:
     return meta_dir() / "properties.json"
 
 
+def users_file() -> pathlib.Path:
+    """Usuarios fijos con clave y rol (users.py, docs/specs/bench-v3.md §4.1). Sin el archivo, auth como siempre."""
+    return meta_dir() / "users.json"
+
+
 def wifi_conf() -> pathlib.Path:
     """WiFi del banco (benchwifi, espbench-wifi setup): IFACE, SSID, CHANNEL. Sin la clave (vive en el keyfile de NM)."""
     return esp_base() / "wifi.conf"

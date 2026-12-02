@@ -832,3 +832,227 @@ def test_help_groups_commands_by_flow(capsys):
         espbench.build_parser().parse_args(["--help"])
     out = capsys.readouterr().out
     assert "comandos por flujo" in out and "reparar     ack, restart-session" in out
+
+
+# ---------- usuarios: whoami, users add/list/push (spec bench-v3 §4.6, §4.8) ----------
+
+def _bench_users(**roles):
+    import common
+    from server import paths
+    doc = common.empty_users_doc()
+    keys = {}
+    for name, role in roles.items():
+        doc, keys[name] = common.users_change(doc, "add", name, role)
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    return keys
+
+
+def test_whoami(cli, monkeypatch):
+    keys = _bench_users(alejo="admin")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.setenv("ESPBENCH_AGENT", "ota")
+    code, r = cli("whoami", user="alejo")
+    assert code == 0 and r["principal"] == "alejo/ota"
+    (b,) = r["benches"]
+    assert b["ok"] and (b["principal"], b["role"], b["mode"]) == ("alejo/ota", "admin", "optional")
+    monkeypatch.setenv("ESPBENCH_KEY", "mal")
+    code, r = cli("whoami", user="alejo")
+    assert code == 0 and r["benches"][0]["error"] == "auth"
+
+
+def test_users_add_list_push(cli, monkeypatch, tmp_path):
+    from server import users
+    monkeypatch.setenv("ESPBENCH_USERS_FILE", str(tmp_path / "users.json"))
+    code, r = cli("users", "add", "alejo", "--role", "admin")
+    assert code == 0 and r["key"] and r["version"] == 1
+    key = r["key"]
+    code, r = cli("users", "add", "facu")
+    assert code == 0
+    assert oct((tmp_path / "users.json").stat().st_mode & 0o777) == "0o600"
+    code, r = cli("users", "list")
+    assert set(r["doc"]["users"]) == {"alejo", "facu"} and key not in json.dumps(r)
+    code, r = cli("users", "add", "Mal")
+    assert (code, r["error"]) == (1, "bad_request")
+    # push: bench sin users.json y sin token → bootstrap con un admin del archivo
+    monkeypatch.setenv("ESPBENCH_KEY", key)
+    code, r = cli("users", "push", user="alejo")
+    assert code == 0 and r["pushed"] == [{"bench": r["pushed"][0]["bench"], "ok": True, "version": 2}]
+    assert set(users.load()["users"]) == {"alejo", "facu"}
+    code, r = cli("users", "push", user="alejo")                   # misma versión: el bench no la pisa
+    assert code == 1 and r["pushed"][0]["error"] == "stale_version"
+    code, r = cli("users", "role", "facu", "archiver", user="alejo")
+    assert code == 0 and cli("users", "push", user="alejo")[0] == 0
+    assert users.load()["users"]["facu"]["role"] == "archiver"
+
+
+def test_users_push_bootstrap_with_api_token(cli, monkeypatch, tmp_path):
+    """Un bench sin users.json y con api_token: el primer push va con el token (el Bearer usuario:clave da 401)."""
+    from server import paths, users
+    paths.api_token_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.api_token_file().write_text("s3cret")
+    monkeypatch.setenv("ESPBENCH_USERS_FILE", str(tmp_path / "users.json"))
+    key = cli("users", "add", "alejo", "--role", "admin")[1]["key"]
+    monkeypatch.setenv("ESPBENCH_KEY", key)
+    monkeypatch.setenv("ESPBENCH_TOKEN", "s3cret")
+    code, r = cli("users", "push", user="alejo")
+    assert code == 0, r
+    assert "alejo" in users.load()["users"]
+
+
+def test_mine_with_user_and_agents(cli, monkeypatch):
+    keys = _bench_users(alejo="user")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.setenv("ESPBENCH_AGENT", "ota")
+    assert cli("reserve", "sim-board", user="alejo")[0] == 0
+    monkeypatch.delenv("ESPBENCH_AGENT")
+    code, r = cli("mine", user="alejo")
+    assert code == 0 and r["devices"] == []
+    code, r = cli("mine", "--agents", user="alejo")
+    assert [d["lock_user"] for d in r["devices"]] == ["alejo/ota"]
+
+
+# ---------- F2: agent start|ping|stop, agents, release --agent/--all ----------
+
+def test_agent_lifecycle(cli, monkeypatch):
+    from server import sessions
+    keys = _bench_users(alejo="user")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    code, r = cli("agent", "start", "ota", "--purpose", "OTA del PR 123", user="alejo")
+    assert code == 0 and r["principal"] == "alejo/ota" and "ESPBENCH_SESSION=" + r["session"] in r["export"]
+    sid = r["session"]
+    monkeypatch.setenv("ESPBENCH_AGENT", "ota")
+    monkeypatch.setenv("ESPBENCH_SESSION", sid)
+    monkeypatch.setenv("ESPBENCH_PURPOSE", "OTA del PR 123")
+    assert cli("reserve", "sim-board", user="alejo")[0] == 0
+    code, r = cli("agent", "ping", user="alejo")
+    assert code == 0 and r["benches"][0]["session"]["boards"][0]["tty"] == "ttyUSB0"
+    code, r = cli("agents", user="alejo")
+    (s,) = r["sessions"]
+    assert s["principal"] == "alejo/ota" and s["purpose"] == "OTA del PR 123" and s["status"] == "alive"
+    code, r = cli("agent", "stop", user="alejo")
+    assert code == 0 and r["benches"][0]["released"] == ["ttyUSB0"] and sessions.get(sid) is None
+    assert locks.read("ttyUSB0") is None
+
+
+def test_agent_needs_user_and_session(cli, monkeypatch):
+    code, r = cli("agent", "start", "ota")
+    assert (code, r["error"]) == (1, "bad_request")
+    keys = _bench_users(alejo="user")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.delenv("ESPBENCH_SESSION", raising=False)
+    assert cli("agent", "ping", user="alejo")[1]["error"] == "bad_request"
+    assert cli("agent", "start", "Mal Nombre", user="alejo")[1]["error"] == "bad_request"
+
+
+def test_release_agent_and_all(cli, monkeypatch, bench):
+    keys = _bench_users(alejo="user")
+    bench.add_board(tty="ttyUSB1", mac="AA:BB:CC:DD:EE:02", key="otra")
+    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    monkeypatch.setenv("ESPBENCH_AGENT", "a")
+    assert cli("reserve", "sim-board", user="alejo")[0] == 0
+    monkeypatch.setenv("ESPBENCH_AGENT", "b")
+    assert cli("reserve", "otra", user="alejo")[0] == 0
+    monkeypatch.delenv("ESPBENCH_AGENT")
+    code, r = cli("release", "--agent", "a", user="alejo")
+    assert code == 0 and [x["holder"] for x in r["released"]] == ["alejo/a"]
+    assert locks.read("ttyUSB0") is None and locks.read("ttyUSB1").user == "alejo/b"
+    code, r = cli("release", "--all", user="alejo")
+    assert code == 0 and [x["holder"] for x in r["released"]] == ["alejo/b"] and locks.read("ttyUSB1") is None
+    assert cli("release", user="alejo")[1]["error"] == "bad_request"
+
+
+# ---------- pick --wait: la cola de bench-master (D11) ----------
+
+class _FakeMaster:
+    """Un bench-master de mentira por HTTP: POST /api/queue deja la entrada esperando; el GET con wait la da por
+    retenida después de poner un hold de verdad en el bench (como el scheduler del master)."""
+
+    def __init__(self, bench, hold, scheduler_auth):
+        import http.server
+        import threading
+        fake = self
+        self.calls = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, obj, code=200):
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                fake.calls.append(("POST", self.path, body, self.headers.get("Authorization")))
+                fake.entry = {"id": "q1", "principal": "alejo", "filter": body.get("filter"), "state": "waiting",
+                              "position": 1}
+                self._send({"ok": True, "entry": fake.entry})
+
+            def do_GET(self):
+                fake.calls.append(("GET", self.path, None, None))
+                if hold and fake.entry["state"] == "waiting":
+                    from server import api
+                    import asyncio
+                    asyncio.run(api.device_hold("ttyUSB0", {"principal": "alejo"}, authorization=scheduler_auth))
+                    fake.entry.update(state="held", hold={"bench": "sim", "url": bench.host, "tty": "ttyUSB0",
+                                                          "mac": "AA:BB:CC:DD:EE:01"})
+                self._send({"ok": True, "entry": fake.entry})
+
+            def do_DELETE(self):
+                fake.calls.append(("DELETE", self.path, None, None))
+                self._send({"ok": True})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+def test_pick_wait_end_to_end(cli, monkeypatch, bench):
+    """Sin placa libre: a la cola; el master la retiene (hold de verdad en el bench) y el CLI la reclama con su clave."""
+    import common
+    from server import paths
+    doc = common.empty_users_doc()
+    doc, key = common.users_change(doc, "add", "alejo")
+    doc, skey = common.users_change(doc, "add", "scheduler", "scheduler")
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    master = _FakeMaster(bench, hold=True, scheduler_auth=f"Bearer scheduler:{skey}")
+    try:
+        monkeypatch.setenv("ESPBENCH_MASTER", master.url)
+        monkeypatch.setenv("ESPBENCH_KEY", key)
+        code, r = cli("pick", "--wait", "30s", "--where", "chip=esp32-c3", "--ttl", "10m", user="alejo")
+        assert code == 0, r
+        assert r["queued"] and r["reserved"] and r["lock_user"] == "alejo" and r["tty"] == "ttyUSB0"
+        lock = locks.read("ttyUSB0")
+        assert lock.kind is None and lock.user == "alejo"
+        assert master.calls[0][0] == "POST" and master.calls[0][2]["filter"] == "chip:esp32-c3"
+        assert master.calls[0][3] == f"Bearer alejo:{key}"
+    finally:
+        master.close()
+
+
+def test_pick_wait_timeout_leaves_the_queue(cli, monkeypatch, bench):
+    import common
+    from server import paths
+    doc, key = common.users_change(common.empty_users_doc(), "add", "alejo")
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    master = _FakeMaster(bench, hold=False, scheduler_auth=None)
+    try:
+        monkeypatch.setenv("ESPBENCH_MASTER", master.url)
+        monkeypatch.setenv("ESPBENCH_KEY", key)
+        code, r = cli("pick", "--wait", "1s", "--where", "chip=esp32-c3", user="alejo")
+        assert (code, r["error"]) == (4, "queue_timeout")
+        assert master.calls[-1][0] == "DELETE"
+        monkeypatch.delenv("ESPBENCH_MASTER")
+        assert cli("pick", "--wait", "1s", "--where", "chip=esp32-c3", user="alejo")[1]["error"] == "bad_request"
+    finally:
+        master.close()

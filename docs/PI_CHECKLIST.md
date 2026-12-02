@@ -145,3 +145,30 @@ disco lleno de verdad.
 - [ ] Reiniciar el master con un bench apagado: el historial de ese bench se sigue viendo (sale del disco).
 - [ ] Medir el disco de la sensibox (`du -sh /opt/esp/archive`, `/api/bench/health`) a la semana, para confirmar los
       180 días de `--archive-days` (D10).
+
+## P6 — usuarios (spec bench-v3 F1)
+
+- [ ] `sudo espbench-admin users add <vos> --role admin` imprime la clave una vez; `meta/users.json` queda 644 y del
+      dueño de `meta/` (el api lo puede reemplazar con `PUT /api/users`). `espbench-admin users list` sin claves.
+- [ ] `mode: optional`: el dashboard muestra "Entrar"; con login, reservar desde el monitor deja
+      `🔒 <usuario>` y el evento `reserve` con `auth: user`. Un `.flashcfg.json` viejo (par) sigue flasheando.
+- [ ] `ESPBENCH_USER`/`ESPBENCH_KEY`/`ESPBENCH_AGENT=prueba` en la Mac: `espbench whoami --json` válido en el bench,
+      `espbench flash <dev> --verify` deja el lock `<usuario>/prueba:~auth` (`cat /opt/esp/locks/<tty>`).
+- [ ] `sudo espbench-admin users mode required`: sin login el dashboard pide entrar (también para leer), el log en
+      vivo conecta con ticket (`?ticket=` en la pestaña Network) y `curl :8080/api/devices` da 401.
+- [ ] bench-master en la sensibox con `$ESP_BASE/master.key` (clave de `benchmaster`, rol archiver): con un bench en
+      `required` sigue viendo sus placas; su página pide login; el monitor de una placa por el proxy anda (log en
+      vivo con ticket). `espbench users push` (con `ESPBENCH_MASTER`) llega a los benches y al master.
+
+## P7 — sesiones de agente y cola (spec bench-v3 F2 y D11)
+
+- [ ] `eval "$(espbench agent start prueba)"`, `espbench reserve <dev>`: `cat /opt/esp/locks/<tty>` termina en
+      `:<sesión>`; `/opt/esp/meta/sessions/<sesión>.json` existe (dueño `sfypi`, 666). Sin `agent ping` 15 min:
+      Reservas del master la muestra "sin señal" y (con notificaciones) avisa al dueño; "Mantener" la renueva. Sin
+      nada 20 min: el reaper suelta la placa (evento `release` `lease_expired`) y borra el archivo.
+- [ ] `espbench agent stop`: suelta la reserva en todos los benches donde se usó la sesión.
+- [ ] Flash con `deploy.py` (sin sesión): el lock queda `...:<exp>:<MAC>::flash` y vence a las 4 h; la consola del
+      dashboard de otro usuario sigue escribiendo (no bloquea); un replug no lo borra (`esp32_tmux.sh`).
+- [ ] Cola: con un usuario de rol `scheduler` y `$ESP_BASE/master-scheduler.key` en la sensibox, `espbench pick
+      --where chip=<algo ocupado> --wait 10m` espera; al liberar la placa (otro `release`), en un poll del master
+      queda `hold` a tu nombre y el CLI la reserva. Un hold que nadie reclama vence a los 5 min.

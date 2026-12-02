@@ -13,13 +13,18 @@
 #                                             = espbench-update (sin ref: al PIN o al último release)
 #   espbench-admin master enable|disable|status
 #                                             = espbench-master
+#   espbench-admin users add <usuario> [--role user|admin|archiver|scheduler] [--name "Nombre"]
+#   espbench-admin users list [--json] | reset|rm|disable|enable <usuario> | role <usuario> <rol>
+#   espbench-admin users mode optional|required
+#                                             usuarios del bench (meta/users.json; server/users.py). add y reset
+#                                             imprimen la clave una sola vez. Todo salvo list necesita root
 set -euo pipefail
 
 BASE="${ESP_BASE:-/opt/esp}"
 PYTHON="${ESPBENCH_PYTHON:-$BASE/venv/bin/python}"
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-1}"
 }
 
@@ -60,6 +65,18 @@ case "$cmd" in
   master)
     [ $# -ge 1 ] || { echo "espbench-admin master enable|disable|status" >&2; exit 1; }
     exec espbench-master "$@" ;;
+  users)
+    [ $# -ge 1 ] || { echo "espbench-admin users add|list|reset|rm|role|mode|disable|enable ..." >&2; exit 1; }
+    case "$1" in
+      list|-h|--help) ;;
+      add|reset|rm|role|mode|disable|enable)
+        if [ "$(id -u)" -ne 0 ] && [ -z "${ESPBENCH_ADMIN_TEST:-}" ]; then
+          echo "espbench-admin users $1: hay que correrlo como root (sudo)" >&2; exit 1
+        fi ;;
+      *) echo "espbench-admin users: comando desconocido: $1" >&2; exit 1 ;;
+    esac
+    cd "$BASE"
+    ESP_BASE="$BASE" exec "$PYTHON" -m server.users "$@" ;;
   -h|--help|help)
     usage 0 ;;
   *)

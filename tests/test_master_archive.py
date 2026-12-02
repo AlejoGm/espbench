@@ -476,3 +476,24 @@ def test_tail_data_is_base64_lines(env):
     r = httpx.get(env.url + "/api/archive/tail", params={"path": f"devices/{MAC2}/output.log", "offset": 0}).json()
     assert base64.b64decode(r["data"]).endswith(b"> hola\n") and r["session"] == log.session_id
     log.close()
+
+
+def test_archiver_reads_as_benchmaster_unless_overridden(tmp_path, monkeypatch):
+    """F1: sin --archive-auth-file ni ESPBENCH_ARCHIVE_AUTH, el archiver lee con la credencial de benchmaster del master
+    (--users-key-file / ESPBENCH_MASTER_KEY, rol archiver); el archivo y el env la pisan."""
+    from master.__main__ import bench_authorization, make_archiver
+    import types
+    monkeypatch.delenv(archive.AUTH_ENV, raising=False)
+    bm = bench_authorization(env={"ESPBENCH_MASTER_KEY": "k3y"})
+    args = types.SimpleNamespace(archive_dir=str(tmp_path / "arch"), archive_days=180, archive_auth_file=None)
+    a = make_archiver(args, cache=None, authorization=bm)
+    assert a.auth() == "Bearer benchmaster:k3y" and a._headers() == {"Authorization": "Bearer benchmaster:k3y"}
+    monkeypatch.setenv(archive.AUTH_ENV, "Bearer s3cret")
+    assert a.auth() == "Bearer s3cret"
+    f = tmp_path / "auth"
+    f.write_text("Bearer otro\n")
+    args.archive_auth_file = str(f)
+    assert make_archiver(args, cache=None, authorization=bm).auth() == "Bearer otro"
+    monkeypatch.delenv(archive.AUTH_ENV)
+    assert make_archiver(types.SimpleNamespace(archive_dir=str(tmp_path / "a2"), archive_days=180,
+                                               archive_auth_file=None), cache=None).auth() is None

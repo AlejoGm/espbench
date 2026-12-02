@@ -39,7 +39,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from common import recv_msg, send_msg, sha256_file
-from server import auth, locks, paths, taglog
+from server import auth, locks, paths, sessions, taglog, users
 from server.flash import build_esptool_cmd, find_esptool_cmd, read_mac, run_cmd
 from server.device import Device, DeviceState, InvalidTransition
 
@@ -105,6 +105,61 @@ def authenticate(header: dict, token: str) -> None:
         raise RequestRejected({"ok": False, "error": "unauthorized"})
 
 
+@dataclasses.dataclass
+class FlashAuth:
+    """Quién pide el flash: el holder del lock (user, token) y cómo se identificó (`how`: user | pair, para el
+    evento). Con usuario, `user` es el principal y `token` el centinela ~auth (locks.AUTH_TOKEN)."""
+    user: str
+    token: str
+    how: str
+    session: Optional[str] = None     # sesión de agente (F2): el lock del flash muere con ella
+
+
+def flash_auth(header: dict, cfg: dict) -> FlashAuth:
+    """docs/specs/bench-v3.md §4.2: si el header trae `user` + `key` (y opcional `agent`), se validan contra
+    users.json y reemplazan al token y al par. Si no, el camino de siempre (token + lock_user/lock_token), que en
+    mode required solo vale con el api_token (admin heredado, §4.7)."""
+    if header.get("user") or header.get("key"):
+        try:
+            doc = users.load()
+        except users.UsersConfigError as e:
+            taglog.error(TAG, f"users.json ilegible, rechazando: {e}")
+            raise RequestRejected({"ok": False, "error": "auth_config", "message": f"users.json del bench: {e}"})
+        if doc is None:
+            raise RequestRejected({"ok": False, "error": "unauthorized",
+                                   "message": "este bench no tiene usuarios (users.json): usá lock_user/lock_token"})
+        try:
+            ident = auth.check_user(doc, header.get("user"), header.get("key"), header.get("agent"))
+        except auth.Denied as e:
+            taglog.warn(TAG, f"usuario rechazado: {e.message}")
+            raise RequestRejected({"ok": False, "error": "unauthorized" if e.status == 401 else e.error,
+                                   "message": e.message})
+        if auth.allowed(ident, "write") is not None:
+            raise RequestRejected({"ok": False, "error": "forbidden",
+                                   "message": f"{ident.principal} ({ident.role}) no puede flashear"})
+        sid = str(header.get("session") or "").strip() or None
+        if sid:
+            try:
+                sessions.touch(sid, ident.principal)
+            except sessions.SessionError as e:
+                raise RequestRejected({"ok": False, "error": e.error, "message": e.message})
+        return FlashAuth(ident.principal, locks.AUTH_TOKEN, "user", sid)
+    if users.mode() == "required":
+        token = flash_token(cfg)
+        if not token or not auth.same_secret(str(header.get("token") or ""), token):
+            taglog.warn(TAG, "bench con usuarios obligatorios y pedido sin usuario, rechazando")
+            raise RequestRejected({"ok": False, "error": "unauthorized",
+                                   "message": "este bench pide usuario: user/key (ESPBENCH_USER/ESPBENCH_KEY)"})
+    else:
+        authenticate(header, flash_token(cfg))
+    user = str(header.get("lock_user") or "").strip()
+    token = str(header.get("lock_token") or "").strip()
+    if token == locks.AUTH_TOKEN:
+        raise RequestRejected({"ok": False, "error": "lock_credentials_required",
+                               "message": "lock_token no puede ser '~auth'"})
+    return FlashAuth(user, token, "pair")
+
+
 def flash_token(cfg: dict) -> str:
     """--token manda; si no, el de /opt/esp/api_token (el mismo del API, A2).
     Si el archivo existe pero no se puede leer, falla cerrado."""
@@ -129,14 +184,21 @@ def validate_action(header: dict) -> str:
 # ---------- 2. lock por device ----------
 
 class LockStore:
-    """Lock de uso de un device (locks.py): "user:token[:expires[:mac]]". Un
-    usuario lo toma al flashear y solo él (o un unlock con el mismo par) lo
-    suelta. Si ya era suyo (una reserva), conserva el vencimiento y la MAC:
-    flashear no convierte la reserva en un lock permanente. Uno vencido no
-    existe."""
+    """Lock de uso de un device (locks.py). Lo toma quien flashea (el principal con `~auth`, o el par); lo sueltan
+    él, su usuario o su agente (locks.relation, spec bench-v3 §4.3). Si ya era suyo (una reserva), conserva el
+    vencimiento y la MAC: flashear no convierte la reserva en otra cosa. Uno vencido no existe.
 
-    def __init__(self, tty_name: str):
+    El lock del flash (D7, spec §5.2) ya no es permanente: con sesión de agente vence con la sesión (y a las 24 h
+    como tope); sin sesión (un humano con deploy.py) es de 4 h, y volver a flashear lo renueva. Es tipo `flash`:
+    no bloquea la consola de los demás, como el permanente de antes."""
+
+    FLASH_HOLD_S = 4 * 3600
+    SESSION_FLASH_S = 24 * 3600
+
+    def __init__(self, tty_name: str, mac: Optional[str] = None, now: Callable[[], float] = time.time):
         self.tty_name = tty_name
+        self.mac = locks.normalize_mac(mac)
+        self._now = now
 
     def unlock(self, user: str, token: str) -> dict:
         if not user or not token:
@@ -144,34 +206,53 @@ class LockStore:
         with locks.exclusive(self.tty_name):
             lock = locks.read(self.tty_name)
             if lock is not None:
-                if not lock.owned_by(user, token):
+                rel = locks.relation(lock, user, token)
+                if rel == locks.SIBLING:
+                    return {"ok": False, "error": "device_locked", "message": f"la tiene tu agente '{lock.user}'"}
+                if rel not in locks.MINE:
                     return {"ok": False, "error": "token_mismatch", "message": "Par user/token incorrecto"}
                 locks.remove(self.tty_name)
         return {"ok": True, "message": "desbloqueado"}
 
-    def acquire(self, user: str, token: str) -> None:
+    def _flash_lock(self, user: str, token: str, session: Optional[str]) -> locks.Lock:
+        ttl = self.SESSION_FLASH_S if session else self.FLASH_HOLD_S
+        return locks.Lock(user, token, int(self._now()) + ttl, self.mac, session, locks.FLASH)
+
+    def acquire(self, user: str, token: str, session: Optional[str] = None) -> None:
         if not user or not token:
             taglog.warn(TAG, "lock_user/lock_token ausente, rechazando")
             raise RequestRejected({"ok": False, "error": "lock_credentials_required",
-                                   "message": "Configurá 'lock_user' y 'lock_token' en .flashcfg.json > remote"})
-        if not locks.valid_credential(user) or not locks.valid_credential(token):
+                                   "message": "Configurá user/key (o 'lock_user' y 'lock_token' en .flashcfg.json "
+                                              "> remote)"})
+        if token != locks.AUTH_TOKEN and (not locks.valid_credential(user) or not locks.valid_credential(token)):
             raise RequestRejected({"ok": False, "error": "lock_credentials_required",
                                    "message": "lock_user y lock_token no pueden tener saltos de línea"})
         with locks.exclusive(self.tty_name):
             lock = locks.read(self.tty_name)
             if lock is not None:
-                if lock.user != user:
-                    taglog.warn(TAG, f"device bloqueado por '{lock.user}', rechazando '{user}'")
-                    raise RequestRejected({"ok": False, "error": "device_locked",
-                                           "message": f"Dispositivo bloqueado por '{lock.user}'"})
-                if lock.token != token:
+                rel = locks.relation(lock, user, token)
+                if rel == locks.MISMATCH:
                     taglog.warn(TAG, f"token incorrecto para '{user}'")
                     raise RequestRejected({"ok": False, "error": "token_mismatch", "message": "Token incorrecto"})
-                if lock.reservation:
-                    taglog.info(TAG, f"lock de '{user}': su reserva sigue (vence {lock.expires_iso()})")
+                if rel == locks.SIBLING:
+                    taglog.warn(TAG, f"device de '{lock.user}', agente hermano de '{user}': rechazando")
+                    raise RequestRejected({"ok": False, "error": "device_locked",
+                                           "message": f"La tiene tu agente '{lock.user}'"})
+                if rel == locks.OTHER:
+                    taglog.warn(TAG, f"device bloqueado por '{lock.user}', rechazando '{user}'")
+                    what = "en espera para" if lock.hold else "bloqueado por"
+                    raise RequestRejected({"ok": False, "error": "device_locked",
+                                           "message": f"Dispositivo {what} '{lock.user}'"})
+                if lock.reservation and not lock.hold:
+                    taglog.info(TAG, f"lock de '{lock.user}': su reserva sigue (vence {lock.expires_iso()})")
                     return
-            locks.write(self.tty_name, locks.Lock(user, token))
-        taglog.info(TAG, f"lock adquirido por '{user}'")
+                if not lock.hold and rel != locks.SELF:
+                    # el flash de otro principal del mismo usuario: el lock sigue siendo de quien lo tenía, renovado
+                    locks.write(self.tty_name, self._flash_lock(lock.user, lock.token, lock.session))
+                    taglog.info(TAG, f"lock de '{lock.user}': lo usa '{user}' (mismo usuario), renovado")
+                    return
+            locks.write(self.tty_name, self._flash_lock(user, token, session))
+        taglog.info(TAG, f"lock del flash de '{user}'" + (f" (sesión {session})" if session else " (4 h)"))
 
 
 # ---------- 3. artefacto ----------
@@ -386,15 +467,17 @@ def purge_binaries(jobdir: pathlib.Path) -> None:
             taglog.warn(TAG, f"no se pudo borrar {p}: {e}")
 
 
-def record_flash_event(device: Device, job_id: str, user: str, resp: dict) -> Optional[str]:
-    """Evento `flash` en events.jsonl, con la respuesta final (éxito o fallo).
-    Devuelve su cursor (None si no se pudo registrar)."""
+def record_flash_event(device: Device, job_id: str, user: str, resp: dict,
+                       how: Optional[str] = None) -> Optional[str]:
+    """Evento `flash` en events.jsonl, con la respuesta final (éxito o fallo). `user` es el principal (o el
+    lock_user del par) y `how`, cómo se identificó (user | pair). Devuelve su cursor (None si no se pudo registrar)."""
     ok = bool(resp.get("ok"))
+    detail = {"job_id": job_id, "ok": ok, "status": resp.get("status") or ("exitoso" if ok else "fallido"),
+              "error": resp.get("error"), "user": user}
+    if how:
+        detail["auth"] = how
     try:
-        return device.device_log.event("flash", {
-            "job_id": job_id, "ok": ok,
-            "status": resp.get("status") or ("exitoso" if ok else "fallido"),
-            "error": resp.get("error"), "user": user})
+        return device.device_log.event("flash", detail)
     except Exception as e:
         taglog.warn(TAG, f"no se pudo registrar el evento flash: {e}")
         return None
@@ -434,16 +517,15 @@ def handle_control(sock, cfg: dict, mon, device: Device, tools: Optional[FlashTo
 
     try:
         header = recv_msg(sock)
-        authenticate(header, flash_token(cfg))
+        who = flash_auth(header, cfg)
         action = validate_action(header)
-        lock_store = LockStore(device.tty_name)
-        user = header.get("lock_user", "").strip()
-        token = header.get("lock_token", "").strip()
+        lock_store = LockStore(device.tty_name, device.mac)
+        user, token = who.user, who.token
         if action == "unlock":
             send_msg(sock, lock_store.unlock(user, token))
             return
         check_flashable(device)
-        lock_store.acquire(user, token)
+        lock_store.acquire(user, token, who.session)
     except RequestRejected as r:
         send_msg(sock, r.response)
         return
@@ -470,7 +552,7 @@ def handle_control(sock, cfg: dict, mon, device: Device, tools: Optional[FlashTo
         """Evento `flash` + result.json, con el cursor del evento en la respuesta.
         Va ANTES de reanudar el monitor: si no, el primer boot del firmware nuevo
         podría quedar con un cursor anterior al del flash (--since flash no lo ve)."""
-        cursor = record_flash_event(device, job_id, user, resp)
+        cursor = record_flash_event(device, job_id, user, resp, who.how)
         if cursor:
             resp = {**resp, "cursor": cursor}
         write_result(jobdir, meta, resp)
