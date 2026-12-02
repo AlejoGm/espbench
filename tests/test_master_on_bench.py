@@ -110,8 +110,12 @@ def test_enable_run_disable(bench):
     assert "systemctl enable --now bench-master" in bench.calls()
     bench.run("run")
     assert bench.calls()[-1] == (f"python -m master --host 100.64.0.10 --port 8090 "
+                                 f"--users-file {bench.base}/meta/master-users.json "
                                  f"--allow-host sensibox,sensibox.tailnet-ejemplo.ts.net (en {bench.repo}) "
                                  f"cfg={bench.base}/meta/master-benches.json")
+    (bench.base / "master.key").write_text("k3y")          # clave de benchmaster: la pasa
+    bench.run("run")
+    assert f"--users-key-file {bench.base}/master.key" in bench.calls()[-1]
     # este bench en la lista de bench-master (Tailscale no se lista a sí mismo)
     assert json.loads((bench.base / "meta/master-benches.json").read_text()) == {
         "tailscale": True, "hosts": ["100.64.0.10:8080"]}

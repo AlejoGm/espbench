@@ -1,11 +1,31 @@
 """python -m master  (o master/bench-master, que además arma el venv)."""
 import argparse
+import os
+import pathlib
 import threading
 import webbrowser
 
 import uvicorn
 
-from master.app import LOCAL_HOSTS, create_app
+from master.app import LOCAL_HOSTS, BenchCache, create_app
+
+MASTER_USER = "benchmaster"
+
+
+def bench_authorization(key_file=None, env=None):
+    """El Bearer con que el master lee los benches (spec bench-v3 §4.5 y §7.4): el usuario `benchmaster` (rol
+    archiver). La clave sale de --users-key-file (una línea: la clave, o `usuario:clave`) o de ESPBENCH_MASTER_KEY.
+    None sin clave (benches sin users.json, o en optional: se leen como siempre)."""
+    env = os.environ if env is None else env
+    text = ""
+    if key_file:
+        text = pathlib.Path(key_file).read_text(encoding="utf-8").strip()
+    elif env.get("ESPBENCH_MASTER_KEY"):
+        text = env["ESPBENCH_MASTER_KEY"].strip()
+    if not text:
+        return None
+    user, sep, key = text.partition(":")
+    return f"Bearer {user}:{key}" if sep else f"Bearer {MASTER_USER}:{text}"
 
 
 def allowed_hosts(host: str, extra=()) -> "set | None":
@@ -27,13 +47,19 @@ def main():
     ap.add_argument("--open", action="store_true", help="abrir el navegador")
     ap.add_argument("--allow-host", action="append", default=[], metavar="NOMBRE[,NOMBRE]",
                     help="otros nombres con los que se entra (corriendo en un bench: su nombre de Tailscale)")
+    ap.add_argument("--users-file", default=os.environ.get("ESPBENCH_MASTER_USERS")
+                    or str(pathlib.Path.home() / ".config" / "espbench-master-users.json"),
+                    help="copia de users.json del master (la escribe `espbench users push`)")
+    ap.add_argument("--users-key-file", help="clave del usuario benchmaster para leer los benches "
+                                             "(o ESPBENCH_MASTER_KEY)")
     args = ap.parse_args()
     if args.open:
         url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.port}/"
         threading.Timer(1.0, webbrowser.open, args=(url,)).start()
     allowed = allowed_hosts(args.host, args.allow_host)
-    uvicorn.run(create_app(poll_s=args.poll, allowed_hosts=allowed), host=args.host, port=args.port,
-                log_level="warning")
+    cache = BenchCache(authorization=bench_authorization(args.users_key_file))
+    uvicorn.run(create_app(cache=cache, poll_s=args.poll, allowed_hosts=allowed, users_file=args.users_file),
+                host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":
