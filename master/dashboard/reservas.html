@@ -76,7 +76,8 @@
 
     // Liberar: con el par recordado del mismo usuario va directo; si no, lo pide (como el monitor).
     function release(d, lock, user, token, remember) {
-        return EBApp.benchSend(d.bench, 'POST', 'api/device/' + encodeURIComponent(d.tty_name) + '/release', {lock_user: user, lock_token: token})
+        return EBApp.benchSend(d.bench, 'POST', 'api/device/' + encodeURIComponent(d.tty_name) + '/release',
+                               token ? {lock_user: user, lock_token: token} : {})       // con login (F1): el usuario
             .then(function(res) {
                 if (!res[0]) throw new Error(EB.errorText(res[2], res[1]));
                 if (remember) { try { localStorage.setItem('eb.lockUser', user); localStorage.setItem('eb.lockToken', token); } catch (e) {} }
@@ -110,6 +111,12 @@
         var d = find(row), lock = d && EB.lockInfo(d);
         if (!lock) return;
         if (b.dataset.act === 'release') {
+            if (EBAuth.user()) {         // con login (F1): lo tuyo y lo de tus agentes, sin par
+                release(d, lock, EBAuth.user(), '', false).catch(function(err) {
+                    EBUi.modal({title: 'Liberar', html: esc(err.message), actions: [{id: 'cancel', label: 'Cerrar'}]});
+                });
+                return;
+            }
             var p = pair();
             if (p && p.user === lock.user) release(d, lock, p.user, p.token, false).catch(function(err) { askRelease(d, lock, err.message); });
             else askRelease(d, lock);

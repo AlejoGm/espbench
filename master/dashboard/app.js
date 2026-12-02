@@ -24,10 +24,11 @@
     function emit() { listeners.forEach(function (fn) { try { fn(state); } catch (e) { console.error(e); } }); }
 
     // ── escrituras a un bench (por el proxy) ──
-    // Antes de F1, el token de la API de cada bench va con la clave que usa auth.js en su página
-    // (eb.apiToken:/bench/<n>/). En una página del master que no es de un bench, auth.js guarda el que pide con la
-    // clave de la página: se pasa a la del bench, para que cada bench tenga el suyo. Con F1 (usuario y clave por
-    // origen) esto deja de hacer falta: EBAuth.fetch manda el usuario.
+    // Con usuario (F1, auth.js): el mismo `Bearer usuario:clave` sirve en todos los benches (users.json es uno solo):
+    // va solo (window.fetch lo agrega). Un bench que todavía no tiene users.json y sí token de la API contesta 401:
+    // ahí va su token, si está guardado. Sin usuario, el token de la API de cada bench con la clave que usa auth.js
+    // en su página (eb.apiToken:/bench/<n>/); en una página del master que no es de un bench, auth.js guarda el que
+    // pide con la clave de la página: se pasa a la del bench, para que cada bench tenga el suyo.
     var PAGE_BASE = EB.basePath(location.pathname);
     var PAGE_KEY = 'eb.apiToken' + (PAGE_BASE === '/' ? '' : ':' + PAGE_BASE);
     function tokenKey(name) { return 'eb.apiToken:' + benchUrl(name); }
@@ -36,6 +37,12 @@
 
     function benchFetch(name, url, opts) {
         var key = tokenKey(name);
+        if (EBAuth.user()) {
+            return fetch(url, opts).then(function (r) {
+                var t = lsGet(key);
+                return r.status === 401 && t ? fetch(url, EB.withToken(opts, t)) : r;
+            });
+        }
         return EBAuth.fetch(url, EB.withToken(opts, lsGet(key))).then(function (r) {
             if (PAGE_KEY !== key) {
                 var t = lsGet(PAGE_KEY);

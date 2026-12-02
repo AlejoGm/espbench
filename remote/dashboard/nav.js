@@ -110,7 +110,8 @@
                        '<i class="ti ti-' + it.icon + '" aria-hidden="true"></i><span class="lbl">' + esc(it.label) + '</span>' +
                        '<b class="nav-badge">' + (n ? esc(n > 99 ? '99+' : n) : '') + '</b></a>';
             }).join('') +
-            '<div class="nav-foot"><button class="icon-btn" data-theme-toggle aria-label="Cambiar tema"><i class="ti ti-moon"></i></button></div>';
+            '<div class="nav-foot"><span class="eb-user-slot" data-eb-user></span>' +       // quién soy (auth.js, F1)
+            '<button class="icon-btn" data-theme-toggle aria-label="Cambiar tema"><i class="ti ti-moon"></i></button></div>';
     }
 
     // ── DOM ──
@@ -125,6 +126,7 @@
         document.body.insertBefore(nav, document.body.firstChild);
         document.body.classList.add('with-nav');
         if (window.EBTheme) EBTheme.sync();
+        if (window.EBAuth && EBAuth.mountWho) EBAuth.mountWho();
         return nav;
     }
 

@@ -753,3 +753,24 @@ def test_bench_cache_reads_benches_as_benchmaster(tmp_path, monkeypatch):
     key_file = tmp_path / "master.key"
     key_file.write_text("k3y\n")
     assert bench_authorization(key_file, env={}) == "Bearer benchmaster:k3y"
+
+
+def test_pages_ui_files_and_redirects_open_with_login_required(tmp_path):
+    """Con un bench en required, la app (páginas, .js/.css de la UI y las redirecciones de las URLs viejas) sigue
+    abierta: el login está en esas páginas (auth.js). Solo la API propia pide usuario."""
+    req = bench("pi1", DEV_A)
+    req.users = {"mode": "required", "version": 1}
+    http = httpx.AsyncClient(transport=httpx.ASGITransport(app=stale_ui_bench_app()))
+
+    async def go():
+        async with master_client(_cache(req), http=http, users_file=tmp_path / "u.json") as c:
+            return {u: await c.get(u) for u in ("/", "/benches/pi1", "/benches/pi1/esp-slot1", "/ajustes",
+                                                 "/bench/pi1/espbench.js", "/bench/pi1/auth.js", "/shared/auth.js",
+                                                 "/bench/pi1/", "/api/devices", "/api/version")}
+    r = run(go())
+    for u in ("/", "/benches/pi1", "/benches/pi1/esp-slot1", "/ajustes", "/bench/pi1/espbench.js",
+              "/bench/pi1/auth.js", "/shared/auth.js"):
+        assert r[u].status_code == 200, u
+    assert r["/bench/pi1/"].status_code == 307
+    assert r["/api/devices"].status_code == 401 and r["/api/version"].json()["login"] is True
+    assert "data-eb-user" in r["/shared/auth.js"].text

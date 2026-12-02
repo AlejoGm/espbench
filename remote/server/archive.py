@@ -25,8 +25,8 @@ disco (un job, cuando lleva SETTLE_S sin cambios). Cada manifest hashea como muc
 seq. Los acks, en meta/archive_acked.json (path → sha256 + cuándo): un ack con otro sha256 no cuenta. Los dos los
 escribe solo el api (meta/ es suyo), con temporal + rename y flock; cleanup.py (root) solo los lee.
 
-Autorización: _authorize(), en un solo lugar. Hoy el api_token del bench; con usuarios (F1), el rol `archiver` o
-`admin`.
+Autorización: _authorize(), en un solo lugar: rol `archiver` o `admin` (auth.allowed, need "archive"), el api_token
+como admin heredado; sin users.json, el api_token como siempre.
 """
 import base64
 import contextlib
@@ -77,16 +77,25 @@ def _fail(status: int, error: str, message: str):
     raise HTTPException(status_code=status, detail={"error": error, "message": message})
 
 
-def _authorize(authorization) -> None:
-    """Único chequeo de los endpoints del archivo (lecturas y ack). Hoy: el api_token del bench, como las escrituras
-    del api. Con usuarios (spec bench-v3 §4.4), el rol `archiver` o `admin`: se cambia acá."""
+def _authorize(authorization, agent=None) -> None:
+    """Único chequeo de los endpoints del archivo (lecturas y ack): rol `archiver` o `admin` (spec bench-v3 §4.4; el
+    usuario `benchmaster` del master es `archiver`), o el api_token (admin heredado). Sin users.json, como las
+    escrituras de siempre: el api_token si el bench lo tiene (sin token, abierto). Con users.json, sin credencial
+    nunca (ni en optional)."""
     try:
-        ok = auth.bearer_ok(authorization if isinstance(authorization, str) else None)
+        ident = auth.identify(authorization if isinstance(authorization, str) else None, agent)
+    except auth.Denied as e:
+        _fail(e.status, e.error, e.message)
     except auth.AuthConfigError as e:
-        taglog.error(TAG, f"token de la API ilegible, archivo rechazado: {e}")
-        _fail(500, "auth_config", "el token de la API de la Pi no se puede leer (ver /opt/esp/api_token)")
-    if not ok:
-        _fail(401, "auth", "falta el token de la API (Authorization: Bearer <token>) o es incorrecto")
+        taglog.error(TAG, f"auth del bench ilegible, archivo rechazado: {e}")
+        _fail(500, "auth_config", f"auth del bench: {e} (ver /opt/esp/api_token y meta/users.json)")
+    if ident.mode is None and not ident.authenticated:
+        if ident.has_token:
+            _fail(401, "auth", "falta el token de la API (Authorization: Bearer <token>) o es incorrecto")
+        return
+    denied = auth.allowed(ident, "archive")
+    if denied is not None:
+        _fail(denied.status, denied.error, denied.message)
 
 
 # ---------- índice y acks ----------

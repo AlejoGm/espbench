@@ -739,9 +739,10 @@ POST /api/archive/ack {"items": [{"path", "sha256"}]}  → {acked, rejected, cle
   `bad_request`). Después lanza la limpieza (abajo) como root, `sudo -n python -m
   server.cleanup --archive --json` (`archive.runner`; benchsim y los tests lo cambian).
   Que la limpieza falle no rompe el ack (`cleanup: {ok: false, error}`).
-- **Autorización**: una sola función, `archive._authorize`: hoy el `api_token` del
-  bench en todos los endpoints del archivo (también las lecturas); con usuarios (F1),
-  el rol `archiver` o `admin`.
+- **Autorización**: una sola función, `archive._authorize`, en todos los endpoints del archivo (también las
+  lecturas): rol `archiver` o `admin` (`auth.allowed(ident, "archive")`; bench-master entra como `benchmaster`) o el
+  `api_token` (admin heredado). Con users.json, sin credencial nunca (ni en `optional`); sin users.json, el
+  `api_token` como las escrituras de siempre (sin token, abierto).
 
 ### Limpieza por ack (`cleanup.py --archive`, D9)
 

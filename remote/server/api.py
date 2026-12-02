@@ -81,6 +81,7 @@ FEATURES = (
     "test",          # espbench test (/api/device/{tty}/test, /api/board/{key}/test)
     "logcat",        # /api/log-categories
     "reserve",       # /api/device/{tty}/reserve y release
+    "users",         # usuarios (F1): Bearer usuario:clave, /api/whoami, /api/users, /api/ws-ticket
 )
 
 

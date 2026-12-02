@@ -285,6 +285,7 @@ def test_ws_tickets_single_use_and_expire():
 # ---------- endpoints ----------
 
 def test_version_says_mode():
+    assert "users" in api.FEATURES and "users" in run(api.get_version())["features"]
     assert run(api.get_version())["users"] is None
     write_users("required", alejo="user")
     v = run(api.get_version())

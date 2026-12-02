@@ -157,7 +157,11 @@
     var auth = makeAuth({
         EB: EB, base: BASE, fetch: nativeFetch, storage: root.localStorage, ask: askBar,
         version: function () { return nativeFetch('api/version').then(function (r) { return r.ok ? r.json() : {}; }); },
-        onChange: function () { whoCache = null; renderWho(); }
+        onChange: function () {
+            whoCache = null;
+            renderWho();
+            try { root.dispatchEvent(new Event('eb-auth')); } catch (e) {}     // las páginas que muestran quién soy
+        }
     });
 
     // Las lecturas de la página (fetch relativos) salen con el mismo Authorization.
@@ -191,6 +195,10 @@
             var slot = document.querySelector('[data-eb-user]');
             var el = document.querySelector('.eb-who');
             if (!m.users) { if (el) el.remove(); return; }
+            if (el && slot && el.parentNode !== slot) {         // apareció el lugar (nav.js, bench.js): se muda
+                el.classList.remove('eb-who-float');
+                slot.appendChild(el);
+            }
             if (!el) {
                 el = document.createElement('button');
                 el.type = 'button';
@@ -204,7 +212,7 @@
                 el.onclick = function () { auth.ask(); };
                 return;
             }
-            el.innerHTML = EB.avatarHtml(u) + '<span class="eb-who-name">' + EB.escapeHtml(u) + '</span> ▾';
+            el.innerHTML = EB.avatarHtml(u) + '<span class="eb-who-name">' + EB.escapeHtml(u) + '</span><span class="chev"> ▾</span>';
             loadUsers();
             whoami().then(function (w) {
                 if (w && w.error === 401) {           // la clave guardada ya no vale (reset, baja)
@@ -228,5 +236,6 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', renderWho);
     else renderWho();
 
+    auth.mountWho = renderWho;      // las páginas que dibujan un [data-eb-user] después de cargar lo llaman
     root.EBAuth = auth;
 })(typeof window !== 'undefined' ? window : this);

@@ -18,7 +18,8 @@
     <script src="/app.js"></script>
 </head>
 <body>
-<!-- Ajustes de este navegador: notificaciones, tema, lo que quedó guardado (par de reserva, tokens). Usuarios: F1. -->
+<!-- Ajustes de este navegador: notificaciones, tema, lo que quedó guardado (par de reserva, tokens) y usuarios (F1:
+     quién soy, salir; la lista de users.json del master para un admin). -->
 <main class="app-main">
     <header class="page-h"><h1>Ajustes</h1><span class="dim">De este navegador</span></header>
     <div class="grid2">
@@ -36,9 +37,9 @@
             <div id="saved"></div>
         </section>
         <section class="card">
-            <div class="card-h"><div><h2>Usuarios</h2></div></div>
-            <div class="todo">Llega con F1 (spec bench-v3 §4): usuarios fijos con clave y roles, login en el master y los agentes de cada usuario.
-                Hasta entonces, cada bench con token de la API lo pide al escribir y las reservas van con un <code>lock_user</code>/<code>lock_token</code>.</div>
+            <div class="card-h"><div><h2>Usuarios</h2><div class="sub">users.json del master (spec bench-v3 §4)</div></div></div>
+            <div id="me"></div>
+            <div id="users-list"></div>
         </section>
     </div>
 </main>
@@ -99,6 +100,40 @@
         renderSaved();
     });
     renderSaved();
+
+    // ── Usuarios (F1): quién soy (GET /api/whoami del master), salir, y la lista (GET /api/users: rol user o admin) ──
+    function renderUsers() {
+        var me = document.getElementById('me'), list = document.getElementById('users-list');
+        fetch('/api/whoami').then(function(r) { return r.json().catch(function() { return {}; }); }).then(function(w) {
+            var u = EBAuth.user();
+            if (!u) {
+                me.innerHTML = '<div class="setting"><i class="ti ti-user" aria-hidden="true"></i><div class="tx"><b>Sin usuario</b>' +
+                    '<span>' + (w.mode ? 'El master tiene usuarios (mode ' + esc(w.mode) + ')' + (w.login ? ': hace falta entrar para ver los benches' : '') :
+                                         'Este master todavía no recibió users.json (`espbench users push`)') + '</span></div>' +
+                    '<button class="pill sm" id="login">Entrar</button></div>';
+                document.getElementById('login').onclick = function() { EBAuth.ask(); };
+                list.innerHTML = '';
+                return;
+            }
+            me.innerHTML = '<div class="setting">' + EB.avatarHtml(u) + '<div class="tx"><b>' + esc(u) + '</b><span>' +
+                (w.role ? 'Rol ' + esc(w.role) : (w.error ? 'La clave guardada no vale en este master' : 'Sin rol en este master')) +
+                (w.mode ? ' · mode ' + esc(w.mode) : '') + '</span></div><button class="pill sm" id="logout">Salir</button></div>';
+            document.getElementById('logout').onclick = function() { EBAuth.logout(); };
+            if (w.role !== 'admin') { list.innerHTML = ''; return; }
+            fetch('/api/users').then(function(r) { return r.ok ? r.json() : null; }).then(function(d) {
+                if (!d) { list.innerHTML = '<div class="dim">No se pudo leer la lista de usuarios.</div>'; return; }
+                list.innerHTML = '<div class="dim" style="margin:10px 0 6px">users.json v' + esc(d.version) + ' · mode ' + esc(d.mode) +
+                    (d.updated_by ? ' · ' + esc(d.updated_by) : '') + '. Altas y bajas: <code>espbench users add</code> + <code>push</code>.</div>' +
+                    Object.keys(d.users).sort().map(function(n) {
+                        var x = d.users[n];
+                        return '<div class="setting">' + EB.avatarHtml(n) + '<div class="tx"><b>' + esc(n) + '</b><span>' + esc(x.role) +
+                            (x.name ? ' · ' + esc(x.name) : '') + (x.disabled ? ' · deshabilitado' : '') + '</span></div></div>';
+                    }).join('');
+            });
+        });
+    }
+    renderUsers();
+    window.addEventListener('eb-auth', renderUsers);
 </script>
 </body>
 </html>

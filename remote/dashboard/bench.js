@@ -49,7 +49,9 @@
                 '<button class="pill sm" data-b="maint" aria-haspopup="menu" title="Actualizar el bench, liberar espacio">' +
                 '<i class="ti ti-tools" aria-hidden="true"></i>Mantenimiento<i class="ti ti-chevron-down" aria-hidden="true"></i></button>' +
                 '<span class="upd-state" data-b="upd"></span>' +
+                '<span class="eb-user-slot" data-eb-user></span>' +       // quién soy (auth.js, F1)
             '</div>';
+        if (window.EBAuth && EBAuth.mountWho) EBAuth.mountWho();
 
         function emit() { listeners.forEach(function (fn) { try { fn(st); } catch (e) { console.error(e); } }); }
         function feature(f) { return EB.hasFeature(st.version, f); }
