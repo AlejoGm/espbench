@@ -125,3 +125,23 @@ disco lleno de verdad.
       `sudo /opt/esp/venv/bin/python -m server.cleanup --archive --dry-run --base /opt/esp` muestra lo más viejo con
       `disk`; sin `--dry-run` lo borra hasta bajar del 90 % y queda un evento `cleanup` con `unarchived: true` en la
       placa (pestaña Eventos del dashboard).
+
+## P5 — archiver de bench-master (en la sensibox)
+
+- [ ] `espbench-master` con `--archive-auth-file` (root 600, `Bearer <api_token>` del bench; con F1, `Bearer
+      benchmaster:<clave>`): `curl localhost:8090/api/archive/status` lista cada bench con `last_pull` y sin
+      `last_error`; `/opt/esp/archive/devices/<MAC>/` se llena (`sessions/*.gz`, `live/`, `events/`, `jobs/`).
+- [ ] El primer pull de un bench con mucho log viejo: el uso de red de la Pi no pasa de ~1 MB/s (`iftop`/`nload` en la
+      Pi) y el dashboard del bench sigue respondiendo; `pending` baja vuelta a vuelta.
+- [ ] Después del pull, en la Pi quedan solo el `output.log`, el último cerrado de cada placa y el último job
+      (`ls /opt/esp/devices/<MAC>/`), y `zcat` del `.gz` en la sensibox da el mismo `sha256sum` que tenía en la Pi.
+- [ ] Un panic en una placa (`espbench send <dev> panic`): en menos de una vuelta (≤ 60 s) la copia viva de la
+      sensibox tiene el Guru Meditation; un segundo panic a los 2 min no dispara otro pull hasta los 10 min.
+- [ ] Durante un `espbench flash` o un `espbench test` el status del bench dice `paused` y la Pi no recibe pedidos
+      del archivo (log del api).
+- [ ] Apagar un bench: el monitor de una placa suya (`/benches/<n>/<tty>`) muestra "bench offline: historial
+      respaldado hasta las HH:MM", y las pestañas Eventos y Sesiones y el visor de un evento funcionan; al volver,
+      el archiver retoma sin bajar de nuevo lo que ya tenía.
+- [ ] Reiniciar el master con un bench apagado: el historial de ese bench se sigue viendo (sale del disco).
+- [ ] Medir el disco de la sensibox (`du -sh /opt/esp/archive`, `/api/bench/health`) a la semana, para confirmar los
+      180 días de `--archive-days` (D10).
