@@ -8,6 +8,7 @@ Una conexión = un pedido (upload_and_flash, pull_and_flash o unlock). Flujo:
     authenticate → validate_action → LockStore (unlock termina acá)
     → ACK → receive_artifact → extract_artifact
     → monitor_paused { verificar MAC → run_flash } → copiar .elf → respuesta
+    → borrar los binarios del job (D8: quedan job.log, result.json y firmware.elf)
 
 monitor_paused pasa por la FSM del device (start_flash/finish_flash): no se
 flashea en medio de un erase, y mientras dura el proceso no se deja matar por
@@ -421,6 +422,30 @@ def write_result(jobdir: pathlib.Path, meta: dict, resp: dict) -> None:
         taglog.warn(TAG, f"no se pudo escribir result.json: {e}")
 
 
+JOB_KEEP = ("job.log", "result.json", "firmware.elf")
+
+
+def purge_binaries(jobdir: pathlib.Path) -> None:
+    """Al terminar un flash (bien o mal) el job se queda solo con job.log, result.json y firmware.elf (spec bench-v3
+    §6.3, D8): los bins y el artifact.zip no sirven después del flash (para volver atrás se manda otro firmware) y son
+    propiedad intelectual en una máquina que puede estar en un cliente. El .elf queda para el historial (el master lo
+    archiva) y current.elf, aparte, para decodificar backtraces en vivo."""
+    try:
+        entries = list(jobdir.iterdir())
+    except OSError:
+        return
+    for p in entries:
+        if p.name in JOB_KEEP and p.is_file() and not p.is_symlink():
+            continue
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        except OSError as e:
+            taglog.warn(TAG, f"no se pudo borrar {p}: {e}")
+
+
 def record_flash_event(device: Device, job_id: str, user: str, resp: dict,
                        how: Optional[str] = None) -> Optional[str]:
     """Evento `flash` en events.jsonl, con la respuesta final (éxito o fallo). `user` es el principal (o el
@@ -510,6 +535,7 @@ def handle_control(sock, cfg: dict, mon, device: Device, tools: Optional[FlashTo
         if cursor:
             resp = {**resp, "cursor": cursor}
         write_result(jobdir, meta, resp)
+        purge_binaries(jobdir)
         return resp
 
     artifact = jobdir / "artifact.zip"

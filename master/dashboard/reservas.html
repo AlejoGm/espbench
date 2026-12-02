@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Reservas · Bench Master</title>
+    <script src="/shared/theme.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/app.js"></script>
+</head>
+<body>
+<!-- Reservas: las reservas y locks del flash de todos los benches, por usuario, con sus agentes anidados
+     (EB.reservationsByUser). Las sesiones de agente con lease las suma F2. -->
+<main class="app-main">
+    <header class="page-h">
+        <h1>Reservas</h1>
+        <span class="dim">Reservas y locks del flash de todos los benches, por usuario</span>
+    </header>
+    <div id="users"><div class="empty">Cargando…</div></div>
+</main>
+
+<script>
+    var esc = EB.escapeHtml;
+    EBApp.start();
+
+    function pair() {
+        try {
+            var u = localStorage.getItem('eb.lockUser') || '', t = localStorage.getItem('eb.lockToken') || '';
+            return u && t ? {user: u, token: t} : null;
+        } catch (e) { return null; }
+    }
+
+    function rowHtml(x) {
+        var d = x.d, l = x.lock, b = EBApp.extra(d.bench).version;
+        var canForce = !!(b && b.auth) && d.bench_online !== false;
+        return '<div class="lrow' + (d.bench_online === false ? ' dim' : '') + '" data-bench="' + esc(d.bench) + '" data-tty="' + esc(d.tty_name) + '">' +
+            '<div class="av"><i class="ti ti-' + (l.reservation ? 'lock' : 'bolt') + '" aria-hidden="true"></i></div>' +
+            '<a class="tx" href="' + esc(EBNav.monitorHref(d.bench, d.tty_name)) + '"><div class="t">' + esc(d.device_key || d.tty_name) + '</div>' +
+            '<div class="s">' + esc([d.bench, d.tty_name].join(' · ')) + '</div></a>' +
+            '<div class="end"><span class="s" title="' + esc(l.title) + '">' + (l.reservation ? 'reserva · ' : 'lock del flash · ') +
+                '<span data-expires="' + esc(l.expires || '') + '">' + esc(l.text) + '</span></span>' +
+                (d.bench_online === false ? '' :
+                    '<button class="pill sm" data-act="release" title="Liberar (con el lock_user y lock_token del dueño)"><i class="ti ti-lock-open" aria-hidden="true"></i>Liberar</button>' +
+                    (canForce ? '<button class="icon-btn" data-act="force" title="Forzar: soltar la reserva o el lock de otro (queda registrado)"><i class="ti ti-alert-triangle"></i></button>' : '')) +
+            '</div></div>';
+    }
+
+    function render(st) {
+        if (!st.loaded || EBUi && document.querySelector('.ui-modal')) return;
+        var users = EB.reservationsByUser(st.devices);
+        document.getElementById('users').innerHTML = users.map(function(u) {
+            return '<section class="card ruser"><div class="ruser-h">' + EB.avatarHtml(u.owner) + '<b>' + esc(u.owner) + '</b><span>' +
+                u.total + (u.total === 1 ? ' placa' : ' placas') + (u.agents.length ? ' · ' + u.agents.length + (u.agents.length === 1 ? ' agente' : ' agentes') : '') +
+                '</span></div>' +
+                (u.boards.length ? '<div class="list">' + u.boards.map(rowHtml).join('') + '</div>' : '') +
+                u.agents.map(function(a) {
+                    return '<div class="ragent"><div class="ragent-h">' + EB.avatarHtml(a.holder) + esc(a.holder) + '</div>' +
+                        '<div class="list">' + a.boards.map(rowHtml).join('') + '</div></div>';
+                }).join('') + '</section>';
+        }).join('') || '<div class="empty"><b>Nadie tiene placas reservadas</b>Las reservas se hacen desde el monitor de la placa o con <code>espbench reserve</code>.</div>';
+    }
+    EBApp.on(render);
+
+    function find(row) {
+        return EBApp.state.devices.filter(function(d) { return d.bench === row.dataset.bench && d.tty_name === row.dataset.tty; })[0];
+    }
+
+    // Liberar: con el par recordado del mismo usuario va directo; si no, lo pide (como el monitor).
+    function release(d, lock, user, token, remember) {
+        return EBApp.benchSend(d.bench, 'POST', 'api/device/' + encodeURIComponent(d.tty_name) + '/release', {lock_user: user, lock_token: token})
+            .then(function(res) {
+                if (!res[0]) throw new Error(EB.errorText(res[2], res[1]));
+                if (remember) { try { localStorage.setItem('eb.lockUser', user); localStorage.setItem('eb.lockToken', token); } catch (e) {} }
+                return EBApp.reloadBench(d.bench);
+            });
+    }
+
+    function askRelease(d, lock, error) {
+        var p = pair(), mine = !!p && p.user === lock.user;
+        EBUi.modal({title: 'Liberar ' + (d.device_key || d.tty_name),
+            html: '<div>' + (lock.reservation ? 'La reserva' : 'El lock del flash') + ' de <b>' + esc(lock.user) + '</b> en ' + esc(d.bench) + '.</div>' +
+                  '<label>lock_user<input name="user" autocomplete="off" value="' + esc(lock.user) + '"></label>' +
+                  '<label>lock_token<input name="token" type="password" autocomplete="off"></label>' +
+                  '<label class="enter-opt"><input type="checkbox" name="remember"' + (mine ? ' checked' : '') + '> recordar este par en el navegador</label>',
+            actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Liberar', icon: 'lock-open', primary: true}],
+            onAction: function(id, m) {
+                if (id !== 'go') return;
+                var u = m.body.querySelector('[name=user]').value.trim(), t = m.body.querySelector('[name=token]').value.trim();
+                if (!u || !t) { m.error('Faltan el usuario y el token del dueño.'); return false; }
+                m.busy(true);
+                release(d, lock, u, t, m.body.querySelector('[name=remember]').checked)
+                    .then(function() { m.close(); render(EBApp.state); }, function(e) { m.busy(false); m.error(e.message); });
+                return false;
+            }});
+        if (error) document.querySelector('.ui-modal-err').textContent = error;
+    }
+
+    document.getElementById('users').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-act]'), row = e.target.closest('[data-bench]');
+        if (!b || !row) return;
+        var d = find(row), lock = d && EB.lockInfo(d);
+        if (!lock) return;
+        if (b.dataset.act === 'release') {
+            var p = pair();
+            if (p && p.user === lock.user) release(d, lock, p.user, p.token, false).catch(function(err) { askRelease(d, lock, err.message); });
+            else askRelease(d, lock);
+        }
+        if (b.dataset.act === 'force') {
+            EBUi.modal({title: 'Forzar', html: esc(EB.forceConfirmText(lock, lock.reservation ? 'Soltarla' : 'Soltarlo')).replace(/\n/g, '<br>'),
+                actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Forzar', icon: 'alert-triangle', danger: true}],
+                onAction: function(id, m) {
+                    if (id !== 'go') return;
+                    m.busy(true);
+                    EBApp.benchSend(d.bench, 'POST', 'api/device/' + encodeURIComponent(d.tty_name) + '/unlock', {force: true}).then(function(res) {
+                        if (!res[0]) { m.busy(false); m.error(EB.errorText(res[2], res[1])); return; }
+                        m.close();
+                        EBApp.reloadBench(d.bench);
+                    }, function() { m.busy(false); m.error('Error de conexión'); });
+                    return false;
+                }});
+        }
+    });
+
+    // "vence en" sin recargar
+    setInterval(function() {
+        document.querySelectorAll('[data-expires]').forEach(function(el) {
+            if (el.dataset.expires) el.textContent = EB.expiresText(el.dataset.expires) || 'venció';
+        });
+    }, 1000);
+</script>
+</body>
+</html>

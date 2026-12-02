@@ -31,7 +31,16 @@ events.jsonl no tiene tope (sin rotación, §4): se lee UNA vez por pedido
 rango pedido (sus eventos son los últimos del archivo). Los últimos N de
 /events, igual. El conteo por tipo de todo el archivo (`counts`) se lleva de
 forma incremental (el archivo solo crece).
+
+Segmentos (spec bench-v3 §6.2): una sesión puede estar partida en varios
+archivos (output_<sesión>_<n>.log cerrados, output.log o output_<sesión>.log
+el último). _Session los lee como un solo archivo (_Chain), con offsets
+"virtuales" (desde el inicio del primer segmento presente); los cursores que
+salen se traducen a (segmento, offset). Se recorren los segmentos contiguos que
+siguen en la Pi: uno borrado (ya archivado en el master) corta la cadena, y un
+cursor que apunta a él da cursor_expired.
 """
+import bisect
 import collections
 import datetime as dt
 import os
@@ -195,14 +204,109 @@ def _align_start(f, offset: int) -> int:
 
 # ---------- archivos de la placa ----------
 
-class _Session:
-    """Un archivo de sesión abierto, con el tamaño fijado al abrirlo."""
+class _Part:
+    """Un segmento de la sesión: archivo abierto, tamaño fijado al abrirlo
+    (alineado al fin de la última línea completa) y su base en la cadena."""
+    __slots__ = ("seg", "path", "f", "size", "real", "base")
 
-    def __init__(self, sid: str, path: pathlib.Path, f, size: int):
-        self.sid, self.path, self.f, self.size = sid, path, f, size
+    def __init__(self, seg: int, path: pathlib.Path, f):
+        self.seg, self.path, self.f = seg, path, f
+        self.real = f.seek(0, os.SEEK_END)
+        self.size = _align_end(f, self.real)
+        self.base = 0
+
+
+class _Chain:
+    """Los segmentos de una sesión leídos como un solo archivo binario: seek(),
+    read() e iterar líneas, con offsets virtuales. Las líneas no cruzan
+    segmentos: un segmento se cierra entre líneas."""
+
+    def __init__(self, parts: list):
+        self.parts = parts
+        self.end = parts[-1].base + parts[-1].size
+        self._bases = [p.base for p in parts]
+        self.pos = 0
+
+    def _part_at(self, pos: int) -> int:
+        return max(0, bisect.bisect_right(self._bases, pos) - 1)
+
+    def seek(self, pos: int, whence: int = 0) -> int:
+        self.pos = self.end if whence == os.SEEK_END else max(0, pos)
+        return self.pos
+
+    def read(self, n: int = -1) -> bytes:
+        stop = self.end if n is None or n < 0 else min(self.end, self.pos + n)
+        out = []
+        while self.pos < stop:
+            part = self.parts[self._part_at(self.pos)]
+            local = self.pos - part.base
+            take = min(stop, part.base + part.size) - self.pos
+            if take <= 0:
+                break
+            part.f.seek(local)
+            data = part.f.read(take)
+            if not data:
+                break
+            out.append(data)
+            self.pos += len(data)
+        return b"".join(out)
+
+    def __iter__(self):
+        i = self._part_at(self.pos)
+        while i < len(self.parts) and self.pos < self.end:
+            part = self.parts[i]
+            local = self.pos - part.base
+            part.f.seek(local)
+            while local < part.size:
+                raw = part.f.readline(part.size - local)
+                if not raw:
+                    break
+                local += len(raw)
+                self.pos = part.base + local
+                yield raw
+            i += 1
+            if i < len(self.parts):
+                self.pos = self.parts[i].base
+
+
+class _Session:
+    """Una sesión abierta: sus segmentos contiguos presentes como una cadena.
+    Offsets virtuales; `size` = fin de la última línea completa."""
+
+    def __init__(self, sid: str, parts: list):
+        base = 0
+        for part in parts:
+            part.base = base
+            base += part.size
+        self.sid, self.parts = sid, parts
+        self.f = _Chain(parts)
+        self.size = self.f.end
+        self._by_seg = {p.seg: p for p in parts}
+
+    def part(self, seg: int) -> Optional[_Part]:
+        return self._by_seg.get(seg)
+
+    def segoff(self, offset: int):
+        """Offset virtual → (segmento, offset en el segmento). El inicio de un
+        segmento es suyo (no el fin del anterior)."""
+        part = self.parts[self.f._part_at(offset)]
+        return part.seg, offset - part.base
 
     def cursor(self, offset: int) -> str:
-        return events.format_cursor(self.sid, offset)
+        seg, off = self.segoff(offset)
+        return events.format_cursor(self.sid, off, seg)
+
+    def voff(self, seg: int, off: int) -> Optional[int]:
+        """(segmento, offset) → offset virtual, o None si el segmento no está en la cadena."""
+        part = self._by_seg.get(seg)
+        return None if part is None else part.base + off
+
+    def ev_off(self, ev: dict) -> Optional[int]:
+        """Offset virtual del cursor de un evento de esta sesión (None: de otra, o de un segmento que no está)."""
+        cur = events.parse_cursor(ev.get("cursor"))
+        if cur is None or cur[0] != self.sid:
+            return None
+        return self.voff(cur[1], cur[2])
 
 
 class BoardLog:
@@ -228,43 +332,64 @@ class BoardLog:
     def current_session(self) -> Optional[str]:
         return events.read_session_id(self.current_path)
 
-    def open_session(self, sid: Optional[str] = None) -> _Session:
-        """Abre la sesión `sid` (None = la actual) y verifica el header en el
-        mismo fd: si output.log rotó en el medio, se busca la rotada."""
-        candidates = [self.current_path]
-        if sid is not None:
-            candidates += [self.home / f"output_{sid}.log"] + sorted(self.home.glob(f"output_{sid}_*.log"))
-        for path in candidates:
+    def open_session(self, sid: Optional[str] = None, seg: Optional[int] = None) -> _Session:
+        """Abre la sesión `sid` (None = la actual) con los segmentos contiguos al
+        `seg` pedido (None = el último). Cada archivo se identifica por el header
+        leído en el mismo fd: output.log se abre primero, así si rota en el medio
+        se ve la sesión como estaba (el segmento que se cerró queda una vez)."""
+        found = {}
+
+        def consider(path: pathlib.Path) -> None:
+            nonlocal sid
             try:
                 f = open(path, "rb")
             except OSError:
-                continue
-            found = events.read_session_id_from(f)
-            if found is not None and (sid is None or found == sid):
-                self._open.append(f)
-                return _Session(found, path, f, _align_end(f, f.seek(0, os.SEEK_END)))
-            f.close()
+                return
+            ident = events.read_log_id_from(f)
+            if ident is None or (sid is not None and ident[0] != sid) or ident[1] in found:
+                f.close()
+                return
+            sid = ident[0]
+            self._open.append(f)
+            found[ident[1]] = (path, f)
+
+        consider(self.current_path)
         if sid is None:
             raise RangeError("not_found", "la placa no tiene log con sesión")
-        raise RangeError("cursor_expired", f"la sesión {sid} ya no está en la Pi")
+        for path in [self.home / f"output_{sid}.log"] + sorted(self.home.glob(f"output_{sid}_*.log")):
+            consider(path)
+        want = max(found) if seg is None else seg
+        if want not in found:
+            if not found:
+                raise RangeError("cursor_expired", f"la sesión {sid} ya no está en la Pi")
+            raise RangeError("cursor_expired", f"el segmento {want} de la sesión {sid} ya no está en la Pi")
+        lo = hi = want
+        while lo - 1 in found:
+            lo -= 1
+        while hi + 1 in found:
+            hi += 1
+        parts = [_Part(n, *found[n]) for n in range(lo, hi + 1)]
+        return _Session(sid, parts)
 
     def read_events(self) -> list:
         return events.read(self.events_path)
 
 
 def _event_key(ev: dict):
+    """(sesión, segmento, offset): ordena como el log."""
     cur = events.parse_cursor(ev.get("cursor"))
-    return cur if cur else ("", 0)
+    return cur if cur else ("", 0, 0)
 
 
 class _Events:
     """events.jsonl leído una sola vez por pedido, y DESPUÉS de fijar el tamaño
     del log (lo pide el primero que lo necesita, que ya abrió la sesión).
 
-    session(sid, lo): eventos de la sesión `sid` con offset >= lo, ordenados.
-    De la sesión actual se lee hacia atrás hasta EVENT_SLACK eventos seguidos
-    que no son del rango; de otra, el archivo entero (pedidos raros: un cursor
-    de una sesión anterior). Un pedido con un `lo` mayor sale de lo ya leído."""
+    session(sess, lo): eventos de la sesión `sess` con offset virtual >= lo (en
+    los segmentos de su cadena), ordenados. De la sesión actual se lee hacia
+    atrás hasta EVENT_SLACK eventos seguidos que no son del rango; de otra, el
+    archivo entero (pedidos raros: un cursor de una sesión anterior). Un pedido
+    con un `lo` mayor sale de lo ya leído."""
 
     def __init__(self, board: "BoardLog", current: Optional[str]):
         self.board, self.current = board, current
@@ -272,35 +397,42 @@ class _Events:
         self._evs: list = []
         self.reads = 0
 
-    def session(self, sid: str, lo: int = 0) -> list:
-        if self._key is None or self._key[0] != sid or self._key[1] > lo:
+    def session(self, sess: _Session, lo: int = 0) -> list:
+        if self._key is None or self._key[0] != sess.sid or self._key[1] > lo:
             self.reads += 1
-            if sid == self.current:
-                evs = _session_tail(self.board.events_path, sid, lo)
+            if sess.sid == self.current:
+                evs = _session_tail(self.board.events_path, sess, lo)
             else:
-                evs = [e for e in self.board.read_events() if _event_key(e)[0] == sid and _event_key(e)[1] >= lo]
-            self._key, self._evs = (sid, lo), sort_events(evs)
-        return [e for e in self._evs if _event_key(e)[1] >= lo]
+                evs = [e for e in self.board.read_events() if _at_or_after(sess, e, lo)]
+            self._key, self._evs = (sess.sid, lo), sort_events(evs)
+        return [e for e in self._evs if _at_or_after(sess, e, lo)]
 
 
-def _session_tail(path, sid: str, lo: int, wanted: Optional[list] = None) -> list:
-    """Eventos de la sesión `sid` con offset >= lo (de los tipos `wanted`),
-    leyendo hacia atrás. El cursor se saca de los bytes (events.encode escribe
-    `"cursor":"c:…"` antes de `detail`): las líneas de otras sesiones o de otros
-    tipos no se parsean (con o sin espacios: un archivo escrito a mano también)."""
-    cur_rx = re.compile(rb'"cursor":\s*"c:' + re.escape(sid.encode()) + rb':(\d+)"')
+def _at_or_after(sess: _Session, ev: dict, lo: int) -> bool:
+    off = sess.ev_off(ev)
+    return off is not None and off >= lo
+
+
+def _session_tail(path, sess: _Session, lo: int, wanted: Optional[list] = None) -> list:
+    """Eventos de la sesión `sess` con offset virtual >= lo (de los tipos
+    `wanted`), leyendo hacia atrás. El cursor se saca de los bytes
+    (events.encode escribe `"cursor":"c:…"` antes de `detail`): las líneas de
+    otras sesiones o de otros tipos no se parsean (con o sin espacios: un archivo
+    escrito a mano también). Los de un segmento que ya no está cuentan como fuera."""
+    cur_rx = re.compile(rb'"cursor":\s*"c:' + re.escape(sess.sid.encode()) + rb'(?::(\d+))?:(\d+)"')
     keep = _type_filter(wanted or [])
     out, miss = [], 0
     for raw in events.read_back(path):
         m = cur_rx.search(raw)
-        if m is None or int(m.group(1)) < lo:
+        v = sess.voff(int(m.group(1) or 0), int(m.group(2))) if m is not None else None
+        if v is None or v < lo:
             miss += 1
             if miss >= EVENT_SLACK:
                 break
             continue
         miss = 0
         ev = events.parse_line(raw) if keep(raw) else None
-        if ev is not None and _event_key(ev) == (sid, int(m.group(1))) and (not wanted or ev.get("type") in wanted):
+        if ev is not None and sess.ev_off(ev) == v and (not wanted or ev.get("type") in wanted):
             out.append(ev)
     return out
 
@@ -447,12 +579,14 @@ def resolve(board: BoardLog, anchor: str, now: float, evs: Optional[_Events] = N
         raise RangeError("bad_anchor", "anchor vacío")
     cur = events.parse_cursor(anchor)
     if cur is not None:
-        sess = board.open_session(cur[0])
-        if cur[1] > sess.size:
-            if cur[1] > sess.f.seek(0, os.SEEK_END):
+        sid, seg, off = cur
+        sess = board.open_session(sid, seg)
+        part = sess.part(seg)
+        if off > part.size:
+            if part is not sess.parts[-1] or off > part.real:
                 raise RangeError("bad_anchor", f"offset fuera del log: {anchor}")
             return Point(sess, sess.size)           # una línea que se está escribiendo
-        return Point(sess, _align_start(sess.f, cur[1]))
+        return Point(sess, _align_start(sess.f, part.base + off))
     if anchor.startswith("c:"):
         raise RangeError("bad_anchor", f"cursor inválido: {anchor}")
     sess = board.open_session()
@@ -464,10 +598,10 @@ def resolve(board: BoardLog, anchor: str, now: float, evs: Optional[_Events] = N
     if m and m.group(1) in events.TYPES:
         etype, n = m.group(1), int(m.group(2) or 0)
         evs = evs if evs is not None else _Events(board, board.current_session())
-        mine = [e for e in evs.session(sess.sid) if e.get("type") == etype and _event_key(e)[1] <= sess.size]
+        mine = [e for e in evs.session(sess) if e.get("type") == etype and sess.ev_off(e) <= sess.size]
         if n >= len(mine):
             raise RangeError("bad_anchor", f"no hay {anchor} en la sesión actual ({len(mine)} {etype})")
-        return Point(sess, _align_start(sess.f, _event_key(mine[-1 - n])[1]), etype)
+        return Point(sess, _align_start(sess.f, sess.ev_off(mine[-1 - n])), etype)
     t = parse_time(anchor, now)
     if t is not None:
         return Point(sess, _first_at_or_after(sess, t))
@@ -731,8 +865,8 @@ def read_range(home, since: Optional[str] = None, until: Optional[str] = None,
         lines, truncated = out.finish()
         if match is not None and out.date is not None:
             match = match if not match.startswith(out.date + " ") else match[len(out.date) + 1:]
-        mine = evs.session(sess.sid, start.offset)
-        evs_in = [compact_event(e) for e in mine if _event_key(e)[1] < end]
+        mine = evs.session(sess, start.offset)
+        evs_in = [compact_event(e) for e in mine if sess.ev_off(e) < end]
         if until_found and until in events.TYPES and not any(e["cursor"] == sess.cursor(end) for e in evs_in):
             evs_in += [compact_event(e) for e in mine
                        if e.get("type") == until and e.get("cursor") == sess.cursor(end)]
@@ -771,8 +905,8 @@ def _render_logical(head: Line, text: str, raw: bool, last: Line) -> str:
 def _find_event(evs: _Events, start: Point, etype: str, skip_at: Optional[int]):
     """Primer evento `etype` desde start → (fin del rango, línea o None)."""
     sess = start.sess
-    for ev in evs.session(sess.sid, start.offset):
-        sid, off = _event_key(ev)
+    for ev in evs.session(sess, start.offset):
+        off = sess.ev_off(ev)
         if ev.get("type") != etype or off == skip_at:
             continue
         if off > sess.size:
@@ -856,11 +990,12 @@ def list_events(home, types: Optional[str] = None, since: Optional[str] = None,
                 evs = _Events(board, current)
                 p = resolve(board, since, now, evs)
                 if p.sess.sid == current and not counts:     # la actual: sus eventos son la cola del archivo
-                    out = sort_events(_session_tail(board.events_path, current, p.offset, wanted))
+                    out = sort_events(_session_tail(board.events_path, p.sess, p.offset, wanted))
                 elif p.sess.sid == current:
-                    out = evs.session(current, p.offset)
+                    out = evs.session(p.sess, p.offset)
                 else:
-                    out = [e for e in sort_events(board.read_events()) if _event_key(e) >= (p.sess.sid, p.offset)]
+                    seg, off = p.sess.segoff(p.offset)
+                    out = [e for e in sort_events(board.read_events()) if _event_key(e) >= (p.sess.sid, seg, off)]
             else:
                 out = [e for e in sort_events(board.read_events())
                        if _event_epoch(e) is not None and _event_epoch(e) >= t]

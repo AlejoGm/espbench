@@ -8,9 +8,11 @@ pollea los benches que encuentra client/benches.py (Tailscale + config) y arma
 - GET  /api/devices         los devices de todos los benches, con su campo `bench`
 - GET  /api/resolve/{key}   en qué bench está una placa (device_key, SN, MAC, <bench>/<tty>)
 - POST /api/rescan          buscar benches ya, sin esperar al próximo poll
-- /bench/<nombre>/...       proxy HTTP + WebSocket al dashboard de ese bench: su
-                            device.html (log en vivo, consola, historial) a través
-                            del master, sin conectarse a cada bench
+- /bench/<nombre>/...       proxy HTTP + WebSocket a la API de ese bench (api/, ws/);
+                            los .js/.css de la UI los sirve el master (D13)
+- /, /benches, /benches/<n>, /benches/<n>/<tty>, /reservas, /alertas, /ajustes
+                            la app (D14): una sola UI para todos los benches, con
+                            menú lateral; el monitor de una placa abre adentro
 - GET/PUT /api/users, GET /api/whoami   usuarios (docs/specs/bench-v3.md §7.4): el master
                             recibe el mismo users.json que los benches y, si algún bench
                             está en mode required (o el suyo lo está), pide login también
@@ -28,16 +30,17 @@ import hmac
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import threading
 from typing import Callable, Dict, List, Optional, Set
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 import websockets
 from fastapi import FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -303,6 +306,26 @@ class BenchCache:
         return out
 
 
+# D13: la UI de los benches la sirve el master, de su propio clone (una sola versión para todos los benches).
+# Por /bench/<n>/ solo pasan al bench los datos (api/, ws/) y lo que no esté en esta lista.
+_UI_FILE = re.compile(r"[A-Za-z0-9_-]+\.(js|css)")
+_UI_PAGES = ("", "index.html", "device.html")       # → a su página en la app (D14)
+_APP_PAGES = {"reservas": "reservas.html", "alertas": "alertas.html", "ajustes": "ajustes.html"}
+
+
+def _bench_base(name: str) -> str:
+    return f"/bench/{quote(name, safe='')}/"
+
+
+def _page(path: pathlib.Path, base: Optional[str] = None) -> HTMLResponse:
+    """Una página de la app. `base`: <base href> de las páginas de un bench (/benches/<n>, el monitor): sus URLs
+    relativas (api/, ws/, los .js) van a /bench/<n>/, como si estuvieran ahí (EB.basePath hace lo mismo)."""
+    html = path.read_text(encoding="utf-8")
+    if base:
+        html = html.replace("<head>", f'<head>\n    <base href="{base}">', 1)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+
 class _NoCacheStatic(StaticFiles):
     """Estáticos con revalidación en cada carga (como en los benches): después de un
     pull no queda JS/CSS viejo en el navegador."""
@@ -443,6 +466,54 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
         b, d = hits[0]
         return {"bench": b.name, "url": b.url, "address": b.address, "port_tcp": d.get("port_tcp"),
                 "tty_name": d.get("tty_name"), "device": d}
+
+    # ---------- la app (D14) y la UI de los benches (D13) ----------
+    # Antes del proxy: estas rutas le ganan a /bench/{name}/{path:path}.
+
+    @app.get("/benches")
+    @app.get("/benches/")
+    async def benches_page():
+        return _page(DASHBOARD_DIR / "benches.html")
+
+    @app.get("/benches/{name}")
+    @app.get("/benches/{name}/")
+    async def bench_page(name: str):
+        """Un bench (pestañas Resumen, Placas, WiFi, Propiedades, Mantenimiento). Un bench que el master no
+        conoce (todavía no lo encontró) también: la página lo dice."""
+        return _page(DASHBOARD_DIR / "bench.html", base=_bench_base(name))
+
+    @app.get("/benches/{name}/{tty}")
+    async def monitor_page(name: str, tty: str):
+        """El monitor de una placa adentro de la app: el device.html de remote/dashboard (el de este clone)."""
+        return _page(SHARED_DIR / "device.html", base=_bench_base(name))
+
+    for _slug, _file in _APP_PAGES.items():
+        app.add_api_route(f"/{_slug}", (lambda f: lambda: _page(DASHBOARD_DIR / f))(_file), methods=["GET"])
+
+    @app.get("/bench/{name}/")
+    async def bench_home_redirect(name: str, request: Request):
+        return _to_app(name, "", request)
+
+    @app.api_route("/bench/{name}/{file}", methods=["GET", "HEAD"])
+    async def bench_ui(name: str, file: str, request: Request):
+        """D13: index.html y device.html van a su página de la app; los .js y .css salen de remote/dashboard/
+        de este clone (aunque el bench tenga otra versión). Lo demás (api/, ws/, otros archivos) sigue al bench."""
+        if file in _UI_PAGES:
+            return _to_app(name, file, request)
+        if _UI_FILE.fullmatch(file) and (SHARED_DIR / file).is_file():
+            return FileResponse(SHARED_DIR / file, headers={"Cache-Control": "no-cache"})
+        return await proxy(name, file, request)
+
+    def _to_app(name: str, file: str, request: Request) -> RedirectResponse:
+        """El home y el monitor del bench por la URL de antes (links viejos, `espbench open`) → la app."""
+        q = dict(request.query_params)
+        tty = q.pop("tty", None) if file == "device.html" else None
+        url = f"/benches/{quote(name, safe='')}"
+        if tty:
+            url += "/" + quote(tty, safe="")
+        elif file == "device.html":
+            q["tab"] = "placas"
+        return RedirectResponse(url + ("?" + urlencode(q) if q else ""))
 
     # ---------- proxy a los benches ----------
 

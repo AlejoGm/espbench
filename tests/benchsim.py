@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "remote"))
 
 from common import mac_to_sn_sfy  # noqa: E402
-from server import api, device_log, paths, protocol, taglog  # noqa: E402
+from server import api, archive, device_log, paths, protocol, taglog  # noqa: E402
 from server.device import DeviceManager  # noqa: E402
 from server.device_registry import DeviceRegistry, DevicesFile  # noqa: E402
 from server.flash import build_esptool_cmd  # noqa: E402
@@ -425,11 +425,12 @@ class Bench:
 
     def start(self) -> "Bench":
         self._saved = {"registry": api.registry, "subprocess": api.subprocess,
-                       "sid": device_log.make_session_id}
+                       "sid": device_log.make_session_id, "archive_runner": archive.runner}
         api.registry = DeviceRegistry(dev_dir=str(self.dev_dir))
         # Solo el subprocess que ve api.py: api.subprocess es el módulo global, y
         # pisar su .run rompería todo subprocess del proceso (los tests del CLI).
         api.subprocess = types.SimpleNamespace(run=self.run, PIPE=subprocess.PIPE)
+        archive.runner = self.run          # la limpieza del ack del archivo, de verdad y sin sudo
         orig = self._saved["sid"]
 
         def unique_sid(epoch, pid):
@@ -473,6 +474,7 @@ class Bench:
         if self._saved:
             api.registry = self._saved["registry"]
             api.subprocess = self._saved["subprocess"]
+            archive.runner = self._saved["archive_runner"]
             device_log.make_session_id = self._saved["sid"]
         taglog.reset_default_sinks()
 

@@ -29,7 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from server import auth, board_meta, events, history, locks, logrange, paths, runstate, taglog, users
 import common  # noqa: E402  (en el path: lo pone users.py)
 from server import update as bench_update
-from server import benchinfo, benchwifi, cleanup, geo, logcat, testrun
+from server import archive, benchinfo, benchwifi, cleanup, geo, logcat, testrun
 from server.device_registry import DeviceRegistry, DevicesFile, DevicesFileCorrupt
 from server.log_streamer import LogStreamer
 
@@ -56,6 +56,7 @@ def _wifi_resume() -> None:
 app = FastAPI(lifespan=_lifespan)
 registry = DeviceRegistry()
 streamer = LogStreamer()
+app.include_router(archive.router)       # /api/archive/*: el archivo para bench-master (archive.py)
 
 
 def _read_first_line(path: pathlib.Path) -> str:
@@ -63,6 +64,24 @@ def _read_first_line(path: pathlib.Path) -> str:
         return path.read_text().strip() if path.exists() else ""
     except OSError:
         return ""
+
+
+# Lo que esta API soporta (D13): bench-master sirve una sola UI para benches de versiones distintas y la UI
+# decide qué mostrar con esto en vez de adivinar por 404. Solo se agregan: un feature que sale es un cambio de API.
+FEATURES = (
+    "props",         # nota y propiedades (PATCH /api/devices/{mac}, /api/properties)
+    "ack",           # ACK de panics (PATCH /api/devices/{mac} {ack})
+    "location",      # ubicación del bench (PATCH /api/bench, /api/bench/location/refresh)
+    "health",        # /api/bench/health
+    "activity",      # /api/activity (barras por hora, hasta 168 h)
+    "update",        # /api/update (GET y POST)
+    "cleanup",       # /api/bench/cleanup
+    "wifi",          # WiFi del banco (/api/wifi, /api/wifi/config)
+    "wifi-degrade",  # /api/wifi/degrade
+    "test",          # espbench test (/api/device/{tty}/test, /api/board/{key}/test)
+    "logcat",        # /api/log-categories
+    "reserve",       # /api/device/{tty}/reserve y release
+)
 
 
 @app.get("/api/version")
@@ -74,7 +93,8 @@ async def get_version():
     auto|manual, ts, stale}, o None).
     `auth`: la Pi tiene token de la API o usuarios (el dashboard muestra "Forzar" solo si lo
     hay: `unlock` forzado lo exige). `users`: {mode, version} de users.json, o None sin usuarios
-    (el dashboard pide login y el ticket del WebSocket con mode required)."""
+    (el dashboard pide login y el ticket del WebSocket con mode required).
+    `features`: lo que soporta esta API (FEATURES)."""
     try:
         has_token = bool(auth.read_token())
     except auth.AuthConfigError:
@@ -88,6 +108,7 @@ async def get_version():
         "location": geo.location(),
         "auth": has_token or users_info is not None,
         "users": users_info,
+        "features": list(FEATURES),
     }
 
 

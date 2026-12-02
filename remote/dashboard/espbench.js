@@ -59,11 +59,11 @@
                pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
     }
 
-    // output_<YYYYMMDD_HHMMSS_pid>.log → inicio de esa sesión (ISO local), o null. El id lo arma
-    // device_log.make_session_id y el nombre lo valida history.SESSION_RE: tests/test_contract_parity.py.
-    // Los logs viejos (output_<ts>.log, sin pid) llevaban la hora de rotación: null.
+    // output_<YYYYMMDD_HHMMSS_pid>.log (u output_<id>_<n>.log, un segmento cerrado) → inicio de esa sesión
+    // (ISO local), o null. El id lo arma device_log.make_session_id y el nombre lo valida history.SESSION_RE:
+    // tests/test_contract_parity.py. Los logs viejos (output_<ts>.log, sin pid) llevaban la hora de rotación: null.
     function sessionStart(name) {
-        var m = /^output_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)_\d+\.log$/.exec(name);
+        var m = /^output_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)_\d+(?:_\d+)?\.log$/.exec(name);
         return m ? m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + ':' + m[5] + ':' + m[6] : null;
     }
 
@@ -706,14 +706,29 @@
             testBarHtml(v) + '</div>';
     }
 
-    // Cursor del log: c:<sesión>:<offset>. Copia de events._CURSOR_RE (Python):
-    // tests/test_contract_parity.py corre los mismos casos en los dos lados.
-    var CURSOR_RE = /^c:(\d{8}_\d{6}_\d+):(\d+)$/;
+    // Cursor del log: c:<sesión>:<offset>, o c:<sesión>:<segmento>:<offset> en un segmento n >= 1 de una sesión
+    // partida (sin segmento = el 0). Copia de events._CURSOR_RE (Python): tests/test_contract_parity.py corre los
+    // mismos casos en los dos lados.
+    var CURSOR_RE = /^c:(\d{8}_\d{6}_\d+)(?::(\d+))?:(\d+)$/;
 
-    // c:<sesión>:<offset> → [sesión, offset], o null.
+    // c:<sesión>[:<segmento>]:<offset> → [sesión, segmento, offset], o null.
     function parseCursor(cursor) {
         var m = CURSOR_RE.exec(cursor || '');
-        return m ? [m[1], +m[2]] : null;
+        return m ? [m[1], +(m[2] || 0), +m[3]] : null;
+    }
+
+    // Orden de dos cursores (<0, 0, >0) por sesión, segmento y offset; null si alguno no es un cursor.
+    function cursorCmp(a, b) {
+        var x = parseCursor(a), y = parseCursor(b);
+        if (!x || !y) return null;
+        if (x[0] !== y[0]) return x[0] < y[0] ? -1 : 1;
+        return x[1] !== y[1] ? x[1] - y[1] : x[2] - y[2];
+    }
+
+    // Segmento de un cursor (0 sin segmento), o null.
+    function cursorSegment(cursor) {
+        var c = parseCursor(cursor);
+        return c ? c[1] : null;
     }
 
     // c:<sesión>:<offset> → sesión, o null.
@@ -728,8 +743,11 @@
         return m ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + m[6] : (sid || '');
     }
 
-    // Archivo de la sesión de un cursor (para /api/device/{tty}/sessions/{name}).
-    function sessionFile(sid, current) {
+    // Archivo de la sesión de un cursor (para /api/device/{tty}/sessions/{name}). Con `seg` (del cursor): el nombre
+    // del segmento cerrado, output_<sesión>_<n>.log; si es el último (todavía output.log, o output_<sesión>.log de una
+    // sesión que terminó), el server lo encuentra por el header (history.session_path).
+    function sessionFile(sid, current, seg) {
+        if (sid && typeof seg === 'number') return 'output_' + sid + '_' + seg + '.log';
         return !sid || sid === current ? 'output.log' : 'output_' + sid + '.log';
     }
 
@@ -746,7 +764,7 @@
             date: ts.slice(0, 10), time: ts.slice(11, 19), detail: detail,
             // release forzado: user es el dueño anterior; "quién" es el que forzó
             who: (ev.type === 'release' && d.forced ? d.by_user || d.by_host : d.user) || '',
-            session: cursorSession(ev.cursor), cursor: ev.cursor || null,
+            session: cursorSession(ev.cursor), segment: cursorSegment(ev.cursor), cursor: ev.cursor || null,
             bad: ev.type === 'panic' || ev.type === 'boot_loop' || (ev.type === 'flash' && d.ok === false) ||
                  (ev.type === 'boot' && !!d.abnormal) || (test && testEventBad(d)),
             type: safeType(ev.type),
@@ -780,10 +798,10 @@
             var k = e.type + '|' + e.cursor + '|' + e.ts;
             if (!seen[k]) { seen[k] = true; out.push(e); }
         });
-        function key(e) { return parseCursor(e.cursor) || ['', 0]; }
+        function key(e) { return parseCursor(e.cursor) || ['', 0, 0]; }
         return out.sort(function (x, y) {
             var a1 = key(x), b1 = key(y);
-            return a1[0] < b1[0] ? -1 : a1[0] > b1[0] ? 1 : a1[1] - b1[1];
+            return a1[0] < b1[0] ? -1 : a1[0] > b1[0] ? 1 : a1[1] !== b1[1] ? a1[1] - b1[1] : a1[2] - b1[2];
         });
     }
 
@@ -838,10 +856,10 @@
         return best;
     }
 
-    // Offset de un cursor c:<sesión>:<offset>, o null.
+    // Offset de un cursor dentro de su segmento, o null. Para comparar dos cursores, cursorCmp.
     function cursorOffset(cursor) {
         var c = parseCursor(cursor);
-        return c ? c[1] : null;
+        return c ? c[2] : null;
     }
 
     // ── Marcas de eventos en el log en vivo ───────────────────────────────
@@ -1174,7 +1192,11 @@
 
     // Directorio de la página: "/" servida directo por el bench, "/bench/<nombre>/"
     // a través de bench-master. Todas las URLs del dashboard son relativas a esto.
+    // Las páginas de un bench en la app del master (/benches/<n>, /benches/<n>/<tty>) llevan
+    // <base href="/bench/<n>/">: sus URLs relativas (api/, ws/, el token de auth.js) van a ese bench.
     function basePath(pathname) {
+        var m = /^(.*?)\/benches\/([^/]+)(?:\/|$)/.exec(pathname || '');
+        if (m) return m[1] + '/bench/' + m[2] + '/';
         return pathname.replace(/[^/]*$/, '') || '/';
     }
 
@@ -1961,6 +1983,8 @@
      * → {home, href, master: nombre del bench si es por el master, o null}. `home` es a donde filtran los chips.
      */
     function monitorNav(pathname, referrer, origin) {
+        var app = /^(.*?)\/benches\/([^/]+)\/([^/]+)$/.exec(pathname || '');
+        if (app) return appMonitorNav(app, pathname, referrer, origin);
         var m = /^(.*?)\/bench\/([^/]+)\/device\.html$/.exec(pathname || '');
         var home = m ? m[1] + '/' : basePath(pathname || '/');
         var out = {home: home, href: home, master: null};
@@ -1973,6 +1997,20 @@
         return out;
     }
 
+    // El monitor adentro de la app del master (/benches/<n>/<tty>, D14): vuelve a donde estabas (la página
+    // anterior de la app, con su ?q=/?group=/?tab=); si no se sabe, a Placas. Los chips filtran en Placas.
+    function appMonitorNav(m, pathname, referrer, origin) {
+        var bench = m[2];
+        try { bench = decodeURIComponent(bench); } catch (e) { /* tal cual */ }
+        var home = m[1] + '/';
+        var out = {home: home, href: home, master: bench, app: true};
+        var r = null;
+        try { r = referrer ? new URL(referrer) : null; } catch (e) { r = null; }
+        if (r && r.origin === origin && r.pathname !== pathname && r.pathname.indexOf(m[1] + '/') === 0 &&
+            r.pathname.indexOf(m[1] + '/bench/') !== 0) out.href = r.pathname + r.search;
+        return out;
+    }
+
     // Home filtrada por una propiedad (click en un chip del monitor): el master o el bench, según nav.
     function navFilterHref(nav, filter) {
         return nav.home + '?q=' + encodeURIComponent(filter);
@@ -1982,13 +2020,103 @@
      * ¿El bench guarda nota y propiedades? false si /api/properties dio 404 (catalogStatus) o si
      * el device no trae `props` ni `note` (un server anterior); null si todavía no se sabe.
      */
-    function metaSupported(d, catalogStatus) {
+    function metaSupported(d, catalogStatus, version) {
+        var f = hasFeature(version, 'props');
+        if (f !== null) return f;
         if (catalogStatus === 404) return false;
         if (d && d.mac && !('props' in d) && !('note' in d)) return false;
         return catalogStatus ? true : null;
     }
 
     var META_OFF_TITLE = 'Este bench no soporta notas ni propiedades: actualizalo';
+
+    /*
+     * ¿El bench soporta `feature`? Lo dice /api/version `features` (D13: una sola UI, servida por el
+     * master, contra benches de versiones distintas). true / false, o null si el bench no manda
+     * `features` (anterior a D13) o todavía no se sabe: ahí cada página sigue con lo de antes (el 404).
+     */
+    function hasFeature(version, feature) {
+        var f = version && version.features;
+        if (!Array.isArray(f)) return null;
+        return f.indexOf(feature) >= 0;
+    }
+
+    // ── bench-master (app, D14): alertas y reservas, sin DOM ───────────────
+
+    // Tipo de alerta → [clase, ícono, título]
+    var ALERT_KINDS = {panic: ['bad', 'bolt', 'Panic en '], boot_loop: ['bad', 'repeat', 'Boot loop en '], flash: ['flash', 'upload', 'Flash en '],
+                       silent: ['warn', 'volume-off', 'Sin log: '], down: ['bad', 'server-off', 'No responde: '],
+                       tests: ['bad', 'flask', 'Tests fallaron en ']};
+
+    /*
+     * Alertas de bench-master: benches que no responden, panics, boot loops y flashes de `recent`
+     * (/api/activity de cada bench: extra[bench].activity), placas sin log y corridas de tests con fallas.
+     * opts.href(bench, tty, ev) arma el link al evento (ev puede faltar) y opts.benchHref(bench) el de un
+     * bench caído. → [{id, type, who, sub, ts, href, bench, tty}], la más nueva primero.
+     */
+    function masterAlerts(benches, extra, devices, opts) {
+        opts = opts || {};
+        var href = opts.href || function () { return null; };
+        var benchHref = opts.benchHref || function (b) { return b.url; };
+        var out = [];
+        (benches || []).forEach(function (b) {
+            if (!b.online) out.push({id: 'down:' + b.name, type: 'down', who: b.name, sub: 'bench', ts: b.last_seen,
+                                     href: benchHref(b), bench: b.name, tty: null});
+            var act = (((extra || {})[b.name] || {}).activity || {}).devices || {};
+            Object.keys(act).forEach(function (tty) {
+                (act[tty].recent || []).forEach(function (ev) {
+                    if (ev.type === 'boot_loop' && ev.detail && ev.detail.phase === 'end') return;
+                    var det = ev.detail || {};
+                    det = ev.type === 'panic' ? (det.reason || det.kind || '') : ev.type === 'flash' ? (det.user || '') : '';
+                    out.push({id: b.name + ':' + tty + ':' + ev.ts + ':' + ev.type, type: ev.type, who: act[tty].key || tty,
+                              sub: [b.name, det].filter(Boolean).join(', '), ts: ev.ts, href: href(b.name, tty, ev), bench: b.name, tty: tty});
+                });
+            });
+        });
+        (devices || []).forEach(function (d) {
+            if (silentFor(d, opts.now) !== null) out.push({id: 'silent:' + d.bench + ':' + d.tty_name, type: 'silent', who: d.device_key || d.tty_name,
+                                                           sub: d.bench, ts: isoLocal(d.last_log_epoch), href: href(d.bench, d.tty_name),
+                                                           bench: d.bench, tty: d.tty_name});
+            // Una corrida de tests terminada con fallas en las últimas 24 h (testView: después no se muestra)
+            var tv = testView(d.test, opts.now);
+            if (tv && tv.status === 'done' && tv.failed) out.push({id: 'tests:' + d.bench + ':' + d.tty_name + ':' + d.test.run_id, type: 'tests',
+                                                                  who: d.device_key || d.tty_name, sub: [d.bench, tv.text].join(', '),
+                                                                  ts: isoLocal(d.test.ended), href: href(d.bench, d.tty_name),
+                                                                  bench: d.bench, tty: d.tty_name});
+        });
+        return out.filter(function (a) { return ALERT_KINDS[a.type]; })
+                  .sort(function (a, b) { return (b.ts || '').localeCompare(a.ts || ''); });
+    }
+
+    /*
+     * Reservas y locks agrupados por usuario (página Reservas del master): cada usuario con sus placas y
+     * sus agentes anidados (`alejo/ota-pr123` y `alejo-ota` son agentes de alejo, como en userAvatar).
+     * → [{owner, total, boards: [{d, lock}], agents: [{agent, holder, boards}]}]; usuarios y agentes en
+     * orden alfabético, placas por nombre. Las sesiones con lease (F2) se suman después.
+     */
+    function reservationsByUser(devices, now) {
+        var users = {};
+        (devices || []).forEach(function (d) {
+            var lock = lockInfo(d, now);
+            if (!lock) return;
+            var a = userAvatar(lock.user);
+            var u = users[a.owner] = users[a.owner] || {owner: a.owner, total: 0, boards: [], agents: {}};
+            u.total++;
+            if (!a.agent) { u.boards.push({d: d, lock: lock}); return; }
+            var ag = u.agents[a.agent] = u.agents[a.agent] || {agent: a.agent, holder: lock.user, boards: []};
+            ag.boards.push({d: d, lock: lock});
+        });
+        var byName = function (x, y) {
+            var nx = x.d.device_key || x.d.tty_name || '', ny = y.d.device_key || y.d.tty_name || '';
+            return nx.localeCompare(ny) || String(x.d.bench || '').localeCompare(String(y.d.bench || ''));
+        };
+        return Object.keys(users).sort().map(function (k) {
+            var u = users[k];
+            u.boards.sort(byName);
+            u.agents = Object.keys(u.agents).sort().map(function (n) { u.agents[n].boards.sort(byName); return u.agents[n]; });
+            return u;
+        });
+    }
 
     /*
      * Nota y propiedades en el header del monitor, compactas: los chips (mismo orden y roles que la
@@ -2053,7 +2181,7 @@
         eventCounts: eventCounts, eventContext: eventContext, cursorSession: cursorSession, parseCursor: parseCursor,
         safeType: safeType, mergeEvents: mergeEvents, backoffMs: backoffMs,
         sessionLabel: sessionLabel, sessionFile: sessionFile, expandRangeLine: expandRangeLine, findLine: findLine,
-        cursorOffset: cursorOffset,
+        cursorOffset: cursorOffset, cursorCmp: cursorCmp, cursorSegment: cursorSegment,
         lineMark: lineMark, tsMs: tsMs, EventMarks: EventMarks,
         logCategorizer: logCategorizer, logFilterPasses: logFilterPasses, logFilterSelection: logFilterSelection,
         logCatBarHtml: logCatBarHtml, compactCount: compactCount, LOG_LEVELS: LOG_LEVELS,
@@ -2077,7 +2205,8 @@
         cardProps: cardProps, propIcon: propIcon, benchTagHtml: benchTagHtml,
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,
-        monitorNav: monitorNav, navFilterHref: navFilterHref, metaSupported: metaSupported,
+        monitorNav: monitorNav, navFilterHref: navFilterHref, metaSupported: metaSupported, hasFeature: hasFeature,
+        ALERT_KINDS: ALERT_KINDS, masterAlerts: masterAlerts, reservationsByUser: reservationsByUser,
         monitorMetaHtml: monitorMetaHtml, META_OFF_TITLE: META_OFF_TITLE,
         areaChartSvg: areaChartSvg,
         TEST_RESULTS: TEST_RESULTS, TEST_FAILED: TEST_FAILED, testView: testView, testBarHtml: testBarHtml,

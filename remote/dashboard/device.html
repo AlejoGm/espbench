@@ -13,6 +13,7 @@
     <script src="auth.js"></script>
     <script src="meta.js"></script>
     <script src="ui.js"></script>
+    <script src="nav.js"></script>
 </head>
 <body class="device-page">
 
@@ -104,7 +105,10 @@
 
     <script>
         var params = new URLSearchParams(window.location.search);
-        var tty = params.get('tty') || '';
+        // Adentro de la app de bench-master (/benches/<n>/<tty>, D14) el tty va en la ruta; en la Pi, ?tty=.
+        var appRoute = window.EBNav ? EBNav.route(location.pathname) : null;
+        if (appRoute && appRoute.page !== 'monitor') appRoute = null;
+        var tty = params.get('tty') || (appRoute && appRoute.tty) || '';
         var api = 'api/device/' + encodeURIComponent(tty);
         var $ = function(id) { return document.getElementById(id); };
         var terminal = $('terminal');
@@ -112,6 +116,7 @@
         var reconnectTimer = null;
         var currentLock = null;     // EB.lockInfo del último /api/device/{tty}
         var apiAuth = false;        // la Pi tiene token de la API (/api/version): sin él no se fuerza un unlock
+        var benchVersion = null;    // /api/version: features (EB.hasFeature) decide qué se muestra
         var boardKey = '';          // MAC sin separadores: /api/board/{key} (lecturas por placa)
         var boardApi = '';
         var deviceLoaded = false;
@@ -122,7 +127,17 @@
         // "← Placas": al master si el monitor se abrió por su proxy (/bench/<n>/device.html), si no al bench
         var nav = EB.monitorNav(location.pathname, document.referrer, location.origin);
         $('back-link').href = nav.href;
-        $('back-link').title = nav.master ? 'Volver a bench-master' : 'Volver a las placas del bench';
+        $('back-link').title = nav.app ? 'Volver a donde estabas' : nav.master ? 'Volver a bench-master' : 'Volver a las placas del bench';
+        if (appRoute) {
+            // Menú lateral de la app y migas: Benches › <bench> › <placa> (el nombre de la placa es #device-name)
+            EBNav.mount(appRoute);
+            $('back-link').querySelector('.lbl').textContent = 'Volver';
+            var crumbBox = document.createElement('div');
+            crumbBox.innerHTML = EBNav.crumbsHtml(EBNav.crumbs(appRoute));
+            var crumbNav = crumbBox.firstChild;
+            $('device-name').parentNode.insertBefore(crumbNav, $('device-name'));
+            crumbNav.replaceChild($('device-name'), crumbNav.querySelector('.cur'));
+        }
 
         var MAX_LINES = 20000;   // tope de líneas en la vista; el archivo completo se descarga
         var emptyText = null;       // qué decir con el log vacío (EB.monitorState)
@@ -710,7 +725,7 @@
             metaDevice = d && d.mac ? d : null;
             $('device-meta').classList.toggle('hidden', !metaDevice);
             if (!metaDevice) return;
-            var ok = EB.metaSupported(d, EBMeta.catalogStatus());
+            var ok = EB.metaSupported(d, EBMeta.catalogStatus(), benchVersion);
             $('device-meta').innerHTML = EB.monitorMetaHtml(d, EBMeta.catalog(), ok);
         }
 
@@ -923,7 +938,7 @@
 
         function openTestViewer(title, ev, c) {
             var v = EB.eventView(ev);
-            showViewer(title, api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession)) + '?download=1');
+            showViewer(title, api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession, v.segment)) + '?download=1');
             // Desde el inicio del test (aviso `case`) hasta su línea de resultado de Unity; sin ella (timeout, panic,
             // multietapa) hasta 1500 líneas, que pueden incluir el comienzo del test siguiente.
             var q = c.cursor ? {since: c.cursor, max_lines: '1500', raw: '1'} : {around: c.end_cursor, before: '200', after: '0', raw: '1'};
@@ -1079,7 +1094,7 @@
             var other = v.session && curSession && v.session !== curSession;   // sin la sesión actual todavía (link ?at=), no se sabe
             showViewer(v.icon + ' ' + v.label + (v.detail ? ' ' + v.detail : '') + ' · ' + (ev.ts || '').replace('T', ' ').slice(0, 19) +
                        (other ? ' · sesión del ' + EB.sessionLabel(v.session) : ''),
-                       api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession)) + '?download=1', ev);
+                       api + '/sessions/' + encodeURIComponent(EB.sessionFile(v.session, curSession, v.segment)) + '?download=1', ev);
             // La línea del evento con sus 5 previas: desempata líneas idénticas en el mismo ms
             var center = {around: ev.cursor, before: '5', after: '0', raw: '1', max_lines: '6'};
             Promise.all([getJson(boardApi + '/log?' + new URLSearchParams(ctx)),
@@ -1090,7 +1105,7 @@
                     var raw = a.body.lines.map(function(l) { return l.replace(/\r+$/, ''); });
                     var els = renderViewer(raw.map(function(l) { return EB.overwrite(EB.expandRangeLine(l, a.body.date)); }));
                     // ¿Hay una línea en el cursor? Si no, `end` es el mismo cursor (fin del log).
-                    var hasLine = b.ok && EB.cursorOffset(b.body.end) > EB.cursorOffset(ev.cursor);
+                    var hasLine = b.ok && EB.cursorCmp(b.body.end, ev.cursor) > 0;
                     var seq = hasLine ? b.body.lines.map(function(l) { return l.replace(/\r+$/, ''); }) : [];
                     var i = EB.findLine(raw, seq, a.body.date, b.ok ? b.body.date : null);
                     var el;
@@ -1129,7 +1144,8 @@
         // Copiar el link del evento (abre el monitor con el visor en ese punto) o las líneas del visor como texto.
         function copyViewerLink() {
             if (!viewerEv) return;
-            EBUi.copy(new URL(EB.eventHref('', tty, viewerEv), location.href).href, $('viewer-link'));
+            // Relativo a la base de la página: en la app del master, /bench/<n>/device.html?... (el master lo lleva al monitor)
+            EBUi.copy(new URL(EB.eventHref('', tty, viewerEv), document.baseURI).href, $('viewer-link'));
         }
         function copyViewerText() {
             var lines = Array.prototype.map.call($('viewer-body').querySelectorAll('.ln'), function(el) { return el.textContent; });
@@ -1251,8 +1267,12 @@
                     .catch(function() { toast('Error de conexión', true); })
                     .finally(function() { setTimeout(function() { delete btn.dataset.busy; btn.disabled = false; }, 4000); });
             }
-            fetch('api/version').then(function(r) { return r.json(); })
-                .then(function(v) { apiAuth = !!v.auth; $('btn-force').classList.toggle('hidden', !currentLock || !apiAuth); })
+            var versionP = fetch('api/version').then(function(r) { return r.json(); })
+                .then(function(v) {
+                    benchVersion = v;
+                    apiAuth = !!v.auth; $('btn-force').classList.toggle('hidden', !currentLock || !apiAuth);
+                    renderMeta(lastDev);
+                })
                 .catch(function() {});
             $('btn-release').onclick = onRelease;
             $('btn-reserve').onclick = onReserve;
@@ -1262,7 +1282,11 @@
             setInterval(tickLocks, 1000);
 
             $('filter').addEventListener('input', function() { filterText = this.value.trim().toLowerCase(); refilter(); });
-            fetch('api/log-categories').then(function(r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+            // Sin `logcat` en features (o bench anterior: 404) no hay barra
+            versionP.then(function() {
+                if (EB.hasFeature(benchVersion, 'logcat') === false) throw new Error('sin logcat');
+                return fetch('api/log-categories');
+            }).then(function(r) { if (!r.ok) throw new Error(r.status); return r.json(); })
                 .then(initLogcat)
                 .catch(function() {});          // bench anterior a las categorías: sin barra
             $('logcat-bar').addEventListener('click', function(e) {

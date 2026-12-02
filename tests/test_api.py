@@ -735,9 +735,19 @@ def test_version_identifies_bench(monkeypatch):
     monkeypatch.setattr(api.benchinfo, "this_host_id", lambda: "dc:a6:32:01:02:03")
     assert run(api.get_version()) == {"app": "espbench", "version": "0.13.0", "name": "sensipi02",
                                       "id": "dc:a6:32:01:02:03", "location": None, "auth": False,
-                                      "users": None}
+                                      "users": None, "features": list(api.FEATURES)}
     paths.bench_name_file().write_text("lab-cordoba\n")
     assert run(api.get_version())["name"] == "lab-cordoba"
+
+
+def test_version_lists_the_features_the_ui_checks():
+    """D13: la UI del master decide qué mostrar por `features` (no por 404). Los nombres son contrato con
+    espbench.js (EB.hasFeature): renombrar uno apaga esa parte de la UI en los benches."""
+    feats = run(api.get_version())["features"]
+    for f in ("props", "ack", "location", "health", "activity", "update", "cleanup", "wifi", "wifi-degrade",
+              "test", "logcat", "reserve"):
+        assert f in feats
+    assert len(feats) == len(set(feats))
 
 
 def test_version_without_files():

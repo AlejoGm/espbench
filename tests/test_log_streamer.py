@@ -254,3 +254,43 @@ def test_no_duplicate_when_file_grows_during_read(tmp_path):
     text = "".join(ws.sent)
     for i in range(20):
         assert text.count(f"linea {i:02d}") == 1
+
+
+def test_segment_rotation_neither_loses_nor_duplicates_lines(tmp_path):
+    """DeviceLog parte la sesión (spec bench-v3 §6.2): escribe las últimas líneas del segmento, lo cierra, lo renombra
+    y abre otro output.log, todo entre dos polls del tail. Lo que quedaba del viejo sale una vez, antes del nuevo.
+    (Un segmento vive minutos u horas: acá cada uno dura más que un poll.)"""
+    log_path = make_log_path(tmp_path)
+    log_path.write_text("header seg 0\n")
+    ws = MockWebSocket()
+    streamer = LogStreamer(logs_base=str(tmp_path))
+
+    async def run():
+        task = asyncio.get_event_loop().create_task(streamer.subscribe("ttyUSB0", ws))
+        await asyncio.sleep(0.1)
+        n = 0
+        for seg in range(1, 4):
+            for _ in range(5):
+                with open(log_path, "a") as f:
+                    f.write(f"linea {n:03d}\n")
+                n += 1
+                await asyncio.sleep(0.08)                        # el tail (cada 0,2 s) ve cada segmento
+            with open(log_path, "a") as f:                       # justo antes de cerrar, sin poll en el medio
+                f.write(f"linea {n:03d}\n")
+            n += 1
+            log_path.rename(log_path.with_name(f"output_20261005_120000_1_{seg - 1}.log"))
+            log_path.write_text(f"header seg {seg}\n")
+        await asyncio.sleep(0.5)
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+        return n
+
+    n = asyncio.run(run())
+    lines = "".join(ws.sent).splitlines()
+    assert [l for l in lines if l.startswith("linea")] == [f"linea {i:03d}" for i in range(n)]
+    assert [l for l in lines if l.startswith("header")] == [f"header seg {i}" for i in range(4)]
+    # cada header antes de las líneas de su segmento
+    assert lines.index("header seg 1") == lines.index("linea 005") + 1

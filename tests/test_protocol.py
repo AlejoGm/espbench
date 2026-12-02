@@ -252,6 +252,47 @@ def test_happy_path(esp_base):
     assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo:t0k"
 
 
+def _artifact_with_dirs() -> bytes:
+    """Como un build real: bins en subdirectorios, el .elf y algo más (sdkconfig)."""
+    files = {"0x1000": "bootloader/bootloader.bin", "0x8000": "partition_table/partition-table.bin",
+             "0x10000": "app.bin"}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("flasher_args.json", json.dumps({"flash_files": files}))
+        for name in files.values():
+            z.writestr(name, b"\x00" * 16)
+        z.writestr("firmware.elf", b"ELF")
+        z.writestr("config/sdkconfig.json", b"{}")
+    return buf.getvalue()
+
+
+def _job_contents(esp_base, mac_dir="AABBCCDDEEFF"):
+    jobdir = esp_base / "devices" / mac_dir / "jobs" / "job_20261005_120000_board1"
+    return sorted(p.relative_to(jobdir).as_posix() for p in jobdir.rglob("*"))
+
+
+def test_binaries_are_deleted_after_a_successful_flash(esp_base):
+    """D8 (spec bench-v3 §6.3): del job quedan job.log, result.json y firmware.elf; current.elf aparte."""
+    payload = _artifact_with_dirs()
+    done = final(request(flash_header(payload), payload))
+    assert done["ok"]
+    assert _job_contents(esp_base) == ["firmware.elf", "job.log", "result.json"]
+    assert (esp_base / "devices" / "AABBCCDDEEFF" / "current.elf").read_bytes() == b"ELF"
+
+
+def test_binaries_are_deleted_after_a_failed_flash(esp_base):
+    payload = _artifact_with_dirs()
+    done = final(request(flash_header(payload, encrypt=False), payload, FakeTools(rcs=[1])))
+    assert not done["ok"]
+    assert _job_contents(esp_base) == ["firmware.elf", "job.log", "result.json"]
+
+
+def test_artifact_zip_is_deleted_when_the_artifact_is_rejected(esp_base):
+    payload = make_artifact()
+    request(flash_header(payload, artifact_sha256="00" * 32), payload)
+    assert _job_contents(esp_base) == ["result.json"]
+
+
 def test_unknown_device_uses_tty_paths(esp_base):
     """Sin MAC (flash encryption, esptool no la lee) se flashea igual, con las
     rutas por tty de siempre, y la FSM vuelve a UNKNOWN."""
@@ -496,7 +537,7 @@ def test_done_carries_flash_event_cursor_before_monitor_lines(esp_base):
     (flash,) = _flash_events(esp_base)
     assert done["cursor"] == flash["cursor"]
     boot = [e for e in events.read(esp_base / "devices" / "AABBCCDDEEFF" / "events.jsonl") if e["type"] == "boot"]
-    assert events.parse_cursor(boot[-1]["cursor"])[1] >= events.parse_cursor(flash["cursor"])[1]
+    assert events.parse_cursor(boot[-1]["cursor"])[1:] >= events.parse_cursor(flash["cursor"])[1:]
     assert _result(esp_base)["cursor"] == flash["cursor"]
 
 
