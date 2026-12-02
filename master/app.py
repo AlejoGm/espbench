@@ -94,7 +94,11 @@ class _OnlyFromThisPage:
             reason = None
             if self.allowed is not None and _hostname(host) not in self.allowed:
                 reason = f"host no permitido: {host}"
-            elif unsafe and origin and urlsplit(origin).netloc != host:
+            elif unsafe and origin and urlsplit(origin).netloc != host and not (
+                    # detrás de `tailscale serve` (HTTPS, espbench-master https on) el Host puede llegar cambiado:
+                    # vale un Origin https cuyo nombre sea uno de los permitidos (sigue sin valer un sitio ajeno)
+                    self.allowed is not None and urlsplit(origin).scheme == "https"
+                    and _hostname(urlsplit(origin).netloc) in self.allowed):
                 reason = f"origin no permitido: {origin}"
             if reason:
                 if scope["type"] == "websocket":

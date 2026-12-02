@@ -50,7 +50,11 @@
 
     function syncNotify() { document.getElementById('notify').setAttribute('aria-checked', EBApp.notifyOn() ? 'true' : 'false'); }
     document.getElementById('notify').addEventListener('click', function() {
-        EBApp.setNotify(!EBApp.notifyOn()).catch(function(e) {
+        EBApp.setNotify(!EBApp.notifyOn()).then(function(mode) {
+            // Sin HTTPS (o si el navegador las niega) no hay notificaciones del sistema: los avisos van en la página
+            if (mode === 'page') EBUi.pageNotify('Avisos dentro de esta página',
+                'Sin HTTPS el navegador no da notificaciones del sistema: llegan acá, con sonido, mientras la pestaña esté abierta.');
+        }, function(e) {
             EBUi.modal({title: 'Notificaciones', html: esc(e.message), actions: [{id: 'cancel', label: 'Cerrar'}]});
         }).then(syncNotify);
     });

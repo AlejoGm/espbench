@@ -6,6 +6,12 @@
 #   sudo espbench-master disable   apaga el servicio y saca la config (el bench queda como antes)
 #   espbench-master status         si está activado, en qué dirección escucha y con qué nombres
 #   espbench-master run            lo que corre el servicio (bench-master.service, como sfypi)
+#   sudo espbench-master https on|off|status
+#                                  HTTPS con `tailscale serve`: https://<nombre MagicDNS>/ → el master. Sin HTTPS el
+#                                  navegador no da notificaciones del sistema (ni portapapeles): con http los avisos van
+#                                  dentro de la página. Necesita los certificados HTTPS prendidos en la tailnet
+#                                  (admin de Tailscale → DNS → HTTPS Certificates) y que la ACL deje a los miembros
+#                                  llegar al 443 de tag:benchmaster (docs/security.md).
 #
 # Escucha solo en la IP de Tailscale del bench (no en la red local): el proxy de bench-master da consola
 # serie y resets de todos los benches. Acepta como Host esa IP, el nombre del bench y su nombre MagicDNS.
@@ -103,10 +109,35 @@ cmd_run() {
     exec "$VENV/bin/python" "${args[@]}"
 }
 
+cmd_https() {
+    local action="${1:-status}" host port dns
+    [ -f "$CONF" ] || die "bench-master no está activado (sudo espbench-master enable)"
+    host="$(conf_get HOST)"; host="${host:-$(tailscale_ip)}"
+    port="$(conf_get PORT)"; port="${port:-8090}"
+    dns="$(conf_get ALLOW_HOSTS | tr ',' '\n' | grep '\.' | head -1)"
+    case "$action" in
+        on)
+            need_root
+            [ -n "$host" ] || die "Tailscale no tiene IP: ¿está conectado (tailscale up)?"
+            [ -n "$dns" ] || die "no sé el nombre MagicDNS del bench (ALLOW_HOSTS en $CONF)"
+            tailscale serve --bg --https=443 "http://$host:$port" \
+                || die "tailscale serve falló: ¿están prendidos los certificados HTTPS de la tailnet (admin → DNS → HTTPS Certificates)?"
+            echo "bench-master por HTTPS: https://$dns/" ;;
+        off)
+            need_root
+            tailscale serve --https=443 off || true
+            echo "bench-master sin HTTPS: http://$dns:$port/" ;;
+        status)
+            tailscale serve status 2>/dev/null || echo "sin tailscale serve" ;;
+        *) die "uso: espbench-master https on|off|status" ;;
+    esac
+}
+
 case "${1:-}" in
+    https)   shift; cmd_https "$@" ;;
     enable)  cmd_enable ;;
     disable) cmd_disable ;;
     status)  cmd_status ;;
     run)     cmd_run ;;
-    *)       echo "uso: espbench-master enable|disable|status|run" >&2; exit 2 ;;
+    *)       echo "uso: espbench-master enable|disable|status|run|https" >&2; exit 2 ;;
 esac

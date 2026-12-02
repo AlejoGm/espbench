@@ -139,19 +139,32 @@
         });
     }
 
+    // Avisos: del sistema (Notification API) si el navegador las da, que es solo en HTTPS o localhost; si no (el master
+    // por http://sensibox), dentro de la página (EBUi.pageNotify: tarjeta, "(N)" en el título y un sonido).
     var NOTIFY_KEY = 'eb.notify';
-    function notifyOn() {
-        try { return localStorage.getItem(NOTIFY_KEY) === '1' && !!window.Notification && Notification.permission === 'granted'; } catch (e) { return false; }
+    function systemNotify() { return !!(window.Notification && window.isSecureContext); }
+    function notifyMode() {
+        if (!lsGet(NOTIFY_KEY, '') || lsGet(NOTIFY_KEY, '') === '0') return 'off';
+        return systemNotify() && Notification.permission === 'granted' ? 'system' : 'page';
     }
-    // Prender pide permiso al navegador. → Promise<bool> (prendida o no), o un error con el motivo.
+    function notifyOn() { return notifyMode() !== 'off'; }
+    // Prender: con HTTPS pide permiso al navegador; si lo niega, o sin HTTPS, quedan los avisos dentro de la página.
+    // → Promise<'system'|'page'|'off'>. Lo llama el click del interruptor, que además habilita el sonido.
     function setNotify(on) {
-        if (!on) { lsSet(NOTIFY_KEY, '0'); return Promise.resolve(false); }
-        if (!window.Notification) return Promise.reject(new Error('Este navegador no tiene notificaciones.'));
-        return Notification.requestPermission().then(function (p) {
-            lsSet(NOTIFY_KEY, p === 'granted' ? '1' : '0');
-            if (p !== 'granted') throw new Error('El navegador bloqueó las notificaciones de esta página.');
-            return true;
-        });
+        if (!on) { lsSet(NOTIFY_KEY, '0'); return Promise.resolve('off'); }
+        if (window.EBUi) EBUi.unlockSound();
+        lsSet(NOTIFY_KEY, '1');
+        if (!systemNotify()) return Promise.resolve('page');
+        return Notification.requestPermission().then(function () { return notifyMode(); }, function () { return 'page'; });
+    }
+    // Un aviso: del sistema o dentro de la página, según lo que haya.
+    function notify(title, body, href, tag) {
+        if (notifyMode() === 'system') {
+            var n = new Notification(title, {body: body, tag: tag});
+            n.onclick = function () { window.focus(); if (href) location.href = href; };
+        } else if (window.EBUi) {
+            EBUi.pageNotify(title, body, href);
+        }
     }
 
     // Avisa solo lo nuevo desde que se abrió la página (no lo de antes) y nunca un flash: es normal.
@@ -166,8 +179,7 @@
         Object.keys(ids).forEach(function (id) {
             var a = ids[id];
             if (seenAlerts[id] || a.type === 'flash' || !on) return;
-            var n = new Notification(EB.ALERT_KINDS[a.type][2] + a.who, {body: a.sub, tag: id});
-            n.onclick = function () { window.focus(); if (a.href) location.href = a.href; };
+            notify(EB.ALERT_KINDS[a.type][2] + a.who, a.sub, a.href, id);
         });
         seenAlerts = ids;
     }
@@ -188,8 +200,7 @@
         var say = function (id, title, body) {
             if (warned[id]) return;
             warned[id] = true;
-            var n = new Notification(title, {body: body, tag: id});
-            n.onclick = function () { window.focus(); location.href = '/reservas'; };
+            notify(title, body, '/reservas', id);
         };
         sessions().forEach(function (s) {
             if (String(s.principal).split('/')[0] !== owner || s.status !== 'stale') return;
@@ -469,7 +480,7 @@
         state: state, start: start, on: function (fn) { listeners.push(fn); }, refresh: refresh, loadExtra: loadExtra,
         reloadBench: reloadBench, bench: bench, extra: extra, benchUrl: benchUrl, benchFetch: benchFetch, benchSend: benchSend,
         tokenKey: tokenKey, metaFor: metaFor, alerts: alerts, alertRowHtml: alertRowHtml, problemCount: problemCount,
-        notifyOn: notifyOn, setNotify: setNotify, boardsView: boardsView, getJson: getJson,
+        notifyOn: notifyOn, notifyMode: notifyMode, setNotify: setNotify, notify: notify, boardsView: boardsView, getJson: getJson,
         hours: function () { return hours; }, setHours: setHours, sessions: sessions
     };
 })();

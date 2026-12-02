@@ -48,6 +48,7 @@ FAKES = {
 case "$*" in
   "ip -4") [ -f "$FAKE/no_ip" ] || echo 100.64.0.10 ;;
   "status --json") echo '{"Self": {"DNSName": "sensibox.tailnet-ejemplo.ts.net."}}' ;;
+  serve*) echo "tailscale $*" >> "$FAKE/calls"; [ -f "$FAKE/no_https" ] && exit 1; exit 0 ;;
 esac
 ''',
     "systemctl": '#!/bin/bash\necho "systemctl $*" >> "$FAKE/calls"\n[ "$1" = is-active ] && echo active\nexit 0\n',
@@ -144,3 +145,39 @@ def test_service_only_runs_when_enabled():
 def test_update_restarts_it_only_if_running():
     upd = (ROOT / "remote/infra/espbench-update").read_text()
     assert "systemctl try-restart bench-master" in upd
+
+
+def test_guard_behind_tailscale_serve_accepts_its_https_origin():
+    """Con `espbench-master https on` el Host puede llegar cambiado (la IP de Tailscale): vale un Origin https con un
+    nombre permitido; uno ajeno, o el mismo nombre por http, no."""
+    httpx = pytest.importorskip("httpx")
+    import asyncio
+    from master.app import create_app
+    from tests.test_master import _cache
+    from master.__main__ import allowed_hosts
+    app = create_app(cache=_cache(), poll_s=0,
+                     allowed_hosts=allowed_hosts("100.64.0.10", ["sensibox,sensibox.tailnet-ejemplo.ts.net"]))
+
+    async def go():
+        t = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=t, base_url="http://100.64.0.10:8090") as c:
+            ts = await c.post("/api/rescan", headers={"Origin": "https://sensibox.tailnet-ejemplo.ts.net"})
+            evil = await c.post("/api/rescan", headers={"Origin": "https://evil.example"})
+            plain = await c.post("/api/rescan", headers={"Origin": "http://sensibox.tailnet-ejemplo.ts.net"})
+        return ts, evil, plain
+    ts, evil, plain = asyncio.run(go())
+    assert ts.status_code == 200
+    assert evil.status_code == 403 and plain.status_code == 403
+
+
+def test_https_on_off_with_tailscale_serve(bench):
+    assert bench.run("https", "on", check=False).returncode == 1            # sin activar, no
+    bench.run("enable")
+    r = bench.run("https", "on")
+    assert "https://sensibox.tailnet-ejemplo.ts.net/" in r.stdout
+    assert "tailscale serve --bg --https=443 http://100.64.0.10:8090" in bench.calls()
+    bench.run("https", "off")
+    assert "tailscale serve --https=443 off" in bench.calls()
+    (bench.fake / "no_https").write_text("")
+    r = bench.run("https", "on", check=False)
+    assert r.returncode == 1 and "HTTPS Certificates" in r.stderr

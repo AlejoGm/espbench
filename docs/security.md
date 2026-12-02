@@ -61,9 +61,14 @@ reinstala y vuelve con otra IP (alcanza con volver a darle los dos tags).
   "grants": [
     // ...las de arriba...
     {"src": ["tag:benchmaster"], "dst": ["tag:bench"], "ip": ["tcp:8080"]},       // bench-master → dashboards
-    {"src": ["autogroup:member"], "dst": ["tag:benchmaster"], "ip": ["tcp:8090"]} // el equipo → bench-master
+    {"src": ["autogroup:member"], "dst": ["tag:benchmaster"], "ip": ["tcp:8090", "tcp:443"]} // el equipo → bench-master (443: HTTPS con tailscale serve)
   ]
 ```
+
+**HTTPS** (`sudo espbench-master https on`): `tailscale serve` publica el master en `https://<nombre MagicDNS>/` con un
+certificado de Tailscale. Hace falta prender los certificados en el panel (DNS → HTTPS Certificates) y el 443 en la regla
+de arriba. Sin HTTPS el navegador no da notificaciones del sistema ni portapapeles (los avisos van dentro de la página).
+Los nombres MagicDNS quedan en los logs públicos de Certificate Transparency: el nombre de la tailnet deja de ser secreto.
 
 El tag se le pone en el panel (Machines → el bench → Edit ACL tags) o al conectarlo:
 `sudo tailscale up --advertise-tags=tag:bench,tag:benchmaster`.

@@ -996,3 +996,15 @@ body.tv a, body.tv button { pointer-events: none; }
 .app-nav .nav-foot { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .app-nav .eb-who { max-width: 100%; }
 @media (max-width: 1100px) { .app-nav .nav-foot { align-items: center; } .app-nav .eb-who-name, .app-nav .eb-who .chev { display: none; } .app-nav .eb-who { padding: 0 4px; } }
+
+/* Avisos dentro de la página (EBUi.pageNotify): sin HTTPS no hay notificaciones del sistema */
+.ui-toasts { position: fixed; top: 14px; right: 14px; z-index: 60; display: flex; flex-direction: column; gap: 8px; width: min(360px, calc(100vw - 28px)); }
+.ui-toast {
+    display: flex; align-items: flex-start; gap: 10px; padding: 12px 12px 12px 14px; border-radius: var(--r-sm);
+    background: var(--card); border: 1px solid var(--line2); box-shadow: 0 8px 24px rgba(0,0,0,.18); color: var(--ink);
+}
+.ui-toast > .ti { font-size: 18px; color: var(--warn); margin-top: 1px; }
+.ui-toast span { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.ui-toast small { color: var(--ink2); font-size: 12px; }
+.ui-toast .icon-btn { width: 26px; height: 26px; font-size: 13px; }
+a.ui-toast:hover { border-color: var(--ink3); }

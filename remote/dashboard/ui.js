@@ -175,5 +175,65 @@
         morphChildren(el, t.content);
     }
 
-    window.EBUi = {menu: menu, closeMenu: closeMenu, modal: modal, copy: copy, patch: patch};
+    /*
+     * Avisos dentro de la página: lo que se usa cuando el navegador no deja notificaciones del sistema (la Notification
+     * API solo existe en HTTPS o localhost; el master por http://sensibox no la tiene). Una tarjeta arriba a la derecha
+     * (click: lleva a `href`; se va sola a los 30 s o con la ✕), "(N)" en el título de la pestaña hasta que se la mire, y
+     * un sonido corto. El sonido necesita que el usuario haya tocado algo antes (lo habilita `unlockSound`, que se
+     * llama desde el click del interruptor de avisos).
+     */
+    var toastBox = null, unseen = 0, baseTitle = null, audio = null;
+
+    function unlockSound() {
+        try {
+            audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+            if (audio.state === 'suspended') audio.resume();
+        } catch (e) { audio = null; }
+    }
+
+    function beep() {
+        if (!audio) return;
+        try {
+            var o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+            o.frequency.value = 880;
+            g.gain.setValueAtTime(0.0001, t);
+            g.gain.exponentialRampToValueAtTime(0.15, t + 0.02);
+            g.gain.exponentialRampToValueAtTime(0.0001, t + 0.25);
+            o.connect(g); g.connect(audio.destination);
+            o.start(t); o.stop(t + 0.3);
+        } catch (e) { /* sin sonido */ }
+    }
+
+    function syncTitle() {
+        if (baseTitle === null) baseTitle = document.title.replace(/^\(\d+\) /, '');
+        document.title = (unseen ? '(' + unseen + ') ' : '') + baseTitle;
+    }
+
+    function pageNotify(title, body, href) {
+        if (!toastBox) {
+            toastBox = document.createElement('div');
+            toastBox.className = 'ui-toasts';
+            toastBox.setAttribute('aria-live', 'polite');
+            document.body.appendChild(toastBox);
+        }
+        var t = document.createElement(href ? 'a' : 'div');
+        t.className = 'ui-toast';
+        if (href) t.href = href;
+        t.innerHTML = '<i class="ti ti-bell-ringing" aria-hidden="true"></i><span><b>' + esc(title) + '</b>' +
+                      (body ? '<small>' + esc(body) + '</small>' : '') + '</span>' +
+                      '<button class="icon-btn" aria-label="Cerrar"><i class="ti ti-x"></i></button>';
+        t.querySelector('button').onclick = function (e) { e.preventDefault(); e.stopPropagation(); t.remove(); };
+        toastBox.insertBefore(t, toastBox.firstChild);
+        while (toastBox.children.length > 5) toastBox.lastChild.remove();
+        setTimeout(function () { t.remove(); }, 30000);
+        if (document.hidden || !document.hasFocus()) { unseen++; syncTitle(); }
+        beep();
+    }
+
+    function onSeen() { if (unseen) { unseen = 0; syncTitle(); } }
+    window.addEventListener('focus', onSeen);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) onSeen(); });
+
+    window.EBUi = {menu: menu, closeMenu: closeMenu, modal: modal, copy: copy, patch: patch,
+                   pageNotify: pageNotify, unlockSound: unlockSound};
 })();

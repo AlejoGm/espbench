@@ -680,22 +680,22 @@
                         }
                         currentLock = EB.lockInfo(d);
                         if (currentLock) badges.push(lockBadge(currentLock));
-                        $('health-badges').innerHTML = EB.healthBadges(d.health, d.acked).map(function(x) {
+                        EBUi.patch($('health-badges'), EB.healthBadges(d.health, d.acked).map(function(x) {
                             return '<span class="hbadge ' + x.cls + '" title="' + EB.escapeHtml(x.title) + '">' + EB.escapeHtml(x.text) + '</span>';
-                        }).join('');
+                        }).join(''));
                         renderTestBadge(d);
                     }
                     renderMeta(d);
                     $('device-name').textContent = name;
                     document.title = 'espbench — ' + name;
-                    $('device-badges').innerHTML = badges.join('');
+                    EBUi.patch($('device-badges'), badges.join(''));
                     if (!d) currentLock = null;
                     $('btn-release').classList.toggle('hidden', !currentLock);
                     $('btn-force').classList.toggle('hidden', !currentLock || !apiAuth);
                     syncReserve();
                     return d;
                 })
-                .catch(function() { applyMonitorState(undefined); $('device-badges').innerHTML = makeBadge('tty', tty); });
+                .catch(function() { applyMonitorState(undefined); EBUi.patch($('device-badges'), makeBadge('tty', tty)); });
         }
 
         // Estado de la placa al lado del nombre (el mismo que su card en Placas) y lo que se puede hacer con ella.
@@ -732,7 +732,7 @@
             if (!v) return;
             b.className = 'test-badge t-' + v.cls;
             b.title = v.title + '\n(click: ver cada test)';
-            b.innerHTML = '<i class="ti ti-flask" aria-hidden="true"></i><b>' + EB.escapeHtml(v.text) + '</b>' + EB.testBarHtml(v);
+            EBUi.patch(b, '<i class="ti ti-flask" aria-hidden="true"></i><b>' + EB.escapeHtml(v.text) + '</b>' + EB.testBarHtml(v));
             var sig = [d.test.run_id, d.test.done, d.test.status, (d.test.current || {}).index].join('|');
             if (sig !== testSig) {
                 testSig = sig;
@@ -751,7 +751,7 @@
             $('device-meta').classList.toggle('hidden', !metaDevice);
             if (!metaDevice) return;
             var ok = EB.metaSupported(d, EBMeta.catalogStatus(), benchVersion);
-            $('device-meta').innerHTML = EB.monitorMetaHtml(d, EBMeta.catalog(), ok);
+            EBUi.patch($('device-meta'), EB.monitorMetaHtml(d, EBMeta.catalog(), ok));
         }
 
         function closePop() {
@@ -843,15 +843,15 @@
             if (sideTab === 'tests') return loadTests();
             if (sideTab === 'jobs') {
                 return fetch(api + '/jobs').then(function(r) { archiveSource(r); return r.json(); }).then(renderJobs)
-                    .catch(function(e) { $('side-jobs').innerHTML = '<div class="side-empty">Error al leer el historial</div>'; throw e; });
+                    .catch(function(e) { EBUi.patch($('side-jobs'), '<div class="side-empty">Error al leer el historial</div>'); throw e; });
             }
             return fetch(api + '/sessions').then(function(r) { archiveSource(r); return r.json(); }).then(renderSessions)
-                .catch(function(e) { $('side-sessions').innerHTML = '<div class="side-empty">Error al leer las sesiones</div>'; throw e; });
+                .catch(function(e) { EBUi.patch($('side-sessions'), '<div class="side-empty">Error al leer las sesiones</div>'); throw e; });
         }
 
         function renderJobs(jobs) {
-            if (!jobs.length) { $('side-jobs').innerHTML = '<div class="side-empty">Sin flasheos registrados</div>'; return; }
-            $('side-jobs').innerHTML = jobs.map(function(j) {
+            if (!jobs.length) { EBUi.patch($('side-jobs'), '<div class="side-empty">Sin flasheos registrados</div>'); return; }
+            EBUi.patch($('side-jobs'), jobs.map(function(j) {
                 var cls = j.ok === true ? 'ok' : j.ok === false ? 'fail' : 'unk';
                 var icon = j.ok === true ? '✓' : j.ok === false ? '✗' : '·';
                 var detail = j.ok === false ? (j.error ? j.error.replace(/_/g, ' ') : '') + (j.message ? ': ' + j.message : '')
@@ -867,12 +867,12 @@
                          '</div>' +
                          (j.has_log ? '<button class="tool-btn" data-job="' + EB.escapeHtml(j.job_id) + '">log</button>' : '') +
                        '</div>';
-            }).join('');
+            }).join(''));
         }
 
         function renderSessions(sessions) {
-            if (!sessions.length) { $('side-sessions').innerHTML = '<div class="side-empty">Sin sesiones</div>'; return; }
-            $('side-sessions').innerHTML = sessions.map(function(s) {
+            if (!sessions.length) { EBUi.patch($('side-sessions'), '<div class="side-empty">Sin sesiones</div>'); return; }
+            EBUi.patch($('side-sessions'), sessions.map(function(s) {
                 // El nombre output_<session_id>.log es el INICIO de la sesión (en logs
                 // viejos, output_<ts>.log era la hora de rotación). El fin es el mtime:
                 // la última línea escrita.
@@ -889,7 +889,7 @@
                          (s.current ? '' : '<button class="tool-btn" data-session="' + EB.escapeHtml(s.name) + '">ver</button>') +
                          '<a class="tool-btn" href="' + api + '/sessions/' + encodeURIComponent(s.name) + '?download=1">⤓</a>' +
                        '</div>';
-            }).join('');
+            }).join(''));
         }
 
 
@@ -898,26 +898,26 @@
 
         function loadTests() {
             if (!boardApi) {
-                $('side-tests').innerHTML = '<div class="side-empty">' + (deviceLoaded ? 'La placa todavía no tiene MAC' : 'Cargando…') + '</div>';
+                EBUi.patch($('side-tests'), '<div class="side-empty">' + (deviceLoaded ? 'La placa todavía no tiene MAC' : 'Cargando…') + '</div>');
                 return Promise.resolve();
             }
             return getJson(boardApi + '/test').then(function(res) {
                 if (res.status === 404 && !(res.body && res.body.detail && res.body.detail.error)) {
-                    $('side-tests').innerHTML = '<div class="side-empty">Este bench no registra corridas de tests: actualizalo</div>';
+                    EBUi.patch($('side-tests'), '<div class="side-empty">Este bench no registra corridas de tests: actualizalo</div>');
                     return;
                 }
                 if (!res.ok) throw new Error(EB.errorText(res.body, res.status));
                 testsData = res.body.run;
                 renderTests(testsData);
             }).catch(function(e) {
-                $('side-tests').innerHTML = '<div class="side-empty">Error al leer los tests: ' + EB.escapeHtml(e.message) + '</div>';
+                EBUi.patch($('side-tests'), '<div class="side-empty">Error al leer los tests: ' + EB.escapeHtml(e.message) + '</div>');
                 throw e;
             });
         }
 
         function renderTests(run) {
             if (!run) {
-                $('side-tests').innerHTML = '<div class="side-empty">Sin corridas de tests.<br><code>espbench test ' + EB.escapeHtml(tty) + '</code></div>';
+                EBUi.patch($('side-tests'), '<div class="side-empty">Sin corridas de tests.<br><code>espbench test ' + EB.escapeHtml(tty) + '</code></div>');
                 return;
             }
             var v = EB.testView(run, undefined, true);
@@ -948,7 +948,7 @@
             var pending = Math.max(0, (run.total || 0) - (run.cases || []).length - (run.status === 'running' && run.current ? 1 : 0));
             if (pending && run.status === 'running') rows.push('<div class="tr-case tr-pending"><span class="tr-icon">·</span><div class="tr-main">' +
                                                                 pending + (pending === 1 ? ' test más' : ' tests más') + '</div></div>');
-            $('side-tests').innerHTML = head + rows.join('');
+            EBUi.patch($('side-tests'), head + rows.join(''));
         }
 
         // Click en un caso: su log, del inicio del test (cursor del aviso `case`) en adelante.
@@ -1015,8 +1015,8 @@
 
         function loadEvents() {
             if (!boardApi) {
-                $('side-events').innerHTML = '<div class="side-empty">' +
-                    (deviceLoaded ? 'La placa todavía no tiene MAC: sin eventos' : 'Cargando…') + '</div>';
+                EBUi.patch($('side-events'), '<div class="side-empty">' +
+                    (deviceLoaded ? 'La placa todavía no tiene MAC: sin eventos' : 'Cargando…') + '</div>');
                 return Promise.resolve();
             }
             var api0 = boardApi;
@@ -1041,7 +1041,7 @@
                 })
                 .catch(function(e) {
                     evSig = '';
-                    $('side-events').innerHTML = '<div class="side-empty">Error al leer los eventos: ' + EB.escapeHtml(e.message) + '</div>';
+                    EBUi.patch($('side-events'), '<div class="side-empty">Error al leer los eventos: ' + EB.escapeHtml(e.message) + '</div>');
                     throw e;
                 });
         }
@@ -1076,8 +1076,8 @@
             var more = '';
             if (evData.more && evLimit < EV_MAX) more = '<button class="tool-btn ev-more" id="ev-more">cargar más</button>';
             else if (evData.more) more = '<div class="side-empty">Hay más: <code>espbench events --since</code></div>';
-            $('side-events').innerHTML = (chips ? '<div class="ev-chips">' + chips + '</div>' : '') +
-                (rows.length ? rows.join('') : '<div class="side-empty">Sin eventos' + (active ? ' de ese tipo' : '') + '</div>') + more;
+            EBUi.patch($('side-events'), (chips ? '<div class="ev-chips">' + chips + '</div>' : '') +
+                (rows.length ? rows.join('') : '<div class="side-empty">Sin eventos' + (active ? ' de ese tipo' : '') + '</div>') + more);
         }
 
         $('side-events').addEventListener('click', function(e) {

@@ -45,8 +45,8 @@
         el.classList.toggle('hidden', !list.length);
         if (!list.length) return;
         var a = list[0], k = EB.ALERT_KINDS[a.type];
-        el.innerHTML = '<i class="ti ti-alert-triangle" aria-hidden="true"></i>' + list.length + (list.length === 1 ? ' alerta' : ' alertas') +
-            '<span class="last">' + esc(k[2] + a.who) + ' · ' + esc(EB.relTime(a.ts) || '') + '</span><span class="more">Ver todas</span>';
+        EBUi.patch(el, '<i class="ti ti-alert-triangle" aria-hidden="true"></i>' + list.length + (list.length === 1 ? ' alerta' : ' alertas') +
+            '<span class="last">' + esc(k[2] + a.who) + ' · ' + esc(EB.relTime(a.ts) || '') + '</span><span class="more">Ver todas</span>');
     });
 
     function tickClock() {

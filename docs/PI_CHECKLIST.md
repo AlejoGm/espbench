@@ -172,3 +172,10 @@ disco lleno de verdad.
 - [ ] Cola: con un usuario de rol `scheduler` y `$ESP_BASE/master-scheduler.key` en la sensibox, `espbench pick
       --where chip=<algo ocupado> --wait 10m` espera; al liberar la placa (otro `release`), en un poll del master
       queda `hold` a tu nombre y el CLI la reserva. Un hold que nadie reclama vence a los 5 min.
+
+## P8 — HTTPS del master y avisos
+
+- [ ] Con los certificados HTTPS prendidos en la tailnet y el 443 en la ACL: `sudo espbench-master https on` → `https://<sensibox MagicDNS>/` abre la app con candado; login, monitor (WebSocket por `wss://`), reservar y editar una nota funcionan (el guard acepta el Origin https).
+- [ ] Por HTTPS: Alertas → avisarme pide permiso y llega una notificación del sistema con un panic provocado.
+- [ ] Por `http://sensibox:8090`: el interruptor prende igual y el panic llega como tarjeta en la página, con sonido y "(1)" en el título.
+- [ ] `sudo espbench-master https off` lo saca.
