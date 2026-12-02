@@ -70,6 +70,11 @@ Sin dependencias: se puede hacer ya, sin tocar el modelo de usuarios. Casi todo 
 - **Último flash** junto al firmware: `1.0.0 · alejo · hace 2 h ✓` (de `last_flash_ts/user/ok`, que
   `/api/devices` ya trae). Contesta "¿la puedo pisar?" sin abrir el monitor.
 - "Reinicios N" y "Panics N" **solo si son > 0**; libera la línea para el flash.
+- **Muñequito por usuario** (pedido de Alejo, 2026-12-02): un ícono y un color fijos que salen del nombre del dueño,
+  para reconocer de un vistazo de quién es cada placa. Va en el lock de la card, el último flash, el badge de la
+  reserva del monitor y el panel de reservas del master. Un agente (`alejo/ota`, o `alejo-ota` con la convención de
+  hoy) lleva el muñequito de su dueño con un robot encima. En F1, `users.json` puede fijar `avatar` (ícono y color)
+  por usuario para evitar choques.
 - **Copiar** pasa a menú: nombre de la placa (`<dev>@<bench>`), `espbench flash <dev>@<bench> --verify`, y la config
   de `deploy.py` (hoy es lo único que copia, con `token` vacío).
 
@@ -167,7 +172,7 @@ Cada bench valida solo (no le pregunta al master): si el master se cae, los benc
   "updated": "2026-12-01T10:00:00-03:00",
   "updated_by": "alejo",
   "users": {
-    "alejo": {"key_sha256": "9f2c…", "role": "admin", "name": "Alejo", "disabled": false},
+    "alejo": {"key_sha256": "9f2c…", "role": "admin", "name": "Alejo", "avatar": {"icon": "cat", "color": 2}, "disabled": false},
     "facu":  {"key_sha256": "41ab…", "role": "user",  "name": "Facu"},
     "benchmaster": {"key_sha256": "c3d0…", "role": "archiver", "name": "bench-master (sensibox)"}
   }
