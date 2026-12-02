@@ -96,6 +96,8 @@ FEATURES = (
     "logcat",        # /api/log-categories
     "reserve",       # /api/device/{tty}/reserve y release
     "users",         # usuarios (F1): Bearer usuario:clave, /api/whoami, /api/users, /api/ws-ticket
+    "sessions",      # sesiones de agente (F2): X-Espbench-Session, /api/sessions, lock_kind/lock_session, handoff_note
+    "hold",          # lock de espera de la cola (D11): /api/device/{tty}/hold
 )
 
 
