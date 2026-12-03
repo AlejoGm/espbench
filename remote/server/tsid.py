@@ -18,6 +18,7 @@ La tailnet ya sabe quién es cada uno: no hace falta que las personas manejen cl
 inyectan (sin Tailscale real).
 """
 import dataclasses
+import email.header
 import http.client
 import ipaddress
 import json
@@ -192,14 +193,30 @@ class TailscaleIdentity:
         if not self.enabled or not peer:
             return None
         if self.from_self(peer):
-            login = (headers.get("tailscale-user-login") or "").strip() if headers else ""
+            login = (header_text(headers.get("tailscale-user-login")) or "") if headers else ""
             if login and "@" in login:
-                name = (headers.get("tailscale-user-name") or "").strip() or None
+                name = header_text(headers.get("tailscale-user-name"))
                 return Person(login.lower(), name, None, "serve")
             return None
         if in_tailnet(peer):
             return self.whois(peer)
         return None
+
+
+def header_text(value: Optional[str]) -> Optional[str]:
+    """Un header de `tailscale serve` con acentos llega como encoded-word de RFC 2047
+    (`=?utf-8?q?Alejo_Garc=C3=ADa?=`): decodificado. Texto común queda igual; uno roto, tal cual."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    if "=?" not in value:
+        return value
+    try:
+        parts = email.header.decode_header(value)
+        out = "".join(p.decode(enc or "utf-8", errors="replace") if isinstance(p, bytes) else p for p, enc in parts)
+        return out.strip() or None
+    except (ValueError, LookupError):
+        return value
 
 
 DISABLED = TailscaleIdentity(enabled=False)

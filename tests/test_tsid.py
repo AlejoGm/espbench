@@ -240,3 +240,14 @@ def test_users_format_with_tailscale():
     assert common.suggest_user_name("9@x.com") is None
     doc, key = common.users_change(doc, "reset", "alejo")
     assert key and doc["users"]["alejo"]["key_sha256"] == common.hash_user_key(key)
+
+
+def test_serve_header_name_with_accents_is_decoded(ts):
+    """`tailscale serve` manda el nombre con acentos como encoded-word de RFC 2047: la UI mostraba
+    "=?utf-8?q?Alejo_Garc=C3=ADa?=" en vez de "Alejo García"."""
+    h = {"tailscale-user-login": "Aleedrc@gmail.com", "tailscale-user-name": "=?utf-8?q?Alejo_Garc=C3=ADa?="}
+    p = ts.ident.identify("127.0.0.1", h)
+    assert p.login == "aleedrc@gmail.com" and p.name == "Alejo García"
+    assert tsid.header_text("Facu") == "Facu"
+    assert tsid.header_text("=?utf-8?b?SmVzw7pz?=") == "Jesús"
+    assert tsid.header_text("=?bad") == "=?bad" and tsid.header_text("") is None
