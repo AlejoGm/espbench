@@ -99,6 +99,7 @@ FEATURES = (
     "sessions",      # sesiones de agente (F2): X-Espbench-Session, /api/sessions, lock_kind/lock_session, handoff_note
     "hold",          # lock de espera de la cola (D11): /api/device/{tty}/hold
     "tailscale",     # identidad por Tailscale y On-Behalf del master (D15): el master puede escribirle por una persona
+    "master-adopt",  # PUT /api/users: adopta el users.json de bench-master (tag:benchmaster) sin import a mano
 )
 
 
@@ -188,7 +189,9 @@ async def put_users(body: dict = Body(...), authorization: Optional[str] = Heade
     """Reemplaza users.json entero (`espbench users push`). Rol admin del archivo que ya hay (o el api_token). Solo
     si `version` es mayor que la del bench (409 stale_version si no: un push viejo no pisa uno nuevo).
     Bootstrap, sin users.json: con el api_token si el bench lo tiene; si no, el Bearer tiene que ser un admin (o el
-    usuario `master` de bench-master, D15) del archivo que llega."""
+    usuario `master` de bench-master, D15) del archivo que llega.
+    Adopción (auth.adopt_by_master): un users.json sin usuario de rol `master` acepta el del master si el pedido viene
+    de un equipo con `tag:benchmaster` y el Bearer es el `master` del archivo que llega (sin import a mano)."""
     try:
         cur = users.load()
     except users.UsersConfigError:
@@ -197,7 +200,14 @@ async def put_users(body: dict = Body(...), authorization: Optional[str] = Heade
         new = common.validate_users_doc(body)
     except common.UsersError as e:
         _fail(400, "bad_request", str(e))
-    if cur is not None:
+    adopted = auth.adopt_by_master(cur, new, authorization if isinstance(authorization, str) else None,
+                                   auth._peer(request))
+    if adopted is not None:
+        ident = adopted
+        node = auth.tailscale.node(auth._peer(request))
+        taglog.info(TAG, f"users.json: adopción por bench-master ({adopted.user} desde {node.name if node else '?'}, "
+                         f"{auth.master_tag()}): v{cur['version'] if cur else '-'} → v{new['version']}")
+    elif cur is not None:
         ident = _who(authorization, request, "users")
     else:
         ident = _identify_http(authorization, request)
