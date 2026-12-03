@@ -741,3 +741,28 @@ sensipi04 y sensipi05 quedaron con claves que nadie tiene, y el dueño no quiere
   Tailscale, el CLI no necesita clave: con `ESPBENCH_USER` (o `user` en el perfil) y sin clave ni `lock_token`,
   manda el agente y la sesión y el bench sabe quién es.
 
+---
+
+## 11. Perfil de usuario y preferencias (2026-12-03)
+
+Pedido de Alejo: "mejorar el perfil usuario y que se puedan modificar los avatares y config del perfil". Implementado
+en `master/profile.py` y `master/dashboard/perfil.html` (0.63.0).
+
+- **Página `/perfil`** en el master (desde el chip de usuario del pie del menú → "Mi perfil", o Ajustes): avatar (grilla
+  de íconos y 8 colores, vista previa grande y la de un agente suyo con el robot, "Volver al automático"), nombre para
+  mostrar, la cuenta en solo lectura (usuario, rol, logins de Tailscale, cómo entró), mis placas y mis agentes con
+  sesión, **Generar clave** self-service para el CLI o agentes fuera de Tailscale (se muestra una vez con las
+  instrucciones de `espbench login` y Mac / Windows / Linux) y las preferencias.
+- **Avatar y nombre** van a users.json (`name`, `avatar: {icon, color}`): version+1 y se reparten a los benches como
+  cualquier cambio (§10.4). El ícono se valida contra una lista (los 22 del automático —que no cambian: el hash de
+  todos depende del orden— y 28 más de Tabler 3.19; nunca el robot, que marca a un agente) y el color es 0–7.
+  `EB.userAvatar` usa el de users.json antes que el hash, en el master y en el dashboard de respaldo de cada Pi.
+- **Preferencias** (tema, vista de Placas, rango, agrupar, avisos y cuáles: panics, boot loops, tests que fallan, sin
+  log, benches caídos, solo mis placas): siguen al usuario entre equipos. **No** van a users.json (no le importan a
+  los benches): `user_prefs.json` al lado del users.json del master, por usuario. En el navegador, localStorage queda
+  como cache y, sin usuario, como única fuente (como antes). La primera vez que un usuario abre el master, sube lo
+  que tenía ese navegador; después manda el master.
+- **API** (master): `GET/PATCH /api/me` (el propio usuario: name, avatar, prefs), `POST /api/me/reset-key`, y para un
+  admin `PATCH /api/users/{n}/profile` (name y avatar de otro, con el mismo editor en Ajustes → Usuarios). Los
+  usuarios de sistema (master, archiver, scheduler) no tienen perfil.
+

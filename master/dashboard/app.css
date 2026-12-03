@@ -109,3 +109,28 @@ body.tv .tv-link { display: none; }
 .uadm-row .tx { flex: 1; min-width: 180px; display: flex; flex-direction: column; }
 .uadm-row .tx span { color: var(--ink2); font-size: 12.5px; }
 .uadm-row select { height: 30px; border-radius: 999px; border: 1px solid var(--line2); background: var(--row); color: var(--ink); padding: 0 8px; }
+
+/* Perfil (/perfil y el editor de Ajustes → Usuarios, EBApp.profileEditor) */
+.prof-ed { display: flex; flex-direction: column; gap: 14px; }
+.prof-prev { display: flex; align-items: center; gap: 18px; }
+.prof-big .uav { width: 72px; height: 72px; font-size: 40px; }
+.prof-big.agent .uav { width: 44px; height: 44px; font-size: 24px; }
+.prof-big .uav .uav-bot { font-size: 18px; right: -8px; bottom: -6px; padding: 2px; }
+.prof-cap { display: flex; flex-direction: column; min-width: 0; }
+.prof-cap b { font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prof-cap span { color: var(--ink2); font-size: 12.5px; }
+.prof-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--ink2); font-weight: 600; }
+.prof-field input { height: 38px; border-radius: var(--r-sm); border: 1px solid var(--line2); background: var(--card); color: var(--ink); padding: 0 12px; font: inherit; font-weight: 500; }
+.prof-label { font-size: 13px; color: var(--ink2); font-weight: 600; margin-bottom: -6px; }
+.av-icons, .av-colors { display: flex; flex-wrap: wrap; gap: 6px; }
+.av-colors { margin-top: 10px; }
+.av-pick.uav { width: 38px; height: 38px; font-size: 20px; border: 2px solid transparent; cursor: pointer; }
+.av-pick.uav:hover { border-color: var(--line2); }
+.av-pick.uav.on { border-color: var(--ink); }
+.prof-msg { color: var(--ink2); font-size: 13px; align-self: center; }
+.notify-types { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 4px 0 4px 34px; font-size: 13px; }
+.ui-modal .prof-ed { min-width: min(560px, 80vw); }
+.prof-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+.prof-key { display: flex; flex-direction: column; gap: 6px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 13px; }
+.prof-key > span { color: var(--ink2); }
+@media (max-width: 1100px) { .prof-grid { grid-template-columns: 1fr; } }

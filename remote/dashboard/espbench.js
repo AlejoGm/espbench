@@ -1754,6 +1754,11 @@
                         'planet', 'flame', 'cactus', 'mushroom', 'feather', 'snowflake', 'anchor', 'crown', 'cherry',
                         'pizza', 'coffee'];
     var AVATAR_COLORS = 8;
+    // Los que se pueden elegir en el perfil (bench-master /perfil): los del automático y algunos más de Tabler 3.19.
+    // Copia en master/profile.py AVATAR_CHOICES (el master valida contra esa; tests/test_master_profile.py compara).
+    var AVATAR_CHOICES = AVATAR_ICONS.concat(['paw', 'bone', 'horse', 'carrot', 'apple', 'lemon', 'ice-cream', 'leaf',
+        'plant', 'sun', 'moon', 'star', 'heart', 'rainbow', 'mountain', 'music', 'bike', 'plane', 'sailboat', 'ufo',
+        'atom', 'diamond', 'umbrella', 'campfire', 'snowman', 'chess-knight', 'puzzle', 'dice']);
 
     function fnv1a(s) {
         var h = 0x811c9dc5;
@@ -1766,14 +1771,17 @@
     var knownUsers = null;
     function setKnownUsers(users) { knownUsers = users && typeof users === 'object' ? users : null; }
 
-    function userAvatar(name) {
+    // override (el editor del perfil, antes de guardar): {icon, color} en vez del de users.json; null = el automático
+    // (el del hash, aunque users.json fije otro); sin override, el de users.json si hay.
+    function userAvatar(name, override) {
         var s = String(name || '').trim();
         if (!s) return null;
         var i = s.indexOf('/');
         if (i < 0 && !knownUsers) i = s.indexOf('-');
         var owner = (i > 0 ? s.slice(0, i) : s).toLowerCase(), agent = i > 0 ? s.slice(i + 1) : '';
         var h = fnv1a(owner);
-        var fixed = (knownUsers && knownUsers[owner] && knownUsers[owner].avatar) || {};
+        var fixed = override === null ? {} : override && typeof override === 'object' ? override
+                  : (knownUsers && knownUsers[owner] && knownUsers[owner].avatar) || {};
         var icon = typeof fixed.icon === 'string' && /^[a-z0-9-]+$/.test(fixed.icon) ? fixed.icon
                  : AVATAR_ICONS[h % AVATAR_ICONS.length];
         var color = fixed.color >= 0 && fixed.color < AVATAR_COLORS ? fixed.color
@@ -1782,12 +1790,99 @@
                 title: agent ? 'Agente ' + agent + ' de ' + owner : owner};
     }
 
-    function avatarHtml(name) {
-        var a = userAvatar(name);
+    function avatarHtml(name, override) {
+        var a = userAvatar(name, override);
         if (!a) return '';
         return '<span class="uav uav-c' + a.color + (a.agent ? ' agent' : '') + '" title="' + escapeHtml(a.title) + '">' +
                '<i class="ti ti-' + a.icon + '" aria-hidden="true"></i>' +
                (a.agent ? '<i class="ti ti-robot uav-bot" aria-hidden="true"></i>' : '') + '</span>';
+    }
+
+    // El nombre para mostrar de un usuario (users.json `name`), o null.
+    function userDisplayName(user) {
+        var owner = String(user || '').split('/')[0].toLowerCase();
+        var u = knownUsers && knownUsers[owner];
+        return u && typeof u.name === 'string' && u.name ? u.name : null;
+    }
+
+    /*
+     * Grilla para elegir el avatar (perfil del master y Ajustes → Usuarios para un admin): los íconos de
+     * AVATAR_CHOICES en el color elegido (botones data-icon) y los 8 colores con el ícono elegido (data-color). sel:
+     * {icon, color} (el elegido, o el automático para marcarlo).
+     */
+    function avatarPickerHtml(sel) {
+        sel = sel || {};
+        return '<div class="av-icons" role="listbox" aria-label="Ícono">' + AVATAR_CHOICES.map(function (ic) {
+            var on = ic === sel.icon;
+            return '<button type="button" class="av-pick uav uav-c' + (sel.color >= 0 ? sel.color : 0) + (on ? ' on' : '') + '" data-icon="' + ic +
+                   '" role="option" aria-selected="' + on + '" title="' + ic + '"><i class="ti ti-' + ic + '" aria-hidden="true"></i></button>';
+        }).join('') + '</div><div class="av-colors" role="listbox" aria-label="Color">' + [0, 1, 2, 3, 4, 5, 6, 7].map(function (c) {
+            var on = c === sel.color;
+            return '<button type="button" class="av-pick uav uav-c' + c + (on ? ' on' : '') + '" data-color="' + c + '" role="option" aria-selected="' + on +
+                   '" title="Color ' + (c + 1) + '"><i class="ti ti-' + escapeHtml(sel.icon || 'circle') + '" aria-hidden="true"></i></button>';
+        }).join('') + '</div>';
+    }
+
+    // ── Preferencias del usuario (bench-master /perfil): lo siguen entre equipos ──
+    // Se guardan en el master por usuario (GET/PATCH /api/me prefs; master/profile.py valida lo mismo) y en
+    // localStorage como cache (y como única fuente sin usuario). theme '' = el del sistema.
+    var PREF_DEFAULTS = {theme: '', view: 'cards', range: 24, group: '',
+                         notify: {on: false, panic: true, boot_loop: true, tests: true, silent: true, down: true, mine: false}};
+    var PREF_ALLOWED = {theme: ['', 'light', 'dark'], view: ['cards', 'table', 'heat'], range: [24, 168],
+                        group: ['', 'bench', 'location', 'estado', 'uso', 'chip', 'conectividad']};
+    var NOTIFY_PREFS = [['panic', 'Panics'], ['boot_loop', 'Boot loops'], ['tests', 'Tests que fallan'], ['silent', 'Placas sin log'],
+                        ['down', 'Benches caídos'], ['mine', 'Solo mis placas']];
+
+    // `patch` sobre `base` (los defaults si no hay); lo que no vale se ignora (localStorage viejo, otra versión).
+    function prefsMerge(base, patch) {
+        var out = JSON.parse(JSON.stringify(base || PREF_DEFAULTS));
+        out.notify = Object.assign({}, PREF_DEFAULTS.notify, out.notify || {});
+        Object.keys(patch || {}).forEach(function (k) {
+            var v = patch[k];
+            if (PREF_ALLOWED[k]) { if (PREF_ALLOWED[k].indexOf(v) >= 0) out[k] = v; }
+            else if (k === 'notify' && v && typeof v === 'object') {
+                Object.keys(v).forEach(function (nk) {
+                    if ((nk === 'on' || NOTIFY_PREFS.some(function (x) { return x[0] === nk; })) && typeof v[nk] === 'boolean') out.notify[nk] = v[nk];
+                });
+            }
+        });
+        return out;
+    }
+
+    // Lo que hay en localStorage (las claves de siempre) como prefs parciales. get(clave) → texto ('' si no hay).
+    function prefsFromLocal(get) {
+        var p = {}, n = get('eb.notifyTypes');
+        if (get('eb.theme')) p.theme = get('eb.theme');
+        if (get('eb.view')) p.view = get('eb.view');
+        if (get('eb.range')) p.range = +get('eb.range');
+        if (get('eb.group.master')) p.group = get('eb.group.master');
+        p.notify = {on: get('eb.notify') === '1'};
+        try { if (n) Object.assign(p.notify, JSON.parse(n)); } catch (e) { /* roto: los defaults */ }
+        return p;
+    }
+
+    // Las prefs como [clave, valor] de localStorage ('' = borrarla).
+    function prefsLocalPairs(p) {
+        var types = {};
+        NOTIFY_PREFS.forEach(function (x) { types[x[0]] = p.notify[x[0]]; });
+        return [['eb.theme', p.theme], ['eb.view', p.view === 'cards' ? '' : p.view], ['eb.range', String(p.range)],
+                ['eb.group.master', p.group], ['eb.notify', p.notify.on ? '1' : '0'], ['eb.notifyTypes', JSON.stringify(types)]];
+    }
+
+    /*
+     * ¿Avisar esta alerta (EB.masterAlerts) con estas prefs? Por tipo (flash nunca: es normal); "solo mis placas":
+     * las de placas con lock mío o de mis agentes (devices: las de /api/devices; me: el usuario). Un bench caído no es
+     * de nadie: lo decide su propio interruptor.
+     */
+    var ALERT_PREF = {panic: 'panic', boot_loop: 'boot_loop', tests: 'tests', silent: 'silent', down: 'down'};
+    function alertWanted(a, notify, me, devices) {
+        notify = Object.assign({}, PREF_DEFAULTS.notify, notify || {});
+        var k = ALERT_PREF[a && a.type];
+        if (!k || !notify[k]) return false;
+        if (!notify.mine || a.type === 'down') return true;
+        var d = (devices || []).filter(function (x) { return x.bench === a.bench && x.tty_name === a.tty; })[0];
+        var holder = d && d.lock_user;
+        return !!(me && holder && ['self', 'owner', 'agent'].indexOf(principalRelation(me, holder)) >= 0);
     }
 
     // Último flash para la card: "✓ hace 2 h · alejo" (contesta "¿la puedo pisar?" sin abrir el monitor).
@@ -2701,7 +2796,9 @@
         sessionView: sessionView, handoffDefault: handoffDefault, expiringMine: expiringMine,
         accessView: accessView, accessPanelHtml: accessPanelHtml, keySaveInstructions: keySaveInstructions,
         usersAdminRows: usersAdminRows,
-        setKnownUsers: setKnownUsers, authHeader: authHeader, authMode: authMode, parseStoredAuth: parseStoredAuth,
+        setKnownUsers: setKnownUsers, AVATAR_CHOICES: AVATAR_CHOICES, AVATAR_ICONS: AVATAR_ICONS, avatarPickerHtml: avatarPickerHtml,
+        userDisplayName: userDisplayName, PREF_DEFAULTS: PREF_DEFAULTS, NOTIFY_PREFS: NOTIFY_PREFS, prefsMerge: prefsMerge,
+        prefsFromLocal: prefsFromLocal, prefsLocalPairs: prefsLocalPairs, alertWanted: alertWanted, authHeader: authHeader, authMode: authMode, parseStoredAuth: parseStoredAuth,
         cardProps: cardProps, propIcon: propIcon, benchTagHtml: benchTagHtml,
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,

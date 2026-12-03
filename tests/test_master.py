@@ -530,7 +530,7 @@ def test_app_pages_respond_and_their_assets_exist():
     from urllib.parse import urljoin
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=fake_bench_app()))
     pages = ["/", "/benches", "/benches/", "/benches/pi1", "/benches/pi1/", "/benches/pi1/esp-slot1", "/reservas",
-             "/alertas", "/ajustes", "/benches/nadie", "/benches/lab%20ba/ttyUSB0"]
+             "/alertas", "/ajustes", "/perfil", "/benches/nadie", "/benches/lab%20ba/ttyUSB0"]
 
     async def go():
         async with master_client(_cache(bench("pi1", DEV_A)), http=http) as c:
@@ -550,6 +550,7 @@ def test_app_pages_respond_and_their_assets_exist():
     assert out["/benches/pi1"][1] == "/bench/pi1/" and out["/benches/lab%20ba/ttyUSB0"][1] == "/bench/lab%20ba/"
     assert out["/reservas"][1] is None and "EB.reservationsByUser" in out["/reservas"][0].text
     assert "EBApp.alerts" in out["/alertas"][0].text and "Usuarios" in out["/ajustes"][0].text
+    assert "EBApp.profileEditor" in out["/perfil"][0].text
 
 
 def test_app_pages_keep_the_guard():

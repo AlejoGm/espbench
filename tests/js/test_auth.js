@@ -166,3 +166,16 @@ test('D15: sin login, la persona que reconoce el master por Tailscale es el usua
     b2.setIdentity({principal: 'alejo', via: 'tailscale'});
     assert.equal(b2.user(), 'facu');
 });
+
+test('setLogin: la clave nueva del mismo usuario (el perfil) reemplaza la guardada; otro usuario o sin login, nada', async () => {
+    const store = storage({'eb.auth': JSON.stringify({user: 'alejo', key: 'vieja'})});
+    const {a} = auth(bench({users: {mode: 'optional', version: 1}}), store, []);
+    assert.equal(a.setLogin('facu', 'k'), false);
+    assert.equal(a.setLogin('alejo', ''), false);
+    assert.equal(a.setLogin('alejo', 'k3y'), true);
+    assert.deepEqual(JSON.parse(store.getItem('eb.auth')), {user: 'alejo', key: 'k3y'});
+    assert.equal(a.header(), 'Bearer alejo:k3y');
+    const empty = storage();
+    assert.equal(auth(bench({users: {mode: 'optional', version: 1}}), empty, []).a.setLogin('alejo', 'k'), false);   // por Tailscale
+    assert.equal(empty.getItem('eb.auth'), null);
+});

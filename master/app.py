@@ -10,9 +10,10 @@ pollea los benches que encuentra client/benches.py (Tailscale + config) y arma
 - POST /api/rescan          buscar benches ya, sin esperar al próximo poll
 - /bench/<nombre>/...       proxy HTTP + WebSocket a la API de ese bench (api/, ws/);
                             los .js/.css de la UI los sirve el master (D13)
-- /, /benches, /benches/<n>, /benches/<n>/<tty>, /reservas, /alertas, /ajustes
+- /, /benches, /benches/<n>, /benches/<n>/<tty>, /reservas, /alertas, /ajustes, /perfil
                             la app (D14): una sola UI para todos los benches, con
                             menú lateral; el monitor de una placa abre adentro
+- GET/PATCH /api/me, POST /api/me/reset-key   el perfil del propio usuario (profile.py)
 - GET/PUT /api/users, GET /api/whoami   usuarios (docs/specs/bench-v3.md §7.4): el master
                             recibe el mismo users.json que los benches y, si algún bench
                             está en mode required (o el suyo lo está), pide login también
@@ -52,6 +53,7 @@ from client import benches  # noqa: E402
 from client.benches import Bench  # noqa: E402
 from master import archive  # noqa: E402
 from master import people as mpeople  # noqa: E402
+from master import profile as mprofile  # noqa: E402
 sys.path.insert(0, str(REPO_DIR / "remote"))
 from server import tsid  # noqa: E402
 
@@ -332,7 +334,7 @@ class BenchCache:
 # Por /bench/<n>/ solo pasan al bench los datos (api/, ws/) y lo que no esté en esta lista.
 _UI_FILE = re.compile(r"[A-Za-z0-9_-]+\.(js|css)")
 _UI_PAGES = ("", "index.html", "device.html")       # → a su página en la app (D14)
-_APP_PAGES = {"reservas": "reservas.html", "alertas": "alertas.html", "ajustes": "ajustes.html"}
+_APP_PAGES = {"reservas": "reservas.html", "alertas": "alertas.html", "ajustes": "ajustes.html", "perfil": "perfil.html"}
 
 
 def _bench_base(name: str) -> str:
@@ -586,6 +588,8 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
     async def users_mode(request: Request):
         body = await _json(request)
         return await _user_change(request, "mode", str(body.get("mode") or ""))
+
+    mprofile.install(app, people, master_who, users)     # /api/me y el perfil de otro para un admin (profile.py)
 
     async def _json(request) -> dict:
         try:

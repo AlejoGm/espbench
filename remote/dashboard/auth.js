@@ -114,8 +114,18 @@
             if (env.onChange) env.onChange();
         }
 
+        // Una clave nueva del mismo usuario (el perfil del master la genera): si entré con clave, sigo adentro con
+        // la nueva (la vieja ya no vale). Por Tailscale (sin login guardado) no cambia nada.
+        function setLogin(user, key) {
+            var a = login();
+            if (!a || a.user !== user || !key) return false;
+            write(AUTH_KEY, JSON.stringify({user: user, key: key}));
+            if (env.onChange) env.onChange();
+            return true;
+        }
+
         return {fetch: authFetch, passiveFetch: passiveFetch, token: token, header: header, user: user, login: login,
-                setIdentity: setIdentity, identity: identity,
+                setIdentity: setIdentity, identity: identity, setLogin: setLogin,
                 mode: mode, wsUrl: wsUrl, ask: ask, logout: logout, withAuth: withAuth};
     }
 
@@ -249,6 +259,8 @@
                 if (ts && ts.tailscale) el.title += ' · por Tailscale (' + ts.tailscale.login + ')';
                 el.onclick = function () {
                     var items = [{id: 'role', icon: 'user', label: (w && w.role ? 'Rol: ' + w.role : 'Rol: —')}];
+                    // En la app de bench-master: su página de perfil (avatar, nombre, clave, preferencias)
+                    if (document.querySelector('.app-nav')) items.unshift({id: 'profile', icon: 'user-circle', label: 'Mi perfil'});
                     if (ts) {
                         items.push({id: 'ts', icon: 'shield-check', label: 'Por Tailscale' + (ts.tailscale ? ': ' + ts.tailscale.login : '')});
                         items.push({id: 'login', icon: 'key', label: 'Entrar con clave…'});
@@ -256,6 +268,7 @@
                         items.push({id: 'logout', icon: 'logout', label: 'Salir'});
                     }
                     var pick = function (id) {
+                        if (id === 'profile') location.href = '/perfil';
                         if (id === 'logout') auth.logout();
                         if (id === 'login') auth.ask();
                     };

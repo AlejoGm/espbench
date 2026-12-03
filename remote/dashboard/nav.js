@@ -4,7 +4,7 @@
  * Rutas de la app (el master en la raíz del host):
  *   /                    Placas (todas)          /benches             lista de benches
  *   /benches/<n>         un bench (?tab=)        /benches/<n>/<tty>   el monitor de una placa
- *   /reservas  /alertas  /ajustes
+ *   /reservas  /alertas  /ajustes  /perfil (se llega por el chip de usuario del pie del menú)
  *
  * Lo sin DOM (route, hrefs, migas, el HTML del menú) se testea con node (tests/js/test_nav.js). mount()
  * pone el menú en la página. En la Pi (dashboard de respaldo, sin master) route() da null: device.html
@@ -47,6 +47,7 @@
         if (p === '/' || p === '/index.html') return {page: 'placas', item: 'placas', bench: null, tty: null};
         var m = /^\/(reservas|alertas|ajustes)\/?$/.exec(p);
         if (m) return {page: m[1], item: m[1], bench: null, tty: null};
+        if (/^\/perfil\/?$/.test(p)) return {page: 'perfil', item: 'perfil', bench: null, tty: null};
         if (/^\/benches\/?$/.test(p)) return {page: 'benches', item: 'benches', bench: null, tty: null};
         m = /^\/benches\/([^/]+)\/?$/.exec(p);
         if (m) return {page: 'bench', item: 'benches', bench: dec(m[1]), tty: null};
@@ -87,6 +88,7 @@
             return [{label: 'Benches', href: '/benches'}, {label: r.bench, href: benchHref(r.bench, 'placas')},
                     {label: label || r.tty, href: null}];
         }
+        if (r.page === 'perfil') return [{label: 'Perfil', href: null}];
         var it = ITEMS.filter(function (i) { return i.id === r.item; })[0];
         return it ? [{label: it.label, href: null}] : [];
     }
