@@ -219,3 +219,23 @@ test('whoami: una clave guardada que ya no vale y Tailscale que sí me reconoce 
     assert.equal((await a.whoami()).role, 'admin');
     assert.deepEqual(calls, ['Bearer alejo:k3y']);
 });
+
+
+test('lecturas de fondo: con identidad por Tailscale, o de un bench por el proxy, un 401 no abre la barra', async () => {
+    // Europa (users.json viejo, no conoce al master) le contesta 401 a api/sessions y api/users cada 30 s: la barra
+    // "Entrá con tu usuario del bench" aparecía todo el tiempo aunque el master ya sabía quién era.
+    const b = bench({users: {mode: 'optional', version: 1}});
+    const asked = [];
+    const a = makeAuth({EB, base: '/', fetch: b.fetch, storage: storage(), version: b.version,
+                        ask: (k) => { asked.push(k); return Promise.resolve(null); },
+                        isBenchUrl: (u) => String(u).startsWith('/bench/')});
+    a.setIdentity({principal: 'alejo', user: 'alejo', via: 'tailscale'});
+    await a.passiveFetch('api/sessions');
+    a.setIdentity(null);
+    await a.passiveFetch('/bench/Europa/api/users');
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(asked, []);
+    await a.passiveFetch('api/devices');                  // nadie me reconoce y es de la página: ahí sí
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(asked, ['login']);
+});
