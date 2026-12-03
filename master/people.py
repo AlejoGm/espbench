@@ -10,8 +10,10 @@ acceso y aprobarlo, y el master como dueño de users.json (lo reparte a los benc
   (con rol) o rechaza; al aprobar, el usuario entra al users.json con su login de Tailscale y sin clave.
 - **Dueño de users.json** (§7.3): la copia del master es la canónica. Cada cambio sube `version` y se reparte a
   todos los benches online (`PUT /api/users` con la credencial de rol `master`); cada 10 min `reconcile` empuja a los
-  que tengan una versión menor. Un bench con un users.json que no conoce al usuario `master` no acepta el primer
-  push: el paso único es importar el users.json del master en esa Pi (`espbench-admin users import`).
+  que tengan una versión menor. Un bench con un users.json que no conoce al usuario `master` (los v12 de antes de
+  D15) lo adopta solo: el push llega desde el equipo del master, que tiene `tag:benchmaster` (auth.adopt_by_master
+  del bench). Sin el tag, o un bench anterior a 0.64.0, el paso único es importarlo a mano
+  (`espbench-admin users import`).
 - `ensure`: al arrancar, el users.json del master tiene a su propio usuario (`benchmaster`, rol master, con el hash
   de la clave de `--users-key-file`) y, si se pidió (`--admin LOGIN`), un admin por ese login de Tailscale.
 """
@@ -279,7 +281,9 @@ class People:
                     if r.status_code == 404:
                         err, msg = "old_bench", "bench sin usuarios (versión vieja): actualizalo"
                     elif r.status_code in (401, 403):
-                        msg = ("el bench no conoce al usuario master: importale el users.json del master una vez "
+                        msg = ("el bench no conoce al usuario master y no adoptó el users.json del master: "
+                               "el equipo del master necesita tag:benchmaster (docs/security.md) y el bench "
+                               "0.64.0 o posterior; si no, importale el users.json una vez "
                                "(espbench-admin users import)")
                     elif r.status_code == 400:
                         msg = f"el bench no entiende este users.json (anterior a D15: actualizalo): {msg}"

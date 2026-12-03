@@ -195,10 +195,18 @@ Antes de esto, actualizar **todos** los benches a la versión con D15: uno anter
       `/opt/esp/master.key` (600, de `sfypi`) si no estaba; poner `ADMIN=<tu login de Tailscale>` en
       `/opt/esp/bench-master.conf` y `sudo systemctl restart bench-master`. Al arrancar, el master agrega a
       `/opt/esp/meta/master-users.json` el usuario `benchmaster` (rol `master`, con la clave de `master.key`) y a vos
-      como admin sin clave. Después, **una vez por Pi** (antes el master no puede escribirle: el bench todavía no
-      conoce al rol `master`): copiar `/opt/esp/meta/master-users.json` de la sensibox al bench (`scp`) y
+      como admin sin clave.
+- [ ] **Adopción por el tag** (0.64.0, spec §10.4): la sensibox tiene `tag:benchmaster` (`tailscale status --json
+      | jq .Self.Tags`, o en el panel). En un bench con users.json viejo (Europa, v12) actualizado a ≥ 0.64.0, sin
+      tocar nada en la Pi: al siguiente cambio de usuarios en el master, o como mucho en 10 min (`reconcile`), el
+      bench queda con la versión del master (`espbench-admin users list` muestra `benchmaster` (master) y tu login),
+      `journalctl -u dashboard` dice `adopción por bench-master (benchmaster desde sensibox, tag:benchmaster)` y en
+      Ajustes → Usuarios el bench sale sincronizado. `curl -X PUT` del users.json del master desde tu Mac (sin el
+      tag) da 401. Si no adopta: `sudo -u sfypi tailscale whois --json <IP de la sensibox>` tiene que listar
+      `tag:benchmaster` en `Node.Tags`.
+- [ ] **Bootstrap a mano**, solo donde no hay adopción (el bench de la propia sensibox, o sin el tag): copiar
+      `/opt/esp/meta/master-users.json` de la sensibox al bench (`scp`) y
       `sudo espbench-admin users import /tmp/master-users.json`.
-      `espbench-admin users list` muestra `benchmaster` (master) y tu login.
 - [ ] **Headers de `tailscale serve`** (con `espbench-master https on`): `https://<sensibox MagicDNS>/` sin login
       guardado te muestra como tu usuario (chip "por Tailscale"), sin pedir clave. `curl -H 'Tailscale-User-Login:
       otro@x.com' http://<sensibox>:8090/api/whoami` desde la Mac **no** te convierte en `otro`: sale tu login por
