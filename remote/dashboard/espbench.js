@@ -2609,6 +2609,69 @@
         return f.indexOf(feature) >= 0;
     }
 
+    // "0.61.1" ≥ "0.62.0"? Una versión que no es semver ("dev", una rama) cuenta como nueva.
+    function versionAtLeast(v, min) {
+        var a = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v || '')), b = /^(\d+)\.(\d+)\.(\d+)/.exec(min);
+        if (!a) return true;
+        for (var i = 1; i <= 3; i++) if (+a[i] !== +b[i]) return +a[i] > +b[i];
+        return true;
+    }
+
+    /*
+     * ¿Un bench con usuarios anterior a la identidad por Tailscale (D15, 0.62.0)? No le acepta al master escribir por
+     * una persona (On-Behalf) ni el users.json del master: ninguna clave del navegador sirve (la suya es otra lista).
+     * Con `tailscale` en features, o 0.62 en adelante (D15 entró sin el feature), no. Sin usuarios (solo el token de la
+     * API), tampoco: ahí la barra del token sigue sirviendo.
+     */
+    function preIdentityBench(version) {
+        if (!version || !version.users) return false;
+        if (hasFeature(version, 'tailscale')) return false;
+        return !versionAtLeast(version.version, '0.62.0');
+    }
+
+    var UPGRADE_STEPS_URL = 'https://github.com/AlejoGm/espbench/blob/main/docs/PI_CHECKLIST.md' +
+                            '#p9--identidad-por-tailscale-y-el-master-due%C3%B1o-de-usersjson-spec-bench-v3-d15-10';
+
+    // El aviso en vez de la barra de clave cuando una escritura a un bench así vuelve 401/403 (o null si no es eso).
+    function blockedWriteNotice(version) {
+        if (!preIdentityBench(version)) return null;
+        return {name: version.name || 'Este bench', version: version.version || '?',
+                text: 'Este bench es anterior a la identidad por Tailscale: el master no puede escribirle. Actualizalo una vez ' +
+                      'por ssh (sudo espbench-update --release) e importá el users.json del master.',
+                href: UPGRADE_STEPS_URL};
+    }
+
+    // ── Forzar el update o la limpieza con placas en uso (admin) ──
+
+    /*
+     * ¿Puede forzar? Un admin (rol admin en api/whoami del bench —por el master, la persona—); sin usuarios en el bench,
+     * el que tenga el token (whoami auth: token) o cualquiera si el bench no tiene ni token (todo abierto).
+     */
+    function canForceBench(w, version) {
+        if (w && w.role === 'admin') return true;
+        if (version && version.users) return false;
+        if (w && w.auth === 'token') return true;
+        return !!version && !version.auth;
+    }
+
+    // ¿El 409 es "bench ocupado" y se puede pasar con force? (no "ya hay un update corriendo": ese no se fuerza)
+    function forceableBusy(status, body) {
+        return status === 409 && errorCode(body) === 'busy' && /force/.test(errorText(body, status));
+    }
+
+    // Qué se muestra en el modal: el interruptor "Forzar" (solo un admin y si hay placas en uso o el bench dijo
+    // ocupado), y el cuerpo del POST (con force: true solo si está prendido).
+    function forceView(opts) {
+        opts = opts || {};
+        var busy = opts.busy || [];
+        var offer = !!opts.admin && (busy.length > 0 || !!opts.busyError);
+        return {offer: offer, on: offer && !!opts.checked,
+                body: Object.assign({}, opts.body || {}, offer && opts.checked ? {force: true} : {}),
+                confirm: offer && opts.checked ? 'Se cortan las sesiones de ' + (busy.length ? busy.map(function (x) {
+                    return x.name + ' (' + x.why + ')';
+                }).join(', ') : 'las placas en uso') + '. ¿Forzar igual?' : null};
+    }
+
     // ── bench-master (app, D14): alertas y reservas, sin DOM ───────────────
 
     // Tipo de alerta → [clase, ícono, título]
@@ -2803,6 +2866,8 @@
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,
         monitorNav: monitorNav, navFilterHref: navFilterHref, metaSupported: metaSupported, hasFeature: hasFeature,
+        versionAtLeast: versionAtLeast, preIdentityBench: preIdentityBench, blockedWriteNotice: blockedWriteNotice,
+        UPGRADE_STEPS_URL: UPGRADE_STEPS_URL, canForceBench: canForceBench, forceableBusy: forceableBusy, forceView: forceView,
         ALERT_KINDS: ALERT_KINDS, masterAlerts: masterAlerts, reservationsByUser: reservationsByUser,
         KPIS: KPIS, kpiMatch: kpiMatch, pickKpi: pickKpi, boardKpis: boardKpis, kpiStripHtml: kpiStripHtml,
         availabilityMatrix: availabilityMatrix, matrixLevel: matrixLevel, matrixMatch: matrixMatch, matrixHtml: matrixHtml,

@@ -98,6 +98,7 @@ FEATURES = (
     "users",         # usuarios (F1): Bearer usuario:clave, /api/whoami, /api/users, /api/ws-ticket
     "sessions",      # sesiones de agente (F2): X-Espbench-Session, /api/sessions, lock_kind/lock_session, handoff_note
     "hold",          # lock de espera de la cola (D11): /api/device/{tty}/hold
+    "tailscale",     # identidad por Tailscale y On-Behalf del master (D15): el master puede escribirle por una persona
 )
 
 

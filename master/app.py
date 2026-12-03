@@ -456,7 +456,14 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
         authz = request.headers.get("authorization")
         who = await master_who(request)
         if authz and who is None and users.load() is not None:
-            _auth_fail(401, "auth", "usuario o clave incorrectos (contra el users.json del master)")
+            # La clave no vale (p. ej. una guardada en el navegador de antes de D15, y el usuario ya entra solo por
+            # Tailscale). `bad_key` (no `auth`) y quién es por Tailscale: el navegador descarta la clave y sigue así.
+            person = await asyncio.to_thread(people.person, _hdrs(request), _peer(request))
+            ts_user = common.user_by_tailscale(users.load(), person.login) if person is not None else None
+            raise HTTPException(status_code=401, detail={
+                "error": "bad_key", "message": "usuario o clave incorrectos (contra el users.json del master)" +
+                (f": por Tailscale sos {ts_user}, sin clave" if ts_user else ""),
+                "tailscale": person.public() if person is not None else None, "tailscale_user": ts_user})
         person = (who or {}).get("person") or (None if authz else
                                                 await asyncio.to_thread(people.person, _hdrs(request), _peer(request)))
         agent = (who or {}).get("agent")

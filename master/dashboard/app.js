@@ -52,6 +52,15 @@
         });
     }
 
+    // D15: una escritura a un bench anterior a la identidad por Tailscale vuelve 401/403 y ninguna clave de la barra
+    // sirve. auth.js pregunta acá (por la URL del pedido) antes de abrir la barra, y muestra el aviso de actualizarlo.
+    if (window.EBAuth) EBAuth.blockedFor = function (url) {
+        var m = /\/bench\/([^/]+)\//.exec(url || '');
+        if (!m) return null;
+        var v = extra(decodeURIComponent(m[1])).version;
+        return v ? EB.blockedWriteNotice(v) : null;
+    };
+
     // POST/PATCH con JSON → [ok, status, body]
     function benchSend(name, method, path, body) {
         return benchFetch(name, benchUrl(name, path), {method: method, headers: {'Content-Type': 'application/json'},

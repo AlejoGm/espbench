@@ -945,7 +945,8 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   benches; la Pi sigue haciendo cumplir locks y reservas, y conserva su dashboard en el 8080 como respaldo (los
   mismos archivos, sin el menú lateral).
 - **UI nueva contra API vieja**: `/api/version` trae `features` (`props`, `ack`, `location`, `health`, `activity`,
-  `update`, `cleanup`, `wifi`, `wifi-degrade`, `test`, `logcat`, `reserve`; `api.FEATURES`, solo se agregan). La UI
+  `update`, `cleanup`, `wifi`, `wifi-degrade`, `test`, `logcat`, `reserve`, `users`, `sessions`, `hold`, `tailscale`
+  —D15: acepta al master hablando por una persona—; `api.FEATURES`, solo se agregan). La UI
   decide con `EB.hasFeature` qué pedir y qué mostrar; un bench sin `features` (anterior) da `null` y la UI sigue como
   antes (el 404 de `/api/properties`, `EB.metaSupported`).
 - **La app (D14)**: menú lateral (`nav.js`) con Placas (`/`, el dashboard v3: KPIs que filtran, matriz de disponibilidad

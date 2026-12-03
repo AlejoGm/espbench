@@ -766,3 +766,14 @@ en `master/profile.py` y `master/dashboard/perfil.html` (0.63.0).
   admin `PATCH /api/users/{n}/profile` (name y avatar de otro, con el mismo editor en Ajustes → Usuarios). Los
   usuarios de sistema (master, archiver, scheduler) no tienen perfil.
 
+### 11.1 Admin desde la UI y benches anteriores (mismo PR)
+
+- **Forzar** el update o Liberar espacio con placas en uso: solo un admin (rol admin en el `api/whoami` del bench; sin
+  usuarios, el del token). "Forzar aunque haya placas en uso" apagado por defecto; prendido lista quién tiene cada
+  placa y pide confirmar antes de mandar `{force: true}`. Si el bench contesta 409 "ocupado", el modal ofrece forzar.
+- **Bench anterior a D15** (con usuarios y sin `tailscale` en `features`, o anterior a 0.62.0): un 401/403 de una
+  escritura por el master muestra "Este bench es anterior a la identidad por Tailscale: el master no puede
+  escribirle…" con los pasos (PI_CHECKLIST P9), en vez de la barra de clave. `/api/version` suma `tailscale`.
+- **Clave guardada de antes de D15**: si el Bearer guardado no vale y Tailscale te reconoce, el navegador la descarta
+  sola y seguís por Tailscale. `/api/whoami` del master contesta `bad_key` (no `auth`) con quién sos por Tailscale.
+
