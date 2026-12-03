@@ -65,6 +65,9 @@ def main():
     ap.add_argument("--archive-auth-file", metavar="ARCHIVO",
                     help=f"valor del header Authorization para los benches (si no, ${archive.AUTH_ENV})")
     ap.add_argument("--no-archive", action="store_true", help="no archivar (sigue leyendo el archivo que haya)")
+    ap.add_argument("--admin", default=os.environ.get("ESPBENCH_MASTER_ADMIN"), metavar="LOGIN",
+                    help="login de Tailscale de un admin (bootstrap D15: si nadie lo tiene, entra como admin; "
+                         "o ESPBENCH_MASTER_ADMIN)")
     args = ap.parse_args()
     if args.open:
         url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.port}/"
@@ -75,7 +78,8 @@ def main():
     archiver = None if args.no_archive else make_archiver(args, cache, bench_auth)
     scheduler = bench_authorization(args.scheduler_key_file, env_key="ESPBENCH_MASTER_SCHEDULER_KEY", user="scheduler")
     uvicorn.run(create_app(cache=cache, poll_s=args.poll, allowed_hosts=allowed, users_file=args.users_file,
-                           archiver=archiver, archive_dir=args.archive_dir, scheduler_auth=scheduler),
+                           archiver=archiver, archive_dir=args.archive_dir, scheduler_auth=scheduler,
+                           master_auth=bench_auth, admin_login=args.admin),
                 host=args.host, port=args.port, log_level="warning")
 
 

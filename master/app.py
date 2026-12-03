@@ -51,6 +51,9 @@ from master import queue  # noqa: E402
 from client import benches  # noqa: E402
 from client.benches import Bench  # noqa: E402
 from master import archive  # noqa: E402
+from master import people as mpeople  # noqa: E402
+sys.path.insert(0, str(REPO_DIR / "remote"))
+from server import tsid  # noqa: E402
 
 DASHBOARD_DIR = pathlib.Path(__file__).resolve().parent / "dashboard"
 SHARED_DIR = REPO_DIR / "remote" / "dashboard"   # espbench.js + style.css del dashboard de los benches
@@ -61,6 +64,14 @@ _HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
 
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _not_forwarded(name: str) -> bool:
+    """Headers que el proxy no le pasa al bench: hop-by-hop, el On-Behalf (solo lo pone el master) y los de
+    identidad de `tailscale serve` (Tailscale-User-*): el bench, si corre en el mismo equipo que el master, vería al
+    master como "el propio nodo" y les creería; uno inventado por un miembro llegaría como verdadero (D15)."""
+    n = name.lower()
+    return n in _HOP or n == "x-espbench-on-behalf" or n.startswith("tailscale-")
 
 
 def _hostname(host_header: str) -> str:
@@ -148,9 +159,9 @@ class MasterUsers:
         if scheme.lower() != "bearer" or not sep:
             return None
         entry = doc["users"].get(name)
-        expected = entry["key_sha256"] if entry else "0" * 64
+        expected = (entry or {}).get("key_sha256") or "0" * 64        # sin clave (solo Tailscale, D15): nunca
         ok = hmac.compare_digest(common.hash_user_key(key).encode(), expected.encode())
-        if not ok or entry is None or entry.get("disabled"):
+        if not ok or entry is None or entry.get("disabled") or not entry.get("key_sha256"):
             return None
         return {"user": name, "role": entry["role"]}
 
@@ -192,19 +203,24 @@ class _MasterLogin:
     propio chequeo). El proxy (/bench/...)
     no se toca: lo valida cada bench con el Authorization que se reenvía. Lo estático (el login) tampoco."""
 
-    OPEN = ("/api/version", "/api/whoami", "/api/users")      # /api/users chequea solo (bootstrap incluido)
+    # /api/users chequea solo (bootstrap incluido); pedir acceso es justamente para quien no tiene usuario (D15)
+    OPEN = ("/api/version", "/api/whoami", "/api/users", "/api/access/request")
 
-    def __init__(self, app, users: "MasterUsers", cache: "BenchCache"):
+    def __init__(self, app, users: "MasterUsers", cache: "BenchCache", people=None):
         self.app = app
         self.users = users
         self.cache = cache
+        self.people = people
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path") or ""
         if (scope["type"] == "http" and path.startswith("/api/") and path not in self.OPEN
                 and scope.get("method") != "OPTIONS" and _login_required(self.users, self.cache)):
             headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
-            if self.users.verify(headers.get("authorization")) is None:
+            peer = (scope.get("client") or (None,))[0]
+            who = (await asyncio.to_thread(self.people.who, headers, peer) if self.people is not None
+                   else self.users.verify(headers.get("authorization")))
+            if who is None:
                 msg = ("este master pide usuario (Authorization: Bearer <usuario>:<clave>)" if self.users.load()
                        else "algún bench pide usuario y este master no tiene users.json: `espbench users push`")
                 body = json.dumps({"detail": {"error": "auth", "message": msg}}).encode()
@@ -353,13 +369,17 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                http: Optional[httpx.AsyncClient] = None, ws_connect: Callable = websockets.connect,
                allowed_hosts: Optional[Set[str]] = LOCAL_HOSTS, users_file: Optional[pathlib.Path] = None,
                archiver: Optional["archive.Archiver"] = None, archive_dir=None,
-               scheduler_auth: Optional[str] = None) -> FastAPI:
+               scheduler_auth: Optional[str] = None, master_auth: Optional[str] = None, tailscale=None,
+               admin_login: Optional[str] = None) -> FastAPI:
     """`poll_s=0` no arranca el poll (tests). `http` y `ws_connect` son inyectables para
     probar el proxy contra un bench falso. `allowed_hosts`: ver _OnlyFromThisPage. `users_file`: la copia de
     users.json del master (PUT /api/users la escribe; sin él, el master no guarda usuarios).
     `archiver`: el hilo del archivo (master/archive.py; arranca con la app). `archive_dir`: leer el archivo de los
     benches offline sin archiver (default: el del archiver). `scheduler_auth`: el Bearer de rol `scheduler` con que
-    la cola (queue.py, D11) pone y saca los holds en los benches."""
+    la cola (queue.py, D11) pone y saca los holds en los benches. D15 (people.py): `master_auth` es la credencial de
+    rol `master` del master (`Bearer benchmaster:<clave>`: lee los benches, reparte users.json y habla por una
+    persona con X-Espbench-On-Behalf); `tailscale`: la identidad por Tailscale (tsid; default: ESPBENCH_TAILSCALE_ID);
+    `admin_login`: un admin por ese login de Tailscale si nadie lo tiene (bootstrap)."""
     cache = cache if cache is not None else BenchCache()
     http = http if http is not None else httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
     users = MasterUsers(users_file)
@@ -368,7 +388,19 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
     app.state.users = users
     wait_queue = queue.Queue(cache, http, scheduler_auth)
     app.state.queue = wait_queue
-    app.add_middleware(_MasterLogin, users=users, cache=cache)
+    people = mpeople.People(users, cache, http, master_auth, tailscale if tailscale is not None else tsid.from_env())
+    app.state.people = people
+    app.add_middleware(_MasterLogin, users=users, cache=cache, people=people)
+
+    def _hdrs(request) -> dict:
+        return {k.lower(): v for k, v in request.headers.items()}
+
+    def _peer(request) -> Optional[str]:
+        return getattr(getattr(request, "client", None), "host", None)
+
+    async def master_who(request) -> Optional[dict]:
+        """Quién es (D15): Bearer contra la copia del master, o la persona de Tailscale con usuario."""
+        return await asyncio.to_thread(people.who, _hdrs(request), _peer(request))
     app.add_middleware(_OnlyFromThisPage, allowed=allowed_hosts)
 
     async def _poll():
@@ -376,6 +408,7 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
             try:
                 await cache.refresh()
                 await wait_queue.tick()     # la cola de espera: retener placas que se liberaron (D11)
+                await people.reconcile()    # users.json: a los benches atrasados, cada 10 min (D15)
             except RuntimeError:     # el loop se está cerrando (shutdown)
                 return
             except Exception as e:   # un scan roto no puede matar el poll
@@ -384,6 +417,8 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
 
     @app.on_event("startup")
     async def _startup():
+        if people.ensure(admin_login):              # su propio usuario (rol master) y el admin del bootstrap
+            people._last_reconcile = 0.0
         if poll_s > 0:
             app.state.poller = asyncio.create_task(_poll())
         if archiver is not None:
@@ -414,38 +449,63 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
 
     @app.get("/api/whoami")
     async def whoami(request: Request):
+        """Quién soy para el master: el usuario (por clave o por Tailscale), el rol, y la persona de Tailscale aunque
+        no tenga usuario (con su pedido de acceso, si hizo uno)."""
         authz = request.headers.get("authorization")
-        who = users.verify(authz)
+        who = await master_who(request)
         if authz and who is None and users.load() is not None:
             _auth_fail(401, "auth", "usuario o clave incorrectos (contra el users.json del master)")
-        agent = request.headers.get("x-espbench-agent") if who else None
+        person = (who or {}).get("person") or (None if authz else
+                                                await asyncio.to_thread(people.person, _hdrs(request), _peer(request)))
+        agent = (who or {}).get("agent")
         principal = f"{who['user']}/{agent}" if who and agent else (who or {}).get("user")
         doc = users.load()
+        req = people.request_for(person.login) if person is not None and who is None else None
         return {"ok": True, "principal": principal, "user": (who or {}).get("user"), "agent": agent,
-                "role": (who or {}).get("role"), "auth": "user" if who else None,
+                "role": (who or {}).get("role"), "auth": "user" if who else None, "via": (who or {}).get("via"),
+                "tailscale": person.public() if person is not None else None,
+                "request": {k: req.get(k) for k in ("id", "user", "state", "created")} if req else None,
                 "mode": doc["mode"] if doc else None, "login": _login_required(users, cache)}
+
+    async def _admin(request) -> dict:
+        who = await master_who(request)
+        if who is None:
+            _auth_fail(401, "auth", "hace falta un admin (Tailscale o Authorization: Bearer <usuario>:<clave>)")
+        if who["role"] != "admin":
+            _auth_fail(403, "forbidden", f"{who['user']} no es admin")
+        return who
+
+    def _access(fn, *a, **kw):
+        try:
+            return fn(*a, **kw)
+        except mpeople.AccessError as e:
+            _auth_fail(e.status, e.error, e.message)
+        except ValueError as e:
+            _auth_fail(409, "stale_version", str(e))
 
     @app.get("/api/users")
     async def get_users(request: Request):
-        who = users.verify(request.headers.get("authorization"))
+        who = await master_who(request)
         if who is None or who["role"] not in ("user", "admin"):
             _auth_fail(401 if who is None else 403, "auth" if who is None else "forbidden",
                        "hace falta un usuario con rol user o admin")
         doc = users.load()
         if doc is None:
             _auth_fail(404, "not_found", "este master no tiene users.json")
-        return common.users_public(doc)
+        out = common.users_public(doc)
+        out["sync"] = people.sync_view()
+        return out
 
     @app.put("/api/users")
     async def put_users(request: Request):
-        """El mismo users.json que los benches (`espbench users push` lo incluye). Con archivo: un admin de esa
-        copia; sin archivo (bootstrap): un admin del archivo que llega. Solo una versión mayor."""
+        """Reemplaza el users.json del master (el canónico, D15) y lo reparte a los benches. Con archivo: un admin de
+        esa copia; sin archivo (bootstrap): un admin del archivo que llega. Solo una versión mayor."""
         try:
             new = common.validate_users_doc(await request.json())
         except (ValueError, common.UsersError) as e:
             _auth_fail(400, "bad_request", str(e))
         authz = request.headers.get("authorization")
-        who = users.verify(authz) if users.load() is not None else MasterUsers.verify_doc(new, authz)
+        who = await master_who(request) if users.load() is not None else MasterUsers.verify_doc(new, authz)
         if who is None:
             _auth_fail(401, "auth", "hace falta un admin (Authorization: Bearer <usuario>:<clave>)")
         if who["role"] != "admin":
@@ -456,7 +516,83 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
             _auth_fail(409, "stale_version", str(e))
         except OSError as e:
             _auth_fail(500, "unexpected", f"no se pudo guardar users.json: {e}")
-        return {"ok": True, "version": doc["version"], "mode": doc["mode"], "users": len(doc["users"])}
+        pushed = await people.push_all()
+        return {"ok": True, "version": doc["version"], "mode": doc["mode"], "users": len(doc["users"]),
+                "pushed": pushed}
+
+    # ---------- personas: pedir acceso, aprobar, administrar usuarios (D15, people.py) ----------
+
+    @app.post("/api/access/request")
+    async def access_request(request: Request):
+        """Una persona de Tailscale sin usuario pide uno (`user` propuesto; por defecto, la parte local del login)."""
+        body = await _json(request)
+        person = await asyncio.to_thread(people.person, _hdrs(request), _peer(request))
+        r = _access(people.request_access, person, body.get("user"), body.get("note"))
+        return {"ok": True, "request": r}
+
+    @app.get("/api/access/requests")
+    async def access_requests(request: Request):
+        await _admin(request)
+        return {"requests": people.requests()}
+
+    @app.post("/api/access/requests/{rid}/approve")
+    async def access_approve(rid: str, request: Request):
+        who = await _admin(request)
+        body = await _json(request)
+        r = _access(people.approve, rid, body.get("role") or "user", who["user"], body.get("user"))
+        r["pushed"] = await people.push_all()
+        return {"ok": True, **r}
+
+    @app.post("/api/access/requests/{rid}/reject")
+    async def access_reject(rid: str, request: Request):
+        who = await _admin(request)
+        return {"ok": True, "request": _access(people.reject, rid, who["user"])}
+
+    async def _user_change(request, op: str, name: str, **kw) -> dict:
+        who = await _admin(request)
+        if op in ("rm", "role") and name == who["user"] and kw.get("role") != "admin":
+            _auth_fail(409, "bad_request", "no te podés sacar el admin a vos mismo (que lo haga otro admin)")
+        doc, key = _access(people.change, op, name, who["user"], **kw)
+        out = {"ok": True, "version": doc["version"], "pushed": await people.push_all()}
+        if key:
+            out["key"] = key
+        return out
+
+    @app.post("/api/users/{name}/role")
+    async def user_role(name: str, request: Request):
+        body = await _json(request)
+        if body.get("role") == "master":
+            _auth_fail(400, "bad_request", "el rol master es del propio bench-master")
+        return await _user_change(request, "role", name, role=body.get("role"))
+
+    @app.delete("/api/users/{name}")
+    async def user_delete(name: str, request: Request):
+        return await _user_change(request, "rm", name)
+
+    @app.post("/api/users/{name}/reset-key")
+    async def user_reset_key(name: str, request: Request):
+        """Clave nueva (se muestra una sola vez): para el CLI y los agentes de esa persona (`espbench login`)."""
+        return await _user_change(request, "reset", name)
+
+    @app.post("/api/users/{name}/tailscale")
+    async def user_tailscale(name: str, request: Request):
+        body = await _json(request)
+        logins = body.get("logins")
+        if not isinstance(logins, list):
+            _auth_fail(400, "bad_request", "logins: una lista de logins de Tailscale")
+        return await _user_change(request, "tailscale", name, tailscale=logins)
+
+    @app.post("/api/users/mode")
+    async def users_mode(request: Request):
+        body = await _json(request)
+        return await _user_change(request, "mode", str(body.get("mode") or ""))
+
+    async def _json(request) -> dict:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        return body if isinstance(body, dict) else {}
 
     @app.get("/api/benches")
     async def list_benches():
@@ -541,6 +677,16 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
             raise HTTPException(status_code=404, detail=f"bench '{name}' desconocido")
         return st
 
+    async def _on_behalf(request) -> dict:
+        """D15: una persona que el master reconoce por Tailscale (y que no mandó su propio Authorization) llega al
+        bench como ella: la credencial de rol master + X-Espbench-On-Behalf (+ su agente, que ya viaja)."""
+        if request.headers.get("authorization") or not master_auth:
+            return {}
+        who = await master_who(request)
+        if who is None or who.get("via") != "tailscale":
+            return {}
+        return {"Authorization": master_auth, "X-Espbench-On-Behalf": who["user"]}
+
     @app.get("/bench/{name}")
     async def bench_root(name: str):
         _state_or_404(name)
@@ -556,7 +702,8 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
         url = f"{st.bench.url}/{path}"
         if request.url.query:
             url += "?" + request.url.query
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP}
+        headers = {k: v for k, v in request.headers.items() if not _not_forwarded(k)}
+        headers.update(await _on_behalf(request))
         try:
             r = await http.request(request.method, url, headers=headers, content=await request.body())
         except httpx.HTTPError as e:
@@ -582,6 +729,10 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
         extra = {}
         if ws.headers.get("authorization"):  # el CLI manda el header en vez del ticket
             extra["additional_headers"] = {"Authorization": ws.headers["authorization"]}
+        else:
+            ob = await _on_behalf(ws)
+            if ob:
+                extra["additional_headers"] = ob
         await ws.accept()
         try:
             async with ws_connect(target, open_timeout=5, max_size=None, **extra) as upstream:
@@ -617,7 +768,7 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
                 pass   # el browser ya cerró
 
     archive.install(app, cache, archiver, archive_dir)      # /api/archive/status, /api/board/{key}/history
-    queue.install(app, wait_queue, lambda request: users.verify(request.headers.get("authorization")))   # /api/queue
+    queue.install(app, wait_queue, lambda request: people.who(_hdrs(request), _peer(request)))   # /api/queue
 
     # ---------- frontend ----------
     app.mount("/shared", _NoCacheStatic(directory=str(SHARED_DIR)), name="shared")

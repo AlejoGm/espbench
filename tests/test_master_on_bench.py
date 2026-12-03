@@ -109,14 +109,24 @@ def test_enable_run_disable(bench):
     assert "http://sensibox:8090/" in out
     assert f"pip install -q -r {bench.repo}/master/requirements.txt" in bench.calls()
     assert "systemctl enable --now bench-master" in bench.calls()
+    # D15: enable crea la credencial del master una vez (600) y run se la pasa
+    key = bench.base / "master.key"
+    assert len(key.read_text()) >= 30 and oct(key.stat().st_mode & 0o777) == "0o600"
+    first = key.read_text()
+    bench.run("enable")
+    assert key.read_text() == first                         # no la pisa
     bench.run("run")
     assert bench.calls()[-1] == (f"python -m master --host 100.64.0.10 --port 8090 "
                                  f"--users-file {bench.base}/meta/master-users.json "
-                                 f"--allow-host sensibox,sensibox.tailnet-ejemplo.ts.net (en {bench.repo}) "
+                                 f"--allow-host sensibox,sensibox.tailnet-ejemplo.ts.net "
+                                 f"--users-key-file {bench.base}/master.key (en {bench.repo}) "
                                  f"cfg={bench.base}/meta/master-benches.json")
-    (bench.base / "master.key").write_text("k3y")          # clave de benchmaster: la pasa
+    with (bench.base / "bench-master.conf").open("a") as f:
+        f.write("ADMIN=alejo@sensify.com\n")
     bench.run("run")
-    assert f"--users-key-file {bench.base}/master.key" in bench.calls()[-1]
+    assert "--admin alejo@sensify.com" in bench.calls()[-1]
+    bench.run("enable")                                     # enable conserva ADMIN
+    assert "ADMIN=alejo@sensify.com" in (bench.base / "bench-master.conf").read_text()
     # este bench en la lista de bench-master (Tailscale no se lista a sí mismo)
     assert json.loads((bench.base / "meta/master-benches.json").read_text()) == {
         "tailscale": True, "hosts": ["100.64.0.10:8080"]}
