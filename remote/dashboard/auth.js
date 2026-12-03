@@ -104,12 +104,14 @@
             });
         }
 
-        // Para el wrapper de window.fetch: agrega el Authorization; un 401 abre el login sin reintentar (el poll
-        // siguiente ya sale con la clave).
+        // Para el wrapper de window.fetch: agrega el Authorization. Una lectura de fondo (los polls) solo abre el login
+        // si de verdad falta: nadie me reconoce (ni clave ni Tailscale/master) y el 401 es de la página misma. Si ya sé
+        // quién soy, o el 401 viene de un bench por el proxy del master (anterior a D15, o con un users.json viejo que
+        // no conoce al master), no es un login lo que falta: no se molesta (las escrituras sí avisan, en fetch).
         function passiveFetch(url, opts) {
             return env.fetch(url, withAuth(opts, header())).then(function (r) {
-                if (r.status === 401 && !login() && !dismissed) ask(r);
-                else if (r.status === 401 || r.status === 403) blocked(r);       // con clave guardada: solo el aviso D15
+                if (r.status === 401 && !login() && !dismissed && !tsIdentity &&
+                        !(env.isBenchUrl && env.isBenchUrl(url))) ask(r);
                 return r;
             });
         }
@@ -255,6 +257,11 @@
 
     var auth = makeAuth({
         EB: EB, base: BASE, fetch: nativeFetch, storage: root.localStorage, ask: askBar, blocked: blockedNotice,
+        // ¿El pedido va a un bench por el proxy del master (/bench/<n>/...)? Con la <base> de la página de un bench,
+        // también los relativos (api/...).
+        isBenchUrl: function (url) {
+            try { return new URL(String(url), document.baseURI).pathname.indexOf('/bench/') === 0; } catch (e) { return false; }
+        },
         notice: function (t) {
             if (document.body) smallNotice(t);
             else document.addEventListener('DOMContentLoaded', function () { smallNotice(t); });
