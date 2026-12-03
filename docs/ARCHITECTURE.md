@@ -552,9 +552,21 @@ boot ─────► devremote.service ────────────�
 - **Eventos** (§4.10): `detail.user` es el principal (o el `lock_user` del par) y `detail.auth` dice cómo se
   identificó: `user`, `pair` o `token` (sin nada, no va). En `release`, `user` es quien la tenía y `by_user` quien la
   soltó si es otro; en `reserve`, `holder` si se renovó la de otro (el dueño sobre su agente).
-- **Administración**: `espbench-admin users add|list|reset|rm|role|mode|disable|enable` en la Pi
+- **Administración**: `espbench-admin users add|list|reset|rm|role|mode|disable|enable|tailscale|import` en la Pi
   (`python -m server.users`, root salvo `list`); `espbench users add|list|push` desde la máquina de un admin
-  (§11). Migración: deploy en `optional`, cada uno configura `user`/`key`, después `required` (spec §4.7).
+  (§11). Migración: deploy en `optional`, cada uno configura `user`/`key`, después `required` (spec §4.7). Con D15
+  (abajo) users.json lo maneja bench-master.
+- **Identidad por Tailscale** (D15, spec §10; `tsid.py`): sin `Authorization`, la persona sale de Tailscale y se busca
+  en `tailscale: [logins]` de users.json (`auth.identify_request(headers, peer)`; `Identity.via`: key | tailscale |
+  master; `Identity.person`). Del propio nodo (127.0.0.1, ::1 o una IP de Tailscale propia) valen los headers
+  `Tailscale-User-Login`/`-Name` de `tailscale serve`; de otra IP de la tailnet, el whois del tailscaled local
+  (LocalAPI por su socket o `tailscale whois --json`), cache de 60 s; un nodo con tag no es persona; whois roto →
+  sin identidad (claves). `auth.tailscale` (api.py y remote_esp32.py lo prenden con `tsid.from_env()`;
+  `ESPBENCH_TAILSCALE_ID=off` lo apaga, como en los tests). El flash TCP sin `user`/`key` usa la IP del socket. La
+  clave es opcional (sin ella, solo por Tailscale). Rol `master`: lee (como `archiver`), `PUT /api/users` (también el
+  bootstrap: un users.json nuevo cuyo `master` firma el pedido) y `X-Espbench-On-Behalf: <usuario>`, que solo se
+  acepta de él (la identidad pasa a ser ese usuario, `via: master`). `espbench-admin users import <archivo>`:
+  reemplaza users.json sin mirar la versión (el bootstrap único para que un bench acepte al master).
 
 ### Ubicación del bench (`remote/server/geo.py`)
 
@@ -851,6 +863,12 @@ espbench.py (CLI de agentes: --json, exit codes) ─┴─► espbench_lib.py �
   sus escrituras van con `require_reservation` → `reservation_lost` si venció o la soltó otro. `expect_mac` en
   todas las escrituras. `force` nunca.
 - **Config**: flags > env > `~/.config/espbench.json` (perfiles) > `.flashcfg.json` > **discovery**.
+- **D15**: `espbench register [usuario] [--wait]` pide acceso en el master con la identidad de Tailscale (y deja el
+  usuario en `~/.config/espbench.json` al aprobarse); `espbench login <usuario>` guarda la clave con `keyring`
+  (Llavero / Administrador de credenciales / Secret Service; sin keyring, el archivo 600) y `Config.load` la lee de
+  ahí; `whoami` muestra la persona de Tailscale; `users push` va al master (`--direct`: a cada bench).
+  `Config.tailscale_mode` (usuario sin clave ni `lock_token`): manda agente y sesión sin Bearer, el bench lo
+  reconoce por whois.
 - **Usuario** (spec bench-v3 §4.8): `user` + `key` (`ESPBENCH_USER`/`ESPBENCH_KEY`, perfil o `remote.user`/
   `remote.key`) y, un agente, `ESPBENCH_AGENT`. Con ellos todo pedido va con `Authorization: Bearer user:key`
   (+ `X-Espbench-Agent`), también las lecturas y el `/api/devices` del discovery; el flash TCP manda
@@ -953,6 +971,19 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   con el usuario `benchmaster` (rol `archiver`): `--users-key-file` (la clave, o `usuario:clave`) o
   `ESPBENCH_MASTER_KEY`; en la sensibox, `$ESP_BASE/master.key`. El archiver lee con la misma credencial salvo
   `--archive-auth-file` / `ESPBENCH_ARCHIVE_AUTH`.
+- **Personas y users.json** (D15, spec §10; `people.py`): `People.who` = Bearer contra la copia del master o la
+  persona de Tailscale con usuario (lo usan `_MasterLogin`, whoami, la cola y el proxy). Pedir acceso:
+  `POST /api/access/request` (identidad de Tailscale; `access_requests.json` al lado del users.json),
+  `GET /api/access/requests`, `.../approve {role}` / `.../reject` (admin). Administrar (admin): `POST
+  /api/users/{n}/role`, `DELETE /api/users/{n}`, `POST /api/users/{n}/reset-key` (la clave una vez),
+  `POST /api/users/{n}/tailscale`, `POST /api/users/mode`. La copia del master es la **canónica**: cada cambio
+  `version+1` y `push_all` (PUT /api/users a cada bench online con la credencial de rol `master`); cada 10 min
+  `reconcile` a los atrasados; si un bench tiene una versión mayor, el master pasa por encima. `ensure()` al
+  arrancar: su usuario `benchmaster` (rol `master`, hash de su clave) y, con `--admin <login>`, un admin por
+  Tailscale. **Proxy con On-Behalf**: una persona que el master reconoce por Tailscale y no manda su propio
+  `Authorization` llega al bench con la credencial del master + `X-Espbench-On-Behalf` (HTTP y WebSocket); el proxy
+  nunca pasa un On-Behalf ni `Tailscale-User-*` que vengan del navegador. `GET /api/users` trae `sync` (versión y
+  último push de cada bench).
 - **Reservas y sesiones** (F2): la página Reservas junta las sesiones de cada bench (`api/sessions` por el proxy,
   cada 30 s) con las placas: por usuario, sus agentes con su sesión (vivo / sin señal hace N · se suelta en M,
   "Mantener"), "Soltar todo" para el dueño (libera sus placas y las de sus agentes y termina sus sesiones), **Mis

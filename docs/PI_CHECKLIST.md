@@ -179,3 +179,43 @@ disco lleno de verdad.
 - [ ] Por HTTPS: Alertas → avisarme pide permiso y llega una notificación del sistema con un panic provocado.
 - [ ] Por `http://sensibox:8090`: el interruptor prende igual y el panic llega como tarjeta en la página, con sonido y "(1)" en el título.
 - [ ] `sudo espbench-master https off` lo saca.
+
+## P9 — identidad por Tailscale y el master dueño de users.json (spec bench-v3 D15, §10)
+
+Antes de esto, actualizar **todos** los benches a la versión con D15: uno anterior rechaza el users.json del master
+(usuarios sin clave, rol `master`) y el master lo marca `error` en el estado del reparto.
+
+- [ ] **whois como `sfypi`** (el api y los `remote_esp32.py` corren como `sfypi`, no root): en un bench,
+      `sudo -u sfypi tailscale whois --json <IP de Tailscale de tu Mac>` devuelve `UserProfile.LoginName` con tu
+      login, y `sudo -u sfypi curl -s --unix-socket /var/run/tailscale/tailscaled.sock
+      'http://local-tailscaled.sock/localapi/v0/whois?addr=<IP>:1'` también. Si alguno da `permission denied` /
+      `Access denied`: `sudo tailscale set --operator=sfypi` y repetir. Con un nodo con tag (otra Pi):
+      `UserProfile.LoginName` = `tagged-devices` → el bench no lo toma como persona.
+- [ ] **Bootstrap único** (en la sensibox, la del master): `sudo espbench-master enable` crea
+      `/opt/esp/master.key` (600, de `sfypi`) si no estaba; poner `ADMIN=<tu login de Tailscale>` en
+      `/opt/esp/bench-master.conf` y `sudo systemctl restart bench-master`. Al arrancar, el master agrega a
+      `/opt/esp/meta/master-users.json` el usuario `benchmaster` (rol `master`, con la clave de `master.key`) y a vos
+      como admin sin clave. Después, **una vez por Pi** (antes el master no puede escribirle: el bench todavía no
+      conoce al rol `master`): copiar `/opt/esp/meta/master-users.json` de la sensibox al bench (`scp`) y
+      `sudo espbench-admin users import /tmp/master-users.json`.
+      `espbench-admin users list` muestra `benchmaster` (master) y tu login.
+- [ ] **Headers de `tailscale serve`** (con `espbench-master https on`): `https://<sensibox MagicDNS>/` sin login
+      guardado te muestra como tu usuario (chip "por Tailscale"), sin pedir clave. `curl -H 'Tailscale-User-Login:
+      otro@x.com' http://<sensibox>:8090/api/whoami` desde la Mac **no** te convierte en `otro`: sale tu login por
+      whois (los headers solo valen si el pedido viene del propio nodo).
+- [ ] **Pedir acceso**: desde una máquina de la tailnet con un login sin usuario, el master muestra "Hola, <nombre> —
+      te vemos por Tailscale como <login>" con el usuario propuesto; "Pedir acceso" → al admin le llega el aviso y el
+      número en Ajustes; Aprobar con rol `user` → la página de la otra persona entra sola (≤ 10 s) y en cada bench
+      online `espbench-admin users list` la muestra con su login (versión nueva). Rechazar → "rechazado".
+- [ ] `espbench register --wait` desde la Mac de alguien sin usuario: queda esperando, el admin aprueba, el CLI guarda
+      `user` en `~/.config/espbench.json`; `espbench whoami` muestra `tailscale` y `via: tailscale` en cada bench.
+- [ ] Sin clave (solo Tailscale): `ESPBENCH_AGENT=prueba espbench reserve <dev>` deja el lock
+      `<usuario>/prueba:~auth`; un flash con `espbench flash` también (el TCP de flasheo reconoce la IP por whois).
+- [ ] Desde el master, reservar una placa de un bench en `required`: el bench la deja a nombre de la persona (no de
+      `benchmaster`), con `X-Espbench-On-Behalf` (evento `reserve` con el principal de la persona).
+- [ ] Ajustes → Usuarios (admin): regenerar la clave de alguien muestra el modal con la clave una vez y las
+      pestañas Mac/Windows/Linux; en la Mac, `espbench login <usuario>` (pega la clave sin eco) la guarda en el
+      llavero (`security find-generic-password -s espbench -a <usuario>`) y `espbench whoami` entra por clave.
+- [ ] Reconciliación: con un bench apagado durante un cambio de usuarios, al volver se actualiza solo en ≤ 10 min
+      (estado del reparto en Ajustes: `ok` con la versión del master).
+

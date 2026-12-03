@@ -13,6 +13,7 @@ Usás el **usuario y la clave de la persona que te lanzó** (`ESPBENCH_USER` + `
 
 - **Un `ESPBENCH_AGENT` distinto por agente.** Dos agentes del mismo usuario son hermanos: no pueden tocar la placa del otro (`locked`, "la tiene tu agente ..."). Lo que reservó tu usuario sí lo podés usar (y liberar), y tu usuario puede usar y soltar lo tuyo.
 - Si el entorno no tiene `ESPBENCH_KEY` (bench o usuario sin claves todavía), sigue andando el par de antes: `ESPBENCH_USER` + `ESPBENCH_LOCK_TOKEN`, **uno por agente** (`<usuario>-<tarea>` con un token propio). Si un bench contesta `auth` pidiendo usuario (`mode: required`), avisale a la persona: necesitás su clave.
+- **Por Tailscale** (D15): si la persona tiene usuario con su login de Tailscale y no hay `ESPBENCH_KEY`, alcanza con `ESPBENCH_USER` + `ESPBENCH_AGENT`: el bench te reconoce por la máquina (whois) y queda igual a nombre de `usuario/agente` (`espbench whoami --json` trae `tailscale` y `via: tailscale`). La clave, si la hay, la lee el CLI del almacén del sistema (`espbench login <usuario>`, lo corre la persona, no vos). Si `whoami` dice que la persona no tiene usuario, avisale: lo pide ella con `espbench register` (un admin lo aprueba); vos no pidas acceso ni guardes claves.
 - `espbench who <dev> --json` muestra quién tiene la placa (`mine: true` = vos). `espbench mine --agents --json`: lo tuyo y lo de los agentes de tu usuario.
 
 ### Sesión de agente (al empezar y al terminar)

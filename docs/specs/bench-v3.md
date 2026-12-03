@@ -647,6 +647,7 @@ la UI: pasa a ser **una sola app con navegación propia** y nadie necesita entra
 | D12 | Sesiones que no terminan | **partir en segmentos** por día o 50 MB | §6.2 |
 | D13 | Quién sirve la UI | **el master** (sensibox), para todos los benches; la Pi solo provee datos y hace cumplir las reglas, y guarda su dashboard como respaldo | §7.7 |
 | D14 | Cómo se navega | **el master es una app única** con menú lateral (placas, benches con su configuración, reservas, alertas, ajustes); el monitor abre adentro; nota/props/ACK/reservas se editan desde el master | §7.8 |
+| D15 | Identidad de las personas | **por Tailscale**, no por claves: la persona sale del whois de la IP (o de los headers de `tailscale serve` en el propio nodo); "Pedir acceso" con aprobación de un admin en el master; **el master es el dueño de users.json** y lo reparte; la clave queda para el CLI y los agentes, guardada con keyring (2026-12-03, "mandale mecha") | §10 |
 
 ---
 
@@ -668,3 +669,75 @@ F1 Usuarios y auth ──► F2 Sesiones y reservas ──┐           │
 - Cada fase: PR propio, tests en host (`pytest tests/`, `tests/js/`), y lo que solo se prueba en la Pi va a
   `docs/PI_CHECKLIST.md`. Al cerrar cada una, actualizar `docs/ARCHITECTURE.md` (el contrato vigente) y dejar este
   documento como histórico, como `agents-cli.md`.
+
+---
+
+## 10. Identidad por Tailscale, pedir acceso y el master dueño de users.json (D15)
+
+Decidido el 2026-12-03 con Alejo ("mandale mecha"). Sale de la puesta en marcha real: los users.json v12 de sensibox,
+sensipi04 y sensipi05 quedaron con claves que nadie tiene, y el dueño no quiere que las personas manejen claves.
+
+### 10.1 Quién es cada pedido
+
+- La tailnet ya sabe quién es cada uno. Sin `Authorization`, la persona detrás del pedido sale de Tailscale
+  (`remote/server/tsid.py`, lo usan el api del bench, el flash TCP y el master):
+  - pedido que llega del **propio nodo** (el par es 127.0.0.1 / ::1 o una IP de Tailscale del propio equipo): es
+    `tailscale serve`, que agrega `Tailscale-User-Login` y `Tailscale-User-Name`. **Solo** desde el propio nodo: un
+    miembro que le pega directo al 8090 podría mandarlos inventados (test);
+  - pedido desde **otra IP de la tailnet**: `whois` al tailscaled local (LocalAPI por su socket,
+    `GET /localapi/v0/whois?addr=<ip>`; si no, `tailscale whois --json <ip>`), con cache de 60 s por IP;
+  - un nodo **con tag** (los benches, la sensibox) no es una persona: sin identidad, sigue con claves;
+  - whois que falla o sin tailscaled: sin identidad, todo como antes (claves). `ESPBENCH_TAILSCALE_ID=off` lo apaga.
+- La persona se busca en users.json: cada usuario puede tener `tailscale: ["login@dominio", ...]`. La clave pasa a ser
+  opcional (un usuario sin clave solo entra por Tailscale). Un login no puede ser de dos usuarios.
+- Agentes, sin cambios: `X-Espbench-Agent` → `usuario/agente`, también con la identidad de Tailscale.
+- **Pedidos que el master proxea**: el bench ve la IP del master (con tag). El master se autentica con su credencial
+  y agrega `X-Espbench-On-Behalf: <usuario>` (el agente viaja en su header); el bench lo acepta **solo** del rol
+  `master` (nuevo). El proxy no pasa `X-Espbench-On-Behalf` ni los `Tailscale-User-*` que mande un navegador: si el
+  bench corre en el mismo equipo que el master, los tomaría como de `tailscale serve`.
+
+### 10.2 Roles
+
+`master` (nuevo, el usuario `benchmaster` del master): lee como `archiver`, puede reemplazar users.json
+(`PUT /api/users`) y mandar On-Behalf. No es admin de placas (no escribe en ellas ni fuerza).
+
+### 10.3 Pedir acceso
+
+- En el master: `POST /api/access/request {user?, note?}` (necesita identidad de Tailscale; usuario propuesto
+  validado, por defecto la parte local del login), `GET /api/access/requests` (admin),
+  `POST /api/access/requests/{id}/approve {role, user?}` y `/reject`. Pendientes en `access_requests.json`, al lado
+  del users.json del master. `GET /api/whoami` dice la persona (`tailscale`) y su pedido (`request`).
+- Al aprobar: el usuario entra al users.json del master con su login y **sin clave**, `version+1`, y se reparte.
+- UI: primera visita sin usuario → panel "Hola, <nombre> — te vemos por Tailscale como <login>" con el usuario
+  propuesto y "Pedir acceso"; pendiente, se actualiza solo y entra directo al aprobarse. Los admins reciben un aviso
+  (`EBApp.notify`) por pedido nuevo y lo aprueban (con rol) o rechazan en Ajustes → Usuarios, donde también ven los
+  usuarios con sus logins, cambian el rol, borran, regeneran la clave (se muestra una vez, con `espbench login
+  <usuario>` y cómo guardarla a mano en Mac / Windows / Linux) y pasan de optional a required.
+- CLI: `espbench register [usuario] [--wait]` (por el master, `ESPBENCH_MASTER`).
+
+### 10.4 El master dueño de users.json (adelanta §7.3)
+
+- La copia del master es la canónica. Cada cambio (aprobar, rol, borrar, clave, modo, `PUT /api/users` de un admin)
+  la empuja a todos los benches online con la credencial de rol `master`; cada 10 min reconcilia (bench con una
+  versión menor, o sin users.json → push). Un bench con una versión mayor (sus v12 de antes): el master sube la suya
+  por encima y reparte.
+- Al arrancar, el master se asegura su propio usuario (`benchmaster`, rol `master`, con el hash de la clave de
+  `--users-key-file`; `espbench-master enable` la crea una vez) y, con `--admin <login>` (`ADMIN=` en
+  `bench-master.conf`), un admin por ese login de Tailscale.
+- `espbench users push` sube al master (que reparte); `--direct`, a cada bench como antes.
+- **Bootstrap, una sola vez por bench**: un bench con un users.json que no conoce al usuario `master` (los v12) no le
+  acepta el primer push. En cada Pi: copiar el users.json del master (`/opt/esp/meta/master-users.json` de la
+  sensibox) e importarlo sin mirar la versión: `sudo espbench-admin users import /tmp/master-users.json`. Un bench
+  sin users.json (y sin api_token) lo acepta solo (bootstrap con el usuario master del archivo que llega). Después no
+  hace falta más. Los benches viejos (anteriores a F1) contestan 404 y quedan como "actualizalo".
+
+### 10.5 La clave en el CLI: keyring
+
+- `espbench login <usuario>` pide la clave sin eco y la guarda en el almacén seguro del sistema con la librería
+  `keyring` (Llavero en Mac, Administrador de credenciales en Windows, Secret Service en Linux); sin keyring, en
+  `~/.config/espbench.json` (600). El usuario va siempre al archivo. La config lee la clave de keyring cuando hay
+  usuario y no hay clave.
+- `keyring` es opcional (`client/install.sh` la instala si puede). Con un bench o un master que te reconoce por
+  Tailscale, el CLI no necesita clave: con `ESPBENCH_USER` (o `user` en el perfil) y sin clave ni `lock_token`,
+  manda el agente y la sesión y el bench sabe quién es.
+
