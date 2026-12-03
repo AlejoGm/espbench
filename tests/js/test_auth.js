@@ -149,3 +149,20 @@ test('badge del principal: el muñequito del dueño con robot; con usuarios cono
         EB.setKnownUsers(null);
     }
 });
+
+test('D15: sin login, la persona que reconoce el master por Tailscale es el usuario', async () => {
+    const b = bench({users: {mode: 'optional', version: 1}});
+    const {a} = auth(b, storage(), []);
+    assert.equal(a.user(), '');
+    assert.equal(a.setIdentity({principal: 'alejo', via: 'tailscale', tailscale: {login: 'alejo@x.com'}}).principal, 'alejo');
+    assert.equal(a.user(), 'alejo');
+    assert.equal(a.header(), null);                  // sin Bearer: el master habla por mí (On-Behalf)
+    a.setIdentity({principal: 'alejo', via: 'key'});  // whoami con clave no cuenta como Tailscale
+    assert.equal(a.user(), '');
+    a.setIdentity({principal: null, tailscale: {login: 'x@y'}});
+    assert.equal(a.user(), '');
+    // un login guardado gana
+    const {a: b2} = auth(b, storage({'eb.auth': JSON.stringify({user: 'facu', key: 'k'})}), []);
+    b2.setIdentity({principal: 'alejo', via: 'tailscale'});
+    assert.equal(b2.user(), 'facu');
+});

@@ -456,6 +456,68 @@
         return {render: render};
     }
 
+    // ── personas (D15): pedir acceso por Tailscale y los pedidos pendientes para los admins ──
+    // Sin usuario pero con identidad de Tailscale: un panel arriba ("Hola, <nombre>…" + "Pedir acceso"); pendiente,
+    // se actualiza solo y entra directo al aprobarse. Un admin recibe un aviso (EBApp.notify) por pedido nuevo y el
+    // número en Ajustes del menú.
+    var access = {state: null, seen: null, timer: null};
+    function accessPanelEl() {
+        var el = document.getElementById('access-panel');
+        if (!el) {
+            var main = document.querySelector('main');
+            if (!main) return null;
+            el = document.createElement('div');
+            el.id = 'access-panel';
+            main.insertBefore(el, main.firstChild);
+            el.addEventListener('submit', function (e) {
+                e.preventDefault();
+                var f = e.target.closest('[data-access]');
+                if (!f) return;
+                var err = f.querySelector('.access-err');
+                fetch('/api/access/request', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                              body: JSON.stringify({user: f.user.value.trim()})})
+                    .then(function (r) { return r.json().catch(function () { return null; }).then(function (d) { return [r.ok, r.status, d]; }); })
+                    .then(function (res) {
+                        if (!res[0]) { err.textContent = EB.errorText(res[2], res[1]); return; }
+                        checkAccess();
+                    }).catch(function () { err.textContent = 'Error de conexión'; });
+            });
+        }
+        return el;
+    }
+    function checkAccess() {
+        clearTimeout(access.timer);
+        return getJson('/api/whoami').then(function (w) {
+            var v = EB.accessView(w), before = access.state;
+            access.state = v.state;
+            var el = accessPanelEl();
+            if (el) EBUi.patch(el, EB.accessPanelHtml(v));
+            if ((before === 'pending' || before === 'request') && v.state === 'user') { location.reload(); return; }
+            if (v.state === 'pending') access.timer = setTimeout(checkAccess, 10000);
+            if (w.role === 'admin') watchRequests();
+        }).catch(function () {});
+    }
+    var requestsTimer = null;
+    function watchRequests() {
+        if (requestsTimer) return;
+        var poll = function () {
+            getJson('/api/access/requests').then(function (d) {
+                var pend = (d.requests || []).filter(function (r) { return r.state === 'pending'; });
+                EBNav.setBadge('ajustes', pend.length);
+                var seen = access.seen;
+                access.seen = {};
+                pend.forEach(function (r) {
+                    access.seen[r.id] = true;
+                    if (seen && !seen[r.id] && notifyOn()) {
+                        notify('Pedido de acceso: ' + (r.name || r.login), r.login + ' pide el usuario ' + r.user, '/ajustes', 'access:' + r.id);
+                    }
+                });
+            }).catch(function () {});
+        };
+        poll();
+        requestsTimer = setInterval(poll, 30000);
+    }
+
     // ── arranque de cada página ──
 
     var started = false;
@@ -472,6 +534,7 @@
         });
         if (started) return;
         started = true;
+        if (!opts.tv) checkAccess();
         refresh().then(loadExtra);
         setInterval(refresh, 5000);
         setInterval(loadExtra, 30000);
@@ -482,6 +545,6 @@
         reloadBench: reloadBench, bench: bench, extra: extra, benchUrl: benchUrl, benchFetch: benchFetch, benchSend: benchSend,
         tokenKey: tokenKey, metaFor: metaFor, alerts: alerts, alertRowHtml: alertRowHtml, problemCount: problemCount,
         notifyOn: notifyOn, notifyMode: notifyMode, setNotify: setNotify, notify: notify, boardsView: boardsView, getJson: getJson,
-        hours: function () { return hours; }, setHours: setHours, sessions: sessions
+        hours: function () { return hours; }, setHours: setHours, sessions: sessions, checkAccess: checkAccess
     };
 })();

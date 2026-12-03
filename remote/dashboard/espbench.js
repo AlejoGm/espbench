@@ -330,6 +330,70 @@
                 title: 'Si no da señales, en ' + min(s.expires_in) + ' min se sueltan sus placas. "Mantener" la renueva.'};
     }
 
+    // ── Personas por Tailscale (D15) ──────────────────────────────────────
+
+    // De /api/whoami del master: en qué está esta persona. user: ya tiene usuario (entra solo); anon: no la vemos por
+    // Tailscale (login con clave); request: la vemos y no tiene usuario (puede pedir acceso); pending / rejected: ya
+    // pidió.
+    function accessView(w) {
+        w = w || {};
+        var ts = w.tailscale || null;
+        if (w.user) return {state: 'user', user: w.user, role: w.role, via: w.via, tailscale: ts};
+        if (!ts) return {state: 'anon'};
+        var req = w.request || null;
+        var local = String(ts.login || '').split('@')[0].toLowerCase().replace(/[^a-z0-9]+/g, '-')
+            .replace(/^[^a-z]+/, '').replace(/-+$/, '').slice(0, 28);
+        var st = req && req.state === 'pending' ? 'pending' : req && req.state === 'rejected' ? 'rejected' : 'request';
+        return {state: st, tailscale: ts, name: ts.name || ts.login, suggested: (req && req.user) || local || '',
+                request: req};
+    }
+
+    function accessPanelHtml(v) {
+        if (!v || v.state === 'user' || v.state === 'anon') return '';
+        var hi = '<div><b>Hola, ' + escapeHtml(v.name) + '</b> — te vemos por Tailscale como <code>' +
+                 escapeHtml(v.tailscale.login) + '</code>.</div>';
+        if (v.state === 'pending') {
+            return '<div class="access-panel pending"><i class="ti ti-hourglass" aria-hidden="true"></i><div>' + hi +
+                   '<div>Pediste acceso como <b>' + escapeHtml(v.suggested) + '</b>: pendiente de aprobación. ' +
+                   'Esta página entra sola apenas un admin lo apruebe.</div></div></div>';
+        }
+        return '<form class="access-panel" data-access><i class="ti ti-user-plus" aria-hidden="true"></i><div>' + hi +
+               (v.state === 'rejected' ? '<div class="bad">Un admin rechazó el pedido anterior. Podés pedir de nuevo.</div>' : '') +
+               '<div>Para usar los benches con tu nombre (reservar, flashear), pedí un usuario:</div>' +
+               '<div class="access-row"><label>Usuario <input name="user" value="' + escapeHtml(v.suggested) +
+               '" pattern="[a-z][a-z0-9-]{1,31}" autocomplete="off" autocapitalize="off" required></label>' +
+               '<button type="submit" class="pill"><i class="ti ti-send" aria-hidden="true"></i>Pedir acceso</button></div>' +
+               '<div class="access-err"></div></div></form>';
+    }
+
+    // Instrucciones para guardar una clave recién generada (se muestra una sola vez): `espbench login`, o a mano en el
+    // almacén de cada sistema (Llavero, Administrador de credenciales, Secret Service: donde la busca keyring).
+    function keySaveInstructions(user, key) {
+        var u = String(user), k = String(key);
+        return {
+            cli: 'espbench login ' + u,
+            // Lo mismo que hace `espbench login` con keyring; cada uno pide la clave (no queda en el historial).
+            mac: 'security add-generic-password -U -s espbench -a ' + u + ' -w',
+            windows: 'cmdkey /generic:espbench /user:' + u + ' /pass',
+            linux: "secret-tool store --label='espbench " + u + "' service espbench username " + u,
+            env: 'export ESPBENCH_USER=' + u + ' ESPBENCH_KEY=' + k
+        };
+    }
+
+    // Ajustes → Usuarios (admin): filas de usuarios (con sus logins y si tienen clave) y de pedidos pendientes.
+    function usersAdminRows(doc, requests, me) {
+        var users = (doc && doc.users) || {};
+        return {
+            users: Object.keys(users).sort().map(function (n) {
+                var u = users[n];
+                return {name: n, role: u.role, display: u.name || '', logins: u.tailscale || [], disabled: !!u.disabled,
+                        me: n === me, system: u.role === 'master'};
+            }),
+            pending: (requests || []).filter(function (r) { return r.state === 'pending'; })
+                .sort(function (a, b) { return (a.created || 0) - (b.created || 0); })
+        };
+    }
+
     // Traspaso al liberar (§5.5): si la nota es del que libera (o de su usuario), por defecto se borra; si es de otro,
     // se deja.
     function handoffDefault(noteBy, me) {
@@ -2635,6 +2699,8 @@
         flashInfo: flashInfo, copyOptions: copyOptions, busyBoards: busyBoards, resetConfirmText: resetConfirmText,
         reserveAction: reserveAction, eventHref: eventHref, principalRelation: principalRelation,
         sessionView: sessionView, handoffDefault: handoffDefault, expiringMine: expiringMine,
+        accessView: accessView, accessPanelHtml: accessPanelHtml, keySaveInstructions: keySaveInstructions,
+        usersAdminRows: usersAdminRows,
         setKnownUsers: setKnownUsers, authHeader: authHeader, authMode: authMode, parseStoredAuth: parseStoredAuth,
         cardProps: cardProps, propIcon: propIcon, benchTagHtml: benchTagHtml,
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,

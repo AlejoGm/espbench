@@ -18,8 +18,9 @@
     <script src="/app.js"></script>
 </head>
 <body>
-<!-- Ajustes de este navegador: notificaciones, tema, lo que quedó guardado (par de reserva, tokens) y usuarios (F1:
-     quién soy, salir; la lista de users.json del master para un admin). -->
+<!-- Ajustes de este navegador: notificaciones, tema, lo que quedó guardado (par de reserva, tokens) y usuarios (F1 +
+     D15: quién soy —por clave o por Tailscale—; para un admin: pedidos de acceso, usuarios con sus logins de
+     Tailscale, rol, borrar, regenerar clave con las instrucciones para guardarla, y optional/required). -->
 <main class="app-main">
     <header class="page-h"><h1>Ajustes</h1><span class="dim">De este navegador</span></header>
     <div class="grid2">
@@ -105,37 +106,157 @@
     });
     renderSaved();
 
-    // ── Usuarios (F1): quién soy (GET /api/whoami del master), salir, y la lista (GET /api/users: rol user o admin) ──
+    // ── Usuarios (F1 + D15): quién soy (por clave o por Tailscale) y, para un admin: pedidos de acceso (Aprobar con
+    // rol / Rechazar), usuarios con sus logins de Tailscale (rol, borrar, regenerar clave) y optional/required. ──
+    var ROLES = ['user', 'admin', 'archiver', 'scheduler'];
+    function api(method, url, body) {
+        return fetch(url, {method: method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined})
+            .then(function(r) { return r.json().catch(function() { return null; }).then(function(d) { return [r.ok, r.status, d]; }); });
+    }
+    function fail(title, res) {
+        EBUi.modal({title: title, html: esc(EB.errorText(res[2], res[1])), actions: [{id: 'cancel', label: 'Cerrar'}]});
+    }
+    function roleSelect(cur, attrs) {
+        return '<select ' + attrs + '>' + ROLES.map(function(r) {
+            return '<option value="' + r + '"' + (r === cur ? ' selected' : '') + '>' + r + '</option>';
+        }).join('') + '</select>';
+    }
+    function showKey(user, key) {
+        var i = EB.keySaveInstructions(user, key);
+        var tabs = [['mac', 'Mac'], ['windows', 'Windows'], ['linux', 'Linux']];
+        var m = EBUi.modal({title: 'Clave nueva de ' + user,
+            html: '<div>Se muestra <b>una sola vez</b>. Para el CLI y los agentes (en el navegador y en los benches nuevos, Tailscale alcanza).</div>' +
+                  '<div class="key-cmd">' + esc(key) + '</div>' +
+                  '<div>En la máquina de ' + esc(user) + ', guardala en el almacén seguro del sistema:</div>' +
+                  '<div class="key-cmd">' + esc(i.cli) + '</div>' +
+                  '<div class="dim">(pide la clave sin mostrarla). O a mano:</div>' +
+                  '<div class="key-tabs">' + tabs.map(function(t, n) { return '<button class="pill sm' + (n ? '' : ' on') + '" data-tab="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>' +
+                  '<div class="key-cmd" data-cmd>' + esc(i.mac) + '</div>' +
+                  '<div class="dim">Pide la clave: pegala ahí. En un CI o un contenedor, como variables: <code>' + esc(i.env.replace(key, '<clave>')) + '</code></div>',
+            actions: [{id: 'copy', label: 'Copiar la clave', icon: 'copy'}, {id: 'cancel', label: 'Listo', primary: true}],
+            onAction: function(id, mm) { if (id === 'copy') { EBUi.copy(key); return false; } }});
+        m.body.addEventListener('click', function(e) {
+            var b = e.target.closest('[data-tab]');
+            if (!b) return;
+            m.body.querySelectorAll('[data-tab]').forEach(function(x) { x.classList.toggle('on', x === b); });
+            m.body.querySelector('[data-cmd]').textContent = i[b.dataset.tab];
+        });
+    }
+
     function renderUsers() {
         var me = document.getElementById('me'), list = document.getElementById('users-list');
         fetch('/api/whoami').then(function(r) { return r.json().catch(function() { return {}; }); }).then(function(w) {
-            var u = EBAuth.user();
+            var u = EBAuth.user(), ts = w.tailscale;
             if (!u) {
+                var v = EB.accessView(w);
                 me.innerHTML = '<div class="setting"><i class="ti ti-user" aria-hidden="true"></i><div class="tx"><b>Sin usuario</b>' +
-                    '<span>' + (w.mode ? 'El master tiene usuarios (mode ' + esc(w.mode) + ')' + (w.login ? ': hace falta entrar para ver los benches' : '') :
-                                         'Este master todavía no recibió users.json (`espbench users push`)') + '</span></div>' +
-                    '<button class="pill sm" id="login">Entrar</button></div>';
+                    '<span>' + (ts ? 'Te vemos por Tailscale como ' + esc(ts.login) + (v.state === 'pending' ? ': tu pedido de acceso está pendiente' : ': pedí acceso arriba') + '. ' : '') +
+                    (w.mode ? 'El master tiene usuarios (mode ' + esc(w.mode) + ')' + (w.login ? ': hace falta entrar para ver los benches' : '') :
+                              'Este master todavía no tiene users.json') + '</span></div>' +
+                    '<button class="pill sm" id="login">Entrar con clave</button></div>';
                 document.getElementById('login').onclick = function() { EBAuth.ask(); };
                 list.innerHTML = '';
                 return;
             }
+            var how = w.via === 'tailscale' ? 'por Tailscale (' + esc((ts || {}).login || '') + ')' : 'con clave';
             me.innerHTML = '<div class="setting">' + EB.avatarHtml(u) + '<div class="tx"><b>' + esc(u) + '</b><span>' +
                 (w.role ? 'Rol ' + esc(w.role) : (w.error ? 'La clave guardada no vale en este master' : 'Sin rol en este master')) +
-                (w.mode ? ' · mode ' + esc(w.mode) : '') + '</span></div><button class="pill sm" id="logout">Salir</button></div>';
-            document.getElementById('logout').onclick = function() { EBAuth.logout(); };
+                ' · ' + how + (w.mode ? ' · mode ' + esc(w.mode) : '') + '</span></div>' +
+                (EBAuth.login() ? '<button class="pill sm" id="logout">Salir</button>' : '') + '</div>';
+            var lo = document.getElementById('logout');
+            if (lo) lo.onclick = function() { EBAuth.logout(); };
             if (w.role !== 'admin') { list.innerHTML = ''; return; }
-            fetch('/api/users').then(function(r) { return r.ok ? r.json() : null; }).then(function(d) {
+            Promise.all([fetch('/api/users').then(function(r) { return r.ok ? r.json() : null; }),
+                         fetch('/api/access/requests').then(function(r) { return r.ok ? r.json() : {requests: []}; })]).then(function(res) {
+                var d = res[0];
                 if (!d) { list.innerHTML = '<div class="dim">No se pudo leer la lista de usuarios.</div>'; return; }
-                list.innerHTML = '<div class="dim" style="margin:10px 0 6px">users.json v' + esc(d.version) + ' · mode ' + esc(d.mode) +
-                    (d.updated_by ? ' · ' + esc(d.updated_by) : '') + '. Altas y bajas: <code>espbench users add</code> + <code>push</code>.</div>' +
-                    Object.keys(d.users).sort().map(function(n) {
-                        var x = d.users[n];
-                        return '<div class="setting">' + EB.avatarHtml(n) + '<div class="tx"><b>' + esc(n) + '</b><span>' + esc(x.role) +
-                            (x.name ? ' · ' + esc(x.name) : '') + (x.disabled ? ' · deshabilitado' : '') + '</span></div></div>';
-                    }).join('');
+                var rows = EB.usersAdminRows(d, res[1].requests, w.user);
+                var sync = (d.sync || []).map(function(x) {
+                    return esc(x.bench) + (x.in_sync ? ' ✓' : x.error ? ' ✗ ' + esc(x.message || x.error) : ' (v' + esc(x.version == null ? '—' : x.version) + ')');
+                }).join(' · ');
+                EBUi.patch(list,
+                    '<div class="setting"><i class="ti ti-lock" aria-hidden="true"></i><div class="tx"><b>Login obligatorio</b>' +
+                    '<span>optional: lo de antes sigue andando · required: todo pedido con usuario (también leer)</span></div>' +
+                    '<button class="switch" data-act="mode" role="switch" aria-checked="' + (d.mode === 'required') + '" aria-label="required"></button></div>' +
+                    (rows.pending.length ? '<h3 style="margin:14px 0 4px">Pedidos de acceso</h3>' + rows.pending.map(function(r) {
+                        return '<div class="uadm-row" data-key="req-' + esc(r.id) + '" data-req="' + esc(r.id) + '">' + EB.avatarHtml(r.user) +
+                            '<div class="tx"><b>' + esc(r.user) + (r.name ? ' · ' + esc(r.name) : '') + '</b><span>' + esc(r.login) +
+                            (r.node ? ' · desde ' + esc(r.node) : '') + (r.note ? ' · “' + esc(r.note) + '”' : '') + '</span></div>' +
+                            roleSelect('user', 'data-role') +
+                            '<button class="pill sm" data-act="approve"><i class="ti ti-check" aria-hidden="true"></i>Aprobar</button>' +
+                            '<button class="pill sm" data-act="reject">Rechazar</button></div>';
+                    }).join('') : '') +
+                    '<h3 style="margin:14px 0 4px">Usuarios</h3><div class="dim">users.json v' + esc(d.version) + (sync ? ' · ' + sync : '') + '</div>' +
+                    rows.users.map(function(x) {
+                        return '<div class="uadm-row" data-key="u-' + esc(x.name) + '" data-user="' + esc(x.name) + '">' + EB.avatarHtml(x.name) +
+                            '<div class="tx"><b>' + esc(x.name) + (x.display ? ' · ' + esc(x.display) : '') + (x.disabled ? ' (deshabilitado)' : '') + '</b>' +
+                            '<span>' + (x.logins.length ? 'Tailscale: ' + x.logins.map(esc).join(', ') : 'sin Tailscale') + '</span></div>' +
+                            (x.system ? '<span class="dim">bench-master</span>' :
+                                roleSelect(x.role, 'data-act="role"' + (x.me ? ' disabled title="Lo cambia otro admin"' : '')) +
+                                '<button class="pill sm" data-act="key" title="Regenerar la clave (para el CLI y los agentes)"><i class="ti ti-key" aria-hidden="true"></i>Clave</button>' +
+                                (x.me ? '' : '<button class="icon-btn" data-act="rm" title="Borrar"><i class="ti ti-trash"></i></button>')) +
+                            '</div>';
+                    }).join(''));
             });
         });
     }
+
+    document.getElementById('users-list').addEventListener('change', function(e) {
+        var sel = e.target.closest('select[data-act="role"]');
+        if (!sel) return;
+        var user = sel.closest('[data-user]').dataset.user;
+        api('POST', '/api/users/' + encodeURIComponent(user) + '/role', {role: sel.value})
+            .then(function(res) { if (!res[0]) fail('Rol', res); renderUsers(); });
+    });
+    document.getElementById('users-list').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-act]');
+        if (!b || b.tagName === 'SELECT') return;
+        var act = b.dataset.act, row = b.closest('[data-user],[data-req]');
+        if (act === 'mode') {
+            var to = b.getAttribute('aria-checked') === 'true' ? 'optional' : 'required';
+            EBUi.modal({title: 'Login ' + (to === 'required' ? 'obligatorio' : 'opcional'),
+                html: to === 'required' ? 'Todo pedido (también leer y el log en vivo) va a necesitar usuario, en el master y en todos los benches. Quien no tenga usuario ni clave queda afuera.'
+                                        : 'Lo de antes (el par y el token de la API) vuelve a andar y las lecturas quedan abiertas.',
+                actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: to, primary: true}],
+                onAction: function(id, m) {
+                    if (id !== 'go') return;
+                    api('POST', '/api/users/mode', {mode: to}).then(function(res) { m.close(); if (!res[0]) fail('Modo', res); renderUsers(); });
+                    return false;
+                }});
+            return;
+        }
+        if (act === 'approve' || act === 'reject') {
+            var id = row.dataset.req;
+            var body = act === 'approve' ? {role: row.querySelector('[data-role]').value} : null;
+            api('POST', '/api/access/requests/' + encodeURIComponent(id) + '/' + act, body)
+                .then(function(res) { if (!res[0]) fail(act === 'approve' ? 'Aprobar' : 'Rechazar', res); renderUsers(); });
+            return;
+        }
+        var user = row && row.dataset.user;
+        if (act === 'key') {
+            EBUi.modal({title: 'Regenerar la clave de ' + user, html: 'La clave anterior deja de valer (el CLI y los agentes que la usen). En el navegador y en los benches nuevos, Tailscale alcanza.',
+                actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Regenerar', icon: 'key', primary: true}],
+                onAction: function(id, m) {
+                    if (id !== 'go') return;
+                    api('POST', '/api/users/' + encodeURIComponent(user) + '/reset-key').then(function(res) {
+                        m.close();
+                        if (!res[0]) { fail('Clave', res); return; }
+                        showKey(user, res[2].key);
+                    });
+                    return false;
+                }});
+        }
+        if (act === 'rm') {
+            EBUi.modal({title: 'Borrar ' + user, html: user + ' deja de poder entrar (en el master y en todos los benches).',
+                actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Borrar', icon: 'trash', danger: true}],
+                onAction: function(id, m) {
+                    if (id !== 'go') return;
+                    api('DELETE', '/api/users/' + encodeURIComponent(user)).then(function(res) { m.close(); if (!res[0]) fail('Borrar', res); renderUsers(); });
+                    return false;
+                }});
+        }
+    });
+    setInterval(function() { if (!document.querySelector('.ui-modal')) renderUsers(); }, 30000);
     renderUsers();
     window.addEventListener('eb-auth', renderUsers);
 </script>

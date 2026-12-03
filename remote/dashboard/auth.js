@@ -33,10 +33,23 @@
         function read(k) { try { return env.storage.getItem(k) || ''; } catch (e) { return ''; } }
         function write(k, v) { try { if (v) env.storage.setItem(k, v); else env.storage.removeItem(k); } catch (e) {} }
 
+        // D15: la persona que el master (o el bench) reconoce por Tailscale, sin clave: lo que dijo api/whoami.
+        var tsIdentity = null;
+
         function login() { return EBl.parseStoredAuth(read(AUTH_KEY)); }
         function token() { return read(TOKEN_KEY); }
         function header() { return EBl.authHeader(login(), token()); }
-        function user() { var a = login(); return a ? a.user : ''; }
+        function user() {
+            var a = login();
+            if (a) return a.user;
+            return tsIdentity && tsIdentity.principal ? tsIdentity.principal : '';
+        }
+        // whoami sin Authorization: si dice que soy alguien por Tailscale (o por el master), ese soy (sin login).
+        function setIdentity(w) {
+            tsIdentity = w && w.principal && (w.via === 'tailscale' || w.via === 'master') ? w : null;
+            return tsIdentity;
+        }
+        function identity() { return tsIdentity; }
 
         function mode() {
             if (!modeP) modeP = Promise.resolve().then(env.version).then(EBl.authMode, function () { return EBl.authMode(null); });
@@ -102,6 +115,7 @@
         }
 
         return {fetch: authFetch, passiveFetch: passiveFetch, token: token, header: header, user: user, login: login,
+                setIdentity: setIdentity, identity: identity,
                 mode: mode, wsUrl: wsUrl, ask: ask, logout: logout, withAuth: withAuth};
     }
 
@@ -173,17 +187,25 @@
     var whoCache = null;
     function whoami() {
         if (!whoCache) {
-            whoCache = auth.login()
-                ? nativeFetch('api/whoami', auth.withAuth({}, auth.header()))
-                    .then(function (r) { return r.ok ? r.json() : {error: r.status}; })
-                    .catch(function () { return {}; })
-                : Promise.resolve({});
+            // Siempre: sin login, el master (o el bench) puede reconocerme por Tailscale (D15)
+            whoCache = nativeFetch('api/whoami', auth.withAuth({}, auth.header()))
+                .then(function (r) { return r.ok ? r.json() : {error: r.status}; })
+                .catch(function () { return {}; })
+                .then(function (w) {
+                    var before = auth.user();
+                    if (!auth.login()) auth.setIdentity(w);
+                    if (auth.user() !== before) {
+                        try { root.dispatchEvent(new Event('eb-auth')); } catch (e) {}
+                    }
+                    return w;
+                });
         }
         return whoCache;
     }
+    auth.whoami = function (fresh) { if (fresh) whoCache = null; return whoami(); };
 
     function loadUsers() {
-        if (!auth.login()) return;
+        if (!auth.user()) return;
         nativeFetch('api/users', auth.withAuth({}, auth.header()))
             .then(function (r) { return r.ok ? r.json() : null; })
             .then(function (d) { if (d && d.users) EB.setKnownUsers(d.users); })
@@ -210,6 +232,7 @@
                 el.innerHTML = '<i class="ti ti-login" aria-hidden="true"></i> Entrar';
                 el.title = 'Entrar con tu usuario del bench';
                 el.onclick = function () { auth.ask(); };
+                whoami().then(function (w) { if (auth.user()) renderWho(); });     // ¿me reconoce por Tailscale?
                 return;
             }
             el.innerHTML = EB.avatarHtml(u) + '<span class="eb-who-name">' + EB.escapeHtml(u) + '</span><span class="chev"> ▾</span>';
@@ -222,10 +245,20 @@
                     el.title = u + (w && w.role ? ' · ' + w.role : '');
                     el.classList.remove('bad');
                 }
+                var ts = !auth.login() && auth.identity();
+                if (ts && ts.tailscale) el.title += ' · por Tailscale (' + ts.tailscale.login + ')';
                 el.onclick = function () {
-                    var items = [{id: 'role', icon: 'user', label: (w && w.role ? 'Rol: ' + w.role : 'Rol: —')},
-                                 {id: 'logout', icon: 'logout', label: 'Salir'}];
-                    var pick = function (id) { if (id === 'logout') auth.logout(); };
+                    var items = [{id: 'role', icon: 'user', label: (w && w.role ? 'Rol: ' + w.role : 'Rol: —')}];
+                    if (ts) {
+                        items.push({id: 'ts', icon: 'shield-check', label: 'Por Tailscale' + (ts.tailscale ? ': ' + ts.tailscale.login : '')});
+                        items.push({id: 'login', icon: 'key', label: 'Entrar con clave…'});
+                    } else {
+                        items.push({id: 'logout', icon: 'logout', label: 'Salir'});
+                    }
+                    var pick = function (id) {
+                        if (id === 'logout') auth.logout();
+                        if (id === 'login') auth.ask();
+                    };
                     if (root.EBUi && EBUi.menu) EBUi.menu(el, items, pick);
                     else if (confirm('¿Salir (' + u + ')?')) auth.logout();
                 };
@@ -233,6 +266,7 @@
         });
     }
 
+    whoami();                       // temprano: el resto de la página ya sabe quién soy cuando lo pregunta
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', renderWho);
     else renderWho();
 
