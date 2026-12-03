@@ -115,10 +115,43 @@ class FlashAuth:
     session: Optional[str] = None     # sesión de agente (F2): el lock del flash muere con ella
 
 
-def flash_auth(header: dict, cfg: dict) -> FlashAuth:
+def _person_user(header: dict, peer: Optional[str]):
+    """D15: sin user/key, la persona de Tailscale de la IP que se conectó (auth.tailscale: whois) si es un usuario
+    de users.json. None si no hay (sin tailscaled, un nodo con tag, nadie con ese login)."""
+    if not peer or not auth.tailscale.enabled:
+        return None
+    try:
+        doc = users.load()
+        if doc is None:
+            return None
+        ident = auth.identify(None, header.get("agent"), person=lambda: auth.tailscale.identify(peer, {}))
+    except (users.UsersConfigError, auth.Denied, auth.AuthConfigError):
+        return None
+    return ident if ident.is_user else None
+
+
+def _with_session(header: dict, ident) -> Optional[str]:
+    sid = str(header.get("session") or "").strip() or None
+    if sid:
+        try:
+            sessions.touch(sid, ident.principal)
+        except sessions.SessionError as e:
+            raise RequestRejected({"ok": False, "error": e.error, "message": e.message})
+    return sid
+
+
+def flash_auth(header: dict, cfg: dict, peer: Optional[str] = None) -> FlashAuth:
     """docs/specs/bench-v3.md §4.2: si el header trae `user` + `key` (y opcional `agent`), se validan contra
-    users.json y reemplazan al token y al par. Si no, el camino de siempre (token + lock_user/lock_token), que en
-    mode required solo vale con el api_token (admin heredado, §4.7)."""
+    users.json y reemplazan al token y al par. Si no, la persona de Tailscale de `peer` (D15) si es un usuario. Si
+    no, el camino de siempre (token + lock_user/lock_token), que en mode required solo vale con el api_token (admin
+    heredado, §4.7)."""
+    if not (header.get("user") or header.get("key")):
+        ident = _person_user(header, peer)
+        if ident is not None:
+            if auth.allowed(ident, "write") is not None:
+                raise RequestRejected({"ok": False, "error": "forbidden",
+                                       "message": f"{ident.principal} ({ident.role}) no puede flashear"})
+            return FlashAuth(ident.principal, locks.AUTH_TOKEN, "tailscale", _with_session(header, ident))
     if header.get("user") or header.get("key"):
         try:
             doc = users.load()
@@ -137,13 +170,7 @@ def flash_auth(header: dict, cfg: dict) -> FlashAuth:
         if auth.allowed(ident, "write") is not None:
             raise RequestRejected({"ok": False, "error": "forbidden",
                                    "message": f"{ident.principal} ({ident.role}) no puede flashear"})
-        sid = str(header.get("session") or "").strip() or None
-        if sid:
-            try:
-                sessions.touch(sid, ident.principal)
-            except sessions.SessionError as e:
-                raise RequestRejected({"ok": False, "error": e.error, "message": e.message})
-        return FlashAuth(ident.principal, locks.AUTH_TOKEN, "user", sid)
+        return FlashAuth(ident.principal, locks.AUTH_TOKEN, "user", _with_session(header, ident))
     if users.mode() == "required":
         token = flash_token(cfg)
         if not token or not auth.same_secret(str(header.get("token") or ""), token):
@@ -517,7 +544,11 @@ def handle_control(sock, cfg: dict, mon, device: Device, tools: Optional[FlashTo
 
     try:
         header = recv_msg(sock)
-        who = flash_auth(header, cfg)
+        try:
+            peer = sock.getpeername()[0]
+        except (OSError, TypeError, IndexError):
+            peer = None                     # socketpair de los tests: sin IP
+        who = flash_auth(header, cfg, peer)
         action = validate_action(header)
         lock_store = LockStore(device.tty_name, device.mac)
         user, token = who.user, who.token

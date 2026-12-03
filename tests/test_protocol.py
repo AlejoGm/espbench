@@ -693,3 +693,24 @@ def test_flash_claims_a_hold_of_the_waiting_principal(esp_base):
     assert msgs[0]["error"] == "device_locked" and "espera" in msgs[0]["message"]
     assert final(request(_user_header(payload, "alejo", keys["alejo"]), payload))["ok"]
     assert _flash_lock(esp_base) == ("alejo", "~auth")
+
+
+# ---------- D15: el flash por la persona de Tailscale (sin user/key) ----------
+
+def test_flash_as_the_tailscale_person(esp_base, monkeypatch):
+    import common
+    from server import auth, tsid
+    doc, _ = common.users_change(common.empty_users_doc(), "add", "alejo", tailscale=["alejo@sensify.com"],
+                                 with_key=False)
+    (esp_base / "meta").mkdir(exist_ok=True)
+    (esp_base / "meta" / "users.json").write_text(json.dumps(doc))
+    whois = {"100.101.1.2": {"Node": {"Tags": []}, "UserProfile": {"LoginName": "alejo@sensify.com"}},
+             "100.101.9.9": {"Node": {"Tags": ["tag:bench"]}, "UserProfile": {"LoginName": "tagged-devices"}}}
+    monkeypatch.setattr(auth, "tailscale", tsid.TailscaleIdentity(whois=whois.get, self_ips=lambda: set()))
+    h = flash_header(b"", agent="ci")
+    del h["lock_user"], h["lock_token"]
+    who = protocol.flash_auth(h, CFG, "100.101.1.2")
+    assert (who.user, who.token, who.how) == ("alejo/ci", "~auth", "tailscale")
+    tagged = protocol.flash_auth(h, CFG, "100.101.9.9")       # un nodo con tag y sin par: el camino de siempre
+    assert (tagged.how, tagged.user) == ("pair", "")           # (después, LockStore: lock_credentials_required)
+    assert protocol.flash_auth(flash_header(b""), CFG, "100.101.9.9").how == "pair"

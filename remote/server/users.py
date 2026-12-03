@@ -21,6 +21,9 @@ CLI (lo llama `espbench-admin users`, como root):
     python -m server.users reset|rm|disable|enable <usuario>
     python -m server.users role <usuario> <rol>
     python -m server.users mode optional|required
+    python -m server.users add <usuario> --tailscale <login> [--no-key]   # D15: la persona por Tailscale
+    python -m server.users tailscale <usuario> [<login>...]
+    python -m server.users import <users.json>                            # bootstrap D15: sin mirar la versión
 """
 import contextlib
 import datetime as dt
@@ -101,10 +104,10 @@ def verify(doc: dict, name: str, key: str) -> Optional[dict]:
     """La entrada del usuario si la clave es la suya (deshabilitado incluido: lo decide quien llama), o None.
     Tiempo constante: con un usuario que no existe se compara igual contra un hash de mentira."""
     entry = doc["users"].get(name) if isinstance(name, str) else None
-    expected = entry["key_sha256"] if entry else _DUMMY_SHA
+    expected = (entry or {}).get("key_sha256") or _DUMMY_SHA       # sin clave (solo Tailscale, D15): nunca
     given = common.hash_user_key(key if isinstance(key, str) else "")
     ok = hmac.compare_digest(given.encode("ascii"), expected.encode("ascii"))
-    return entry if ok and entry is not None else None
+    return entry if ok and entry is not None and entry.get("key_sha256") else None
 
 
 # ---------- escritura ----------
@@ -170,15 +173,28 @@ def replace(new_doc, by: Optional[str] = None) -> dict:
 
 
 def change(op: str, name: str, role: Optional[str] = None, by: Optional[str] = None,
-           display: Optional[str] = None) -> Tuple[dict, Optional[str]]:
+           display: Optional[str] = None, tailscale=None, with_key: bool = True) -> Tuple[dict, Optional[str]]:
     """add | reset | rm | role | disable | enable | mode sobre el archivo (lo crea en `optional` si no existe).
     Devuelve (documento, clave nueva o None): la clave se muestra una sola vez."""
     with _exclusive():
         cur = load() or common.empty_users_doc()
-        doc, key = common.users_change(cur, op, name, role=role, by=by, now=_now(), display=display)
+        doc, key = common.users_change(cur, op, name, role=role, by=by, now=_now(), display=display,
+                                       tailscale=tailscale, with_key=with_key)
         _write(doc)
     taglog.info(TAG, f"users {op} {name}" + (f" ({role})" if role else "") + f" → v{doc['version']}")
     return doc, key
+
+
+def import_file(path, by: Optional[str] = None) -> dict:
+    """`espbench-admin users import <archivo>` (root, en la Pi): reemplaza users.json por ese, **sin** mirar la
+    versión. Es el paso único del bootstrap de D15: un bench con un users.json que no tiene al usuario `master` no
+    le acepta el push a bench-master; con el users.json del master (que sí lo tiene) importado, los siguientes los
+    hace el master solo."""
+    doc = common.validate_users_doc(json.loads(pathlib.Path(path).read_text(encoding="utf-8")))
+    with _exclusive():
+        _write(doc)
+    taglog.info(TAG, f"users.json importado de {path}: v{doc['version']}" + (f" por {by}" if by else ""))
+    return doc
 
 
 # ---------- CLI (espbench-admin users) ----------
@@ -190,7 +206,9 @@ def _print_list(doc: Optional[dict]) -> None:
     print(f"users.json v{doc['version']} · mode {doc['mode']}"
           + (f" · {doc['updated']} por {doc['updated_by']}" if doc.get("updated") else ""))
     for name, u in sorted(doc["users"].items()):
-        print(f"  {name:<20} {u['role']:<10} {u.get('name') or ''}{'  (deshabilitado)' if u.get('disabled') else ''}")
+        ts = ", ".join(u.get("tailscale") or [])
+        print(f"  {name:<20} {u['role']:<10} {u.get('name') or ''}{'  (deshabilitado)' if u.get('disabled') else ''}"
+              + (f"  tailscale: {ts}" if ts else "") + ("" if u.get("key_sha256") else "  (sin clave)"))
 
 
 def main(argv=None) -> int:
@@ -201,6 +219,13 @@ def main(argv=None) -> int:
     sp.add_argument("name")
     sp.add_argument("--role", default="user", choices=common.USER_ROLES)
     sp.add_argument("--name", dest="display", help="nombre para mostrar")
+    sp.add_argument("--tailscale", action="append", metavar="LOGIN", help="login de Tailscale de la persona (D15)")
+    sp.add_argument("--no-key", action="store_true", help="sin clave: solo por Tailscale")
+    sp = sub.add_parser("tailscale", help="los logins de Tailscale de un usuario (reemplaza; sin logins, los saca)")
+    sp.add_argument("name")
+    sp.add_argument("logins", nargs="*")
+    sp = sub.add_parser("import", help="reemplaza users.json por un archivo, sin mirar la versión (bootstrap D15)")
+    sp.add_argument("file")
     sp = sub.add_parser("list", help="usuarios y roles (sin claves)")
     sp.add_argument("--json", action="store_true")
     for op, help_ in (("reset", "clave nueva (la vieja deja de valer)"), ("rm", "baja"),
@@ -225,8 +250,14 @@ def main(argv=None) -> int:
             doc, _ = change("mode", a.mode, by=by)
             print(f"mode {doc['mode']} (users.json v{doc['version']})")
             return 0
-        doc, key = change(a.op, a.name, role=getattr(a, "role", None), by=by, display=getattr(a, "display", None))
-    except (UsersError, UsersConfigError) as e:
+        if a.op == "import":
+            doc = import_file(a.file, by=by)
+            print(f"users.json importado: v{doc['version']} ({len(doc['users'])} usuarios, mode {doc['mode']})")
+            return 0
+        logins = getattr(a, "logins", None) if a.op == "tailscale" else getattr(a, "tailscale", None)
+        doc, key = change(a.op, a.name, role=getattr(a, "role", None), by=by, display=getattr(a, "display", None),
+                          tailscale=logins, with_key=not getattr(a, "no_key", False))
+    except (UsersError, UsersConfigError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(f"{a.op} {a.name}: users.json v{doc['version']} (mode {doc['mode']})")

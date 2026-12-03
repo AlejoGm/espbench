@@ -16,16 +16,22 @@ Dos fuentes, las dos opcionales y releídas en cada pedido (crearlas o cambiarla
 decide por rol y modo (tabla de §4.4):
 
     need       roles                      sin credencial
-    read       todos                      sí, salvo mode required
+    read       todos (master incluido)    sí, salvo mode required
     write      user, admin                como siempre: si hay api_token, no (lo pide); sin token, sí (el par)
     meta       user, admin                ídem
     admin      admin                      ídem
-    users_read user, admin                no
-    users      admin                      no
-    archive    admin, archiver            no
+    users_read user, admin, master        no
+    users      admin, master              no   (master: el dueño de users.json, D15)
+    archive    admin, archiver, master    no
     hold       admin, scheduler           no   (lock de espera de la cola, F4/D11)
 
 `mode: required` → toda credencial ausente es 401, también para leer (D3). Sin users.json, todo como antes.
+
+Tailscale (D15, tsid.py): sin Bearer, la persona detrás del pedido sale de Tailscale (whois de la IP del que llama,
+o los headers de `tailscale serve` si el pedido viene del propio nodo) y se busca en el `tailscale: [logins]` de
+users.json. Un nodo con tag no es una persona. bench-master (rol `master`) habla por una persona con
+`X-Espbench-On-Behalf: <usuario>` (+ `X-Espbench-Agent`): solo se acepta de ese rol. `identify_request(headers,
+peer)` junta todo; `Identity.via` dice cómo se identificó: key | tailscale | master.
 """
 import dataclasses
 import hmac
@@ -34,20 +40,24 @@ import threading
 import time
 from typing import Dict, Optional, Tuple
 
-from server import paths, users
+from server import paths, tsid, users
 import common  # noqa: E402  (en el path: lo pone users.py, como protocol.py)
+
+# Identidad por Tailscale del proceso (api.py lo prende con tsid.from_env(); los tests lo cambian). Apagada por
+# defecto: el proceso de cada placa (protocol.py) y las herramientas no hacen whois si no se pide.
+tailscale = tsid.DISABLED
 
 ADMIN_TOKEN_PRINCIPAL = "admin-token"
 TICKET_TTL_S = 30.0
 
 _ROLES = {
-    "read": ("user", "admin", "archiver", "scheduler"),
+    "read": ("user", "admin", "archiver", "scheduler", "master"),
     "write": ("user", "admin"),
     "meta": ("user", "admin"),
     "admin": ("admin",),
-    "users_read": ("user", "admin"),
-    "users": ("admin",),
-    "archive": ("admin", "archiver"),
+    "users_read": ("user", "admin", "master"),
+    "users": ("admin", "master"),
+    "archive": ("admin", "archiver", "master"),
     "hold": ("admin", "scheduler"),
 }
 # Sin credencial (y sin mode required): True = sí; "token" = como siempre (solo si el bench no tiene api_token);
@@ -79,6 +89,8 @@ class Identity:
     mode: Optional[str] = None       # mode de users.json al identificar (None = sin archivo)
     has_token: bool = False          # el bench tiene api_token
     session: Optional[str] = None    # sesión de agente (X-Espbench-Session, F2): la pone api._who
+    via: Optional[str] = None        # cómo: key (usuario:clave) | tailscale | master (On-Behalf) — D15
+    person: Optional[tsid.Person] = None   # la persona de Tailscale (aunque no tenga usuario: pedir acceso)
 
     @property
     def principal(self) -> Optional[str]:
@@ -107,7 +119,8 @@ class Identity:
 
     def public(self) -> dict:
         return {"principal": self.principal, "user": self.user if self.authenticated else None, "agent": self.agent,
-                "role": self.role, "auth": self.method if self.authenticated else None, "mode": self.mode}
+                "role": self.role, "auth": self.method if self.authenticated else None, "mode": self.mode,
+                "via": self.via, "tailscale": self.person.public() if self.person else None}
 
 
 def read_token() -> str:
@@ -164,26 +177,59 @@ def check_user(doc: dict, name, key, agent=None, mode: Optional[str] = None, has
         raise Denied(401, "auth", "usuario o clave incorrectos")
     if entry.get("disabled"):
         raise Denied(401, "auth", f"el usuario {name} está deshabilitado")
+    return Identity("user", user=name, agent=_clean_agent(agent), role=entry["role"], mode=mode, has_token=has_token,
+                    via="key")
+
+
+def _clean_agent(agent) -> Optional[str]:
     agent = agent.strip() or None if isinstance(agent, str) else None
     if agent is not None and not common.valid_agent_name(agent):
         raise Denied(400, "bad_request", f"nombre de agente inválido: {agent!r} (a-z, 0-9, '.', '_', '-'; hasta 48)")
-    return Identity("user", user=name, agent=agent, role=entry["role"], mode=mode, has_token=has_token)
+    return agent
 
 
-def identify(authorization=None, agent=None) -> Identity:
+def _as_user(doc: dict, name: str, agent, mode, has_token, via: str, person=None) -> Identity:
+    entry = doc["users"].get(name) if doc else None
+    if entry is None or entry.get("disabled"):
+        raise Denied(401, "auth", f"el usuario {name} no existe o está deshabilitado")
+    return Identity("user", user=name, agent=_clean_agent(agent), role=entry["role"], mode=mode, has_token=has_token,
+                    via=via, person=person)
+
+
+def identify(authorization=None, agent=None, person=None, on_behalf=None) -> Identity:
     """Quién es el pedido. Denied si vino una credencial que no vale; AuthConfigError si el token o users.json
-    no se pueden leer."""
+    no se pueden leer. `person`: la persona de Tailscale (o una función que la da: el whois solo corre si no hay
+    Bearer). `on_behalf`: X-Espbench-On-Behalf (solo vale si el Bearer es de rol `master`)."""
     token = read_token()
     doc = read_users()
     mode = doc["mode"] if doc else None
     value = bearer_value(authorization)
+    on_behalf = (on_behalf or "").strip() or None if isinstance(on_behalf, (str, type(None))) else None
     if value is None or value == "":
-        return Identity("none", mode=mode, has_token=bool(token))
+        if on_behalf:
+            raise Denied(401, "auth", "X-Espbench-On-Behalf sin credencial: solo bench-master (rol master) lo manda")
+        p = person() if callable(person) else person
+        name = common.user_by_tailscale(doc, p.login) if (p is not None and doc) else None
+        if name is not None:
+            try:
+                return _as_user(doc, name, agent, mode, bool(token), "tailscale", p)
+            except Denied:
+                pass                                # deshabilitado: como si no tuviera usuario
+        return Identity("none", mode=mode, has_token=bool(token), person=p)
     if token and same_secret(value, token):
-        return Identity("token", user=ADMIN_TOKEN_PRINCIPAL, role="admin", mode=mode, has_token=True)
+        if on_behalf:
+            raise Denied(403, "forbidden", "X-Espbench-On-Behalf es solo del rol master")
+        return Identity("token", user=ADMIN_TOKEN_PRINCIPAL, role="admin", mode=mode, has_token=True, via="token")
     if doc is not None and ":" in value:
         name, _, key = value.partition(":")
-        return check_user(doc, name, key, agent, mode, bool(token))
+        ident = check_user(doc, name, key, None if on_behalf else agent, mode, bool(token))
+        if on_behalf:
+            if ident.role != "master":
+                raise Denied(403, "forbidden", f"X-Espbench-On-Behalf es solo del rol master ({name} es {ident.role})")
+            if not common.valid_user_name(on_behalf):
+                raise Denied(400, "bad_request", f"X-Espbench-On-Behalf inválido: {on_behalf!r}")
+            return _as_user(doc, on_behalf, agent, mode, bool(token), "master")
+        return ident
     if not token and doc is None:
         return Identity("none", mode=mode)          # como siempre: sin token configurado el Bearer no se mira
     if not token and mode == "optional":
@@ -214,6 +260,22 @@ def allowed(ident: Identity, need: str) -> Optional[Denied]:
                                "(Authorization: Bearer <usuario>:<clave>)")
 
 
+def identify_request(headers, peer: Optional[str] = None, authorization=None) -> Identity:
+    """identify con todo lo del pedido: Authorization (o `authorization` si viene aparte), X-Espbench-Agent,
+    X-Espbench-On-Behalf y la persona de Tailscale del par (`auth.tailscale`, solo si no hay Bearer). `headers`:
+    cualquier mapping con nombres en minúsculas (los de Starlette lo son)."""
+    headers = headers if headers is not None else {}
+    get = headers.get
+    authz = authorization if authorization is not None else get("authorization")
+    return identify(authz, get("x-espbench-agent"), person=lambda: tailscale.identify(peer, headers),
+                    on_behalf=get("x-espbench-on-behalf"))
+
+
+def _peer(source) -> Optional[str]:
+    client = getattr(source, "client", None)
+    return getattr(client, "host", None)
+
+
 def _source_headers(source) -> Tuple[Optional[str], Optional[str]]:
     """(authorization, agente) de un str (el header), un Request de FastAPI o cualquier cosa con .headers."""
     if source is None or isinstance(source, str):
@@ -230,6 +292,8 @@ def require(source=None, need: str = "read", agent=None) -> Identity:
     `require_http`."""
     if isinstance(source, Identity):
         ident = source
+    elif source is not None and not isinstance(source, str) and getattr(source, "headers", None) is not None:
+        ident = identify_request(source.headers, _peer(source))
     else:
         authorization, hdr_agent = _source_headers(source)
         ident = identify(authorization, agent if agent is not None else hdr_agent)

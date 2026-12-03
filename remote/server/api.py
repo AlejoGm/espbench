@@ -26,7 +26,7 @@ from fastapi import Body, FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from server import auth, board_meta, events, history, locks, logrange, paths, runstate, sessions, taglog, users
+from server import auth, board_meta, events, history, locks, logrange, paths, runstate, sessions, taglog, tsid, users
 import common  # noqa: E402  (en el path: lo pone users.py)
 from server import update as bench_update
 from server import archive, benchinfo, benchwifi, cleanup, geo, logcat, testrun
@@ -140,6 +140,9 @@ def _users_info() -> Optional[dict]:
 # ---------- usuarios (docs/specs/bench-v3.md §4) ----------
 
 ws_tickets = auth.WsTickets()
+# D15: la persona detrás de cada pedido por Tailscale (whois de la IP del que llama). ESPBENCH_TAILSCALE_ID=off la
+# apaga. Si tailscaled no contesta, sin identidad: todo sigue con claves.
+auth.tailscale = tsid.from_env()
 
 
 @app.get("/api/whoami")
@@ -155,12 +158,7 @@ def _mode_required() -> bool:
 
 
 def _identify_http(authorization, request) -> auth.Identity:
-    try:
-        return auth.identify(authorization if isinstance(authorization, str) else None, _agent_of(request))
-    except auth.Denied as e:
-        _fail(e.status, e.error, e.message)
-    except auth.AuthConfigError as e:
-        _fail(500, "auth_config", f"auth del bench: {e}")
+    return _request_identity(authorization, request)
 
 
 @app.post("/api/ws-ticket")
@@ -188,8 +186,8 @@ async def get_users(authorization: Optional[str] = Header(None), request: Reques
 async def put_users(body: dict = Body(...), authorization: Optional[str] = Header(None), request: Request = None):
     """Reemplaza users.json entero (`espbench users push`). Rol admin del archivo que ya hay (o el api_token). Solo
     si `version` es mayor que la del bench (409 stale_version si no: un push viejo no pisa uno nuevo).
-    Bootstrap, sin users.json: con el api_token si el bench lo tiene; si no, el Bearer tiene que ser un admin del
-    archivo que llega."""
+    Bootstrap, sin users.json: con el api_token si el bench lo tiene; si no, el Bearer tiene que ser un admin (o el
+    usuario `master` de bench-master, D15) del archivo que llega."""
     try:
         cur = users.load()
     except users.UsersConfigError:
@@ -212,8 +210,8 @@ async def put_users(body: dict = Body(...), authorization: Optional[str] = Heade
             except auth.Denied as e:
                 _fail(401, "auth", f"sin users.json en el bench, el push va como un admin del archivo que se sube: "
                                    f"{e.message}")
-            if boot.role != "admin":
-                _fail(403, "forbidden", f"{name} no es admin en el archivo que se sube")
+            if boot.role not in ("admin", "master"):
+                _fail(403, "forbidden", f"{name} no es admin (ni bench-master) en el archivo que se sube")
             ident = boot
     try:
         doc = users.replace(new, by=ident.principal)
@@ -274,11 +272,32 @@ def _header(request, name: str) -> Optional[str]:
     return v if isinstance(v, str) and v.strip() else None
 
 
+def _request_identity(authorization, request) -> auth.Identity:
+    """auth.identify_request con lo del pedido: Authorization (el parámetro: los tests lo pasan aparte), agente,
+    On-Behalf y la persona de Tailscale del par (D15). Denied / AuthConfigError como HTTPException."""
+    headers = getattr(request, "headers", None)
+    try:
+        headers.get("x")
+    except AttributeError:
+        headers = {}
+    try:
+        return auth.identify_request(headers, auth._peer(request),
+                                     authorization=authorization if isinstance(authorization, str) else "")
+    except auth.Denied as e:
+        _fail(e.status, e.error, e.message)
+    except auth.AuthConfigError as e:
+        _fail(500, "auth_config", f"auth del bench: {e}")
+
+
 def _who(authorization, request=None, need: str = "write") -> auth.Identity:
-    """Quién hace el pedido y si puede (auth.require: rol y modo de users.json, api_token). Llamado directo
-    (tests), el default de Header() no es un str: cuenta como ausente. Con usuario y `X-Espbench-Session` (F2), la
-    sesión del agente: el pedido es su heartbeat (sessions.touch; la registra si es nueva) y va en `ident.session`."""
-    ident = auth.require_http(authorization if isinstance(authorization, str) else None, need, agent=_agent_of(request))
+    """Quién hace el pedido y si puede (auth: rol y modo de users.json, api_token, la persona de Tailscale, el
+    On-Behalf de bench-master). Llamado directo (tests), el default de Header() no es un str: cuenta como ausente.
+    Con usuario y `X-Espbench-Session` (F2), la sesión del agente: el pedido es su heartbeat (sessions.touch; la
+    registra si es nueva) y va en `ident.session`."""
+    ident = _request_identity(authorization, request)
+    denied = auth.allowed(ident, need)
+    if denied is not None:
+        _fail(denied.status, denied.error, denied.message)
     sid = _header(request, "x-espbench-session")
     if sid and ident.is_user:
         try:
@@ -1343,7 +1362,7 @@ class _RequireLogin:
             path = scope.get("path") or ""
             guarded = (path.startswith("/api/") or path.startswith("/ws/")) and path not in self.OPEN
             if guarded and not (scope["type"] == "http" and scope.get("method") == "OPTIONS") and _mode_required():
-                denied = self._check(scope)
+                denied = await asyncio.to_thread(self._check, scope)        # el whois de Tailscale puede tardar
                 if denied is not None:
                     if scope["type"] == "websocket":
                         await send({"type": "websocket.close", "code": 4401})
@@ -1367,7 +1386,7 @@ class _RequireLogin:
         if not sid:
             return
         try:
-            ident = auth.identify(headers.get("authorization"), headers.get("x-espbench-agent"))
+            ident = auth.identify_request(headers, (scope.get("client") or (None,))[0])
             if ident.is_user:
                 sessions.touch(sid, ident.principal, purpose=headers.get("x-espbench-purpose"),
                                host=headers.get("x-espbench-host"))
@@ -1384,7 +1403,7 @@ class _RequireLogin:
                 return None if tickets.consume(ticket) is not None else \
                     auth.Denied(401, "auth", "ticket del WebSocket inválido o vencido: pedir otro (POST /api/ws-ticket)")
         try:
-            auth.require(headers.get("authorization"), "read", agent=headers.get("x-espbench-agent"))
+            auth.require(auth.identify_request(headers, (scope.get("client") or (None,))[0]), "read")
         except auth.Denied as e:
             return e
         except auth.AuthConfigError as e:

@@ -416,3 +416,23 @@ def test_required_mode_closes_reads_and_websocket():
 
 def test_middleware_is_installed():
     assert any(m.cls is api._RequireLogin for m in api.app.user_middleware)
+
+
+def test_cli_tailscale_keyless_and_import(tmp_path):
+    """D15: alta solo por Tailscale (sin clave), cambiar los logins, e import (bootstrap: sin mirar la versión)."""
+    env = dict(os.environ, PYTHONPATH=f"{ROOT}:{ROOT / 'remote'}")
+
+    def cli(*args):
+        return subprocess.run([sys.executable, "-m", "server.users", *args], capture_output=True, text=True,
+                              env=env, cwd=ROOT / "remote")
+    r = cli("add", "alejo", "--tailscale", "Alejo@Sensify.com", "--no-key")
+    assert r.returncode == 0 and "Clave" not in r.stdout, r.stderr
+    assert users.load()["users"]["alejo"] == {"role": "user", "tailscale": ["alejo@sensify.com"]}
+    assert cli("tailscale", "alejo", "alejo@sensify.com", "alejogm@github").returncode == 0
+    assert users.load()["users"]["alejo"]["tailscale"] == ["alejo@sensify.com", "alejogm@github"]
+    assert "sin clave" in cli("list").stdout
+    doc, _ = common.users_change(common.empty_users_doc(), "add", "benchmaster", "master")
+    f = tmp_path / "master-users.json"
+    f.write_text(json.dumps(doc))                       # versión 1, menor que la del bench: import igual
+    assert cli("import", str(f)).returncode == 0
+    assert set(users.load()["users"]) == {"benchmaster"}

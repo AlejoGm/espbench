@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+tsid.py — quién es la persona detrás de un pedido, por Tailscale (docs/specs/bench-v3.md §10, D15).
+
+La tailnet ya sabe quién es cada uno: no hace falta que las personas manejen claves.
+
+- Pedido que llega del **propio nodo** (el par es 127.0.0.1 / ::1 o una IP de Tailscale de este equipo): es
+  `tailscale serve` (HTTPS en el master), que agrega `Tailscale-User-Login` y `Tailscale-User-Name`. Esos headers
+  **solo** valen si el par es el propio nodo: un miembro que le pega directo al puerto los podría mandar inventados.
+- Pedido desde **otra IP de la tailnet** (100.64.0.0/10, fd7a:115c:a1e0::/48): `whois` al tailscaled local (LocalAPI
+  por su socket, `GET /localapi/v0/whois?addr=<ip>`; si no hay socket, `tailscale whois --json <ip>`). Un nodo con
+  tag (los benches, la sensibox) no es una persona: sin identidad.
+- Cache del whois por IP (60 s). Si el whois falla o no hay tailscaled: sin identidad, y todo sigue como hasta ahora
+  (claves). Nunca rompe un pedido.
+
+`Person(login, name, node)`; `identify(peer_ip, headers)` → Person o None. Para tests, `whois` y `self_ips` se
+inyectan (sin Tailscale real).
+"""
+import dataclasses
+import http.client
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from typing import Callable, Dict, Optional, Set, Tuple
+from urllib.parse import quote
+
+CACHE_S = 60.0
+SOCKETS = ("/var/run/tailscale/tailscaled.sock", "/run/tailscale/tailscaled.sock",
+           "/Library/Tailscale/tailscaled.sock")
+_TS4 = ipaddress.ip_network("100.64.0.0/10")
+_TS6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_LOOPBACK = ("127.0.0.1", "::1", "localhost")
+
+
+@dataclasses.dataclass(frozen=True)
+class Person:
+    login: str                      # UserProfile.LoginName ("alejo@sensify.com"), en minúsculas
+    name: Optional[str] = None      # DisplayName
+    node: Optional[str] = None      # el equipo desde el que vino (si se sabe)
+    via: str = "whois"              # whois | serve (headers de `tailscale serve`)
+
+    def public(self) -> dict:
+        return {"login": self.login, "name": self.name, "node": self.node, "via": self.via}
+
+
+def in_tailnet(ip: str) -> bool:
+    try:
+        a = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    return a in (_TS4 if a.version == 4 else _TS6)
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("local-tailscaled.sock", timeout=timeout)
+        self._path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._path)
+        self.sock = s
+
+
+def _localapi(path: str, timeout: float = 2.0) -> Optional[dict]:
+    """GET a la LocalAPI de tailscaled por su socket. None si no hay socket o falla."""
+    for sock in SOCKETS:
+        if not os.path.exists(sock):
+            continue
+        try:
+            c = _UnixHTTPConnection(sock, timeout)
+            c.request("GET", path, headers={"Host": "local-tailscaled.sock"})
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+        except OSError:
+            continue
+        if r.status != 200:
+            return None
+        try:
+            return json.loads(body)
+        except ValueError:
+            return None
+    return None
+
+
+def _cli(args, timeout: float = 3.0) -> Optional[str]:
+    exe = shutil.which("tailscale") or ("/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+                                        if os.path.exists("/Applications/Tailscale.app/Contents/MacOS/Tailscale") else None)
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def default_whois(ip: str) -> Optional[dict]:
+    """El whois de tailscaled: {"Node": {...,"Tags": [...]}, "UserProfile": {"LoginName", "DisplayName"}}."""
+    data = _localapi(f"/localapi/v0/whois?addr={quote(ip)}")
+    if data is not None:
+        return data
+    out = _cli(["whois", "--json", ip])
+    try:
+        return json.loads(out) if out else None
+    except ValueError:
+        return None
+
+
+def default_self_ips() -> Set[str]:
+    """Las IPs de Tailscale de este equipo (para reconocer a `tailscale serve`)."""
+    st = _localapi("/localapi/v0/status")
+    ips = set()
+    if st and isinstance(st.get("Self"), dict):
+        ips.update(st["Self"].get("TailscaleIPs") or [])
+    if not ips:
+        out = _cli(["ip"])
+        ips.update(l.strip() for l in (out or "").splitlines() if l.strip())
+    return ips
+
+
+def person_from_whois(data) -> Optional[Person]:
+    """Una persona, o None si el nodo tiene tag (un bench, la sensibox) o el whois no dice nada útil."""
+    if not isinstance(data, dict):
+        return None
+    node = data.get("Node") or {}
+    if node.get("Tags"):
+        return None
+    prof = data.get("UserProfile") or {}
+    login = prof.get("LoginName")
+    if not isinstance(login, str) or "@" not in login or login == "tagged-devices":
+        return None
+    name = node.get("ComputedName") or node.get("Name") or None
+    return Person(login.lower(), prof.get("DisplayName") or None, (name or "").rstrip(".") or None, "whois")
+
+
+class TailscaleIdentity:
+    def __init__(self, whois: Callable[[str], Optional[dict]] = default_whois,
+                 self_ips: Callable[[], Set[str]] = default_self_ips, ttl: float = CACHE_S,
+                 now: Callable[[], float] = time.monotonic, enabled: bool = True):
+        self._whois = whois
+        self._self_ips = self_ips
+        self.ttl = ttl
+        self._now = now
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self._cache: Dict[str, Tuple[float, Optional[Person]]] = {}
+        self._mine: Optional[Tuple[float, Set[str]]] = None
+
+    def own_ips(self) -> Set[str]:
+        now = self._now()
+        with self._lock:
+            if self._mine and self._mine[0] > now:
+                return self._mine[1]
+        try:
+            ips = set(self._self_ips() or ())
+        except Exception:
+            ips = set()
+        with self._lock:
+            self._mine = (now + 300, ips)
+        return ips
+
+    def from_self(self, peer: Optional[str]) -> bool:
+        if not peer:
+            return False
+        return peer in _LOOPBACK or (in_tailnet(peer) and peer in self.own_ips())
+
+    def whois(self, ip: str) -> Optional[Person]:
+        now = self._now()
+        with self._lock:
+            hit = self._cache.get(ip)
+            if hit and hit[0] > now:
+                return hit[1]
+        try:
+            person = person_from_whois(self._whois(ip))
+        except Exception:
+            person = None                       # whois roto: sin identidad (se sigue con claves)
+        with self._lock:
+            self._cache[ip] = (now + self.ttl, person)
+        return person
+
+    def identify(self, peer: Optional[str], headers) -> Optional[Person]:
+        """`peer`: la IP del que llama (request.client.host). `headers`: con nombres en minúsculas."""
+        if not self.enabled or not peer:
+            return None
+        if self.from_self(peer):
+            login = (headers.get("tailscale-user-login") or "").strip() if headers else ""
+            if login and "@" in login:
+                name = (headers.get("tailscale-user-name") or "").strip() or None
+                return Person(login.lower(), name, None, "serve")
+            return None
+        if in_tailnet(peer):
+            return self.whois(peer)
+        return None
+
+
+DISABLED = TailscaleIdentity(enabled=False)
+
+
+def from_env() -> TailscaleIdentity:
+    """ESPBENCH_TAILSCALE_ID=off lo apaga (sin whois: todo con claves)."""
+    return TailscaleIdentity(enabled=os.environ.get("ESPBENCH_TAILSCALE_ID", "on").lower() not in ("0", "off", "no"))

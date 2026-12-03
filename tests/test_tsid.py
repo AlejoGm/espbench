@@ -1,0 +1,242 @@
+"""Identidad por Tailscale (D15, docs/specs/bench-v3.md §10): tsid.py con whois y IPs propias falsas (sin Tailscale
+real), y su uso en auth/api del bench: la persona sale del whois de la IP del que llama o de los headers de
+`tailscale serve` (solo si el par es el propio nodo), un nodo con tag no es persona, cache de 60 s, whois roto →
+claves; X-Espbench-On-Behalf solo del rol master."""
+import asyncio
+import json
+import pathlib
+import sys
+import types
+
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "remote"))
+
+from fastapi import HTTPException
+
+import common
+from server import api, auth, locks, paths, runstate, tsid
+
+ME = "100.70.248.48"          # la IP de Tailscale de este nodo (la sensibox)
+ALEJO_IP = "100.101.1.2"
+BENCH_IP = "100.101.9.9"      # un nodo con tag
+
+
+def whois_data(login, name=None, tags=None, node="alejo-mbp"):
+    return {"Node": {"ComputedName": node, "Tags": tags or []},
+            "UserProfile": {"LoginName": login, "DisplayName": name or login.split("@")[0]}}
+
+
+class FakeWhois:
+    def __init__(self, table):
+        self.table = table
+        self.calls = []
+
+    def __call__(self, ip):
+        self.calls.append(ip)
+        v = self.table.get(ip)
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+
+@pytest.fixture
+def ts(monkeypatch):
+    clock = [1000.0]
+    w = FakeWhois({ALEJO_IP: whois_data("Alejo@Sensify.com", "Alejo"),
+                   BENCH_IP: whois_data("tagged-devices", tags=["tag:bench"], node="sensipi04")})
+    ident = tsid.TailscaleIdentity(whois=w, self_ips=lambda: {ME}, now=lambda: clock[0])
+    monkeypatch.setattr(auth, "tailscale", ident)
+    return types.SimpleNamespace(ident=ident, whois=w, clock=clock)
+
+
+def users_doc(mode="optional", **spec) -> dict:
+    """spec: nombre → (rol, [logins], con_clave). Devuelve {nombre: Bearer} de los que tienen clave."""
+    doc = common.empty_users_doc(mode)
+    out = {}
+    for name, (role, logins, with_key) in spec.items():
+        doc, key = common.users_change(doc, "add", name, role, tailscale=logins, with_key=with_key)
+        if key:
+            out[name] = f"Bearer {name}:{key}"
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    return out
+
+
+def req(peer, **headers):
+    return types.SimpleNamespace(headers={k.replace("_", "-").lower(): v for k, v in headers.items()},
+                                 client=types.SimpleNamespace(host=peer))
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# ---------- tsid ----------
+
+def test_whois_from_another_tailnet_ip(ts):
+    p = ts.ident.identify(ALEJO_IP, {})
+    assert (p.login, p.name, p.node, p.via) == ("alejo@sensify.com", "Alejo", "alejo-mbp", "whois")
+
+
+def test_tagged_node_is_not_a_person(ts):
+    assert ts.ident.identify(BENCH_IP, {}) is None
+
+
+def test_serve_headers_only_from_this_node(ts):
+    h = {"tailscale-user-login": "facu@sensify.com", "tailscale-user-name": "Facu"}
+    for peer in ("127.0.0.1", "::1", ME):
+        p = ts.ident.identify(peer, h)
+        assert (p.login, p.name, p.via) == ("facu@sensify.com", "Facu", "serve"), peer
+    # un miembro que le pega directo al puerto con los headers inventados: cuenta su whois, no los headers
+    p = ts.ident.identify(ALEJO_IP, h)
+    assert p.login == "alejo@sensify.com"
+    assert ts.ident.identify("192.168.1.50", h) is None          # fuera de la tailnet: nada
+    assert ts.ident.identify("127.0.0.1", {}) is None            # el propio nodo sin serve (un script local)
+
+
+def test_whois_cache_60s(ts):
+    for _ in range(3):
+        ts.ident.identify(ALEJO_IP, {})
+    assert ts.whois.calls == [ALEJO_IP]
+    ts.clock[0] += 61
+    ts.ident.identify(ALEJO_IP, {})
+    assert ts.whois.calls == [ALEJO_IP, ALEJO_IP]
+
+
+def test_whois_failure_means_no_identity(ts):
+    ts.whois.table["100.101.3.3"] = OSError("sin tailscaled")
+    assert ts.ident.identify("100.101.3.3", {}) is None
+    assert tsid.person_from_whois(None) is None and tsid.person_from_whois({"UserProfile": {}}) is None
+    assert tsid.TailscaleIdentity(whois=lambda ip: 1 / 0, self_ips=lambda: set()).identify(ALEJO_IP, {}) is None
+
+
+def test_disabled(ts):
+    assert tsid.DISABLED.identify(ALEJO_IP, {}) is None
+    assert tsid.in_tailnet("100.64.0.1") and tsid.in_tailnet("fd7a:115c:a1e0::1") and not tsid.in_tailnet("10.0.0.1")
+
+
+# ---------- auth ----------
+
+def test_person_maps_to_user_by_tailscale_login(ts):
+    users_doc(alejo=("admin", ["alejo@sensify.com"], False))
+    ident = auth.identify_request({"x-espbench-agent": "ota"}, ALEJO_IP)
+    assert (ident.method, ident.principal, ident.role, ident.via) == ("user", "alejo/ota", "admin", "tailscale")
+    assert ident.person.login == "alejo@sensify.com"
+    assert ident.lock_holder() == ("alejo/ota", "~auth")
+
+
+def test_unknown_person_is_anonymous_but_known(ts):
+    users_doc(facu=("user", ["facu@sensify.com"], True))
+    ident = auth.identify_request({}, ALEJO_IP)
+    assert ident.method == "none" and ident.person.login == "alejo@sensify.com"
+    assert ident.public()["tailscale"]["login"] == "alejo@sensify.com"
+
+
+def test_bearer_wins_over_tailscale_and_whois_is_not_asked(ts):
+    b = users_doc(alejo=("admin", ["alejo@sensify.com"], False), facu=("user", [], True))
+    ident = auth.identify_request({"authorization": b["facu"]}, ALEJO_IP)
+    assert ident.user == "facu" and ident.via == "key" and ts.whois.calls == []
+
+
+def test_disabled_user_is_not_identified(ts):
+    users_doc(alejo=("user", ["alejo@sensify.com"], False))
+    from server import users
+    users.change("disable", "alejo")
+    assert auth.identify_request({}, ALEJO_IP).method == "none"
+
+
+def test_keyless_user_can_not_log_in_with_a_key():
+    users_doc(alejo=("user", ["alejo@sensify.com"], False))
+    with pytest.raises(auth.Denied):
+        auth.identify("Bearer alejo:")
+
+
+def test_on_behalf_only_from_the_master_role(ts):
+    b = users_doc(benchmaster=("master", [], True), alejo=("user", ["alejo@sensify.com"], False),
+                  facu=("admin", [], True))
+    ident = auth.identify_request({"authorization": b["benchmaster"], "x-espbench-on-behalf": "alejo",
+                                   "x-espbench-agent": "ui"}, BENCH_IP)
+    assert (ident.principal, ident.role, ident.via) == ("alejo/ui", "user", "master")
+    with pytest.raises(auth.Denied) as e:                       # un admin no habla por otro
+        auth.identify_request({"authorization": b["facu"], "x-espbench-on-behalf": "alejo"}, ALEJO_IP)
+    assert e.value.status == 403
+    with pytest.raises(auth.Denied) as e:                       # sin credencial, nunca
+        auth.identify_request({"x-espbench-on-behalf": "alejo"}, ALEJO_IP)
+    assert e.value.status == 401
+    with pytest.raises(auth.Denied) as e:                       # alguien que no existe
+        auth.identify_request({"authorization": b["benchmaster"], "x-espbench-on-behalf": "nadie"}, BENCH_IP)
+    assert e.value.status == 401
+    master = auth.identify_request({"authorization": b["benchmaster"]}, BENCH_IP)    # sin On-Behalf: él mismo
+    assert master.role == "master" and auth.allowed(master, "archive") is None and auth.allowed(master, "users") is None
+    assert auth.allowed(master, "write").status == 403 and auth.allowed(master, "admin").status == 403
+
+
+# ---------- api del bench ----------
+
+def board(tty="ttyUSB0", mac="AA:BB:CC:DD:EE:FF"):
+    log = paths.device_output_log(mac)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("2026-12-03 10:00:00.000 | INFO  | devicelog      | sesión 20261203_100000_1 tty=x\n")
+    runstate.write(tty, {"mac": mac, "state": "monitoring", "log_path": str(log)})
+
+
+def test_reserve_as_the_tailscale_person_without_a_key(ts):
+    users_doc(alejo=("user", ["alejo@sensify.com"], False))
+    board()
+    r = run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, request=req(ALEJO_IP, x_espbench_agent="ota")))
+    assert r["user"] == "alejo/ota" and locks.read("ttyUSB0").token == "~auth"
+    with pytest.raises(HTTPException) as e:                     # un bench (tag) sin credencial: como antes
+        run(api.device_reserve("ttyUSB0", {}, request=req(BENCH_IP)))
+    assert e.value.status_code == 400
+
+
+def test_whoami_shows_the_person(ts):
+    users_doc(facu=("user", ["facu@sensify.com"], True))
+    w = run(api.whoami(request=req(ALEJO_IP)))
+    assert w["principal"] is None and w["tailscale"]["login"] == "alejo@sensify.com"
+
+
+def test_required_mode_lets_the_person_read(ts):
+    users_doc("required", alejo=("user", ["alejo@sensify.com"], False))
+    mw = api._RequireLogin(lambda *a: asyncio.sleep(0))
+
+    def call(peer):
+        sent = []
+
+        async def send(m):
+            sent.append(m)
+
+        async def receive():
+            return {"type": "http.request"}
+        run(mw({"type": "http", "method": "GET", "path": "/api/devices", "headers": [], "query_string": b"",
+                "client": (peer, 5000)}, receive, send))
+        return sent
+    assert call(ALEJO_IP) == []
+    assert call(BENCH_IP)[0]["status"] == 401
+
+
+def test_put_users_bootstrap_accepts_the_master_of_the_new_file():
+    doc, key = common.users_change(common.empty_users_doc(), "add", "benchmaster", "master")
+    doc, _ = common.users_change(doc, "add", "alejo", "admin", tailscale=["alejo@sensify.com"], with_key=False)
+    r = run(api.put_users(doc, authorization=f"Bearer benchmaster:{key}"))
+    assert r["ok"] and r["users"] == 2
+    newer, _ = common.users_change(doc, "add", "facu", tailscale=["facu@sensify.com"], with_key=False)
+    assert run(api.put_users(newer, authorization=f"Bearer benchmaster:{key}"))["version"] == newer["version"]
+
+
+def test_users_format_with_tailscale():
+    doc, _ = common.users_change(common.empty_users_doc(), "add", "alejo", tailscale=["Alejo@Sensify.com"],
+                                 with_key=False)
+    assert doc["users"]["alejo"] == {"role": "user", "tailscale": ["alejo@sensify.com"]}
+    assert common.user_by_tailscale(doc, "ALEJO@sensify.com") == "alejo"
+    with pytest.raises(common.UsersError):                      # el mismo login en dos usuarios
+        common.users_change(doc, "add", "otro", tailscale=["alejo@sensify.com"], with_key=False)
+    with pytest.raises(common.UsersError):                      # ni clave ni login
+        common.validate_users_doc({"version": 1, "users": {"x1": {"role": "user"}}})
+    assert common.suggest_user_name("alejo.gm@sensify.com") == "alejo-gm"
+    assert common.suggest_user_name("alejo@x.com", {"alejo"}) == "alejo2"
+    assert common.suggest_user_name("9@x.com") is None
+    doc, key = common.users_change(doc, "reset", "alejo")
+    assert key and doc["users"]["alejo"]["key_sha256"] == common.hash_user_key(key)
