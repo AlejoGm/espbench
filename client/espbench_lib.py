@@ -74,6 +74,7 @@ EXIT_CODES = {
     "session_ended": 9,
     "network": 10, "auth": 10, "auth_config": 10, "forbidden": 10, "stale_version": 1,
     "session_expired": 6, "session_mismatch": 6, "queue_timeout": 4,
+    "no_tailscale": 10, "rejected": 10, "has_user": 1, "user_taken": 1,
     "tests_failed": 11,     # espbench test: corrió, y algún test falló, se colgó o tuvo un panic
 }
 
@@ -196,6 +197,7 @@ class Config:
     flashcfg: dict = dataclasses.field(default_factory=dict)      # .flashcfg.json entero (chip, baud...)
     flashcfg_path: Optional[pathlib.Path] = None
     sources: dict = dataclasses.field(default_factory=dict)       # campo → de dónde salió
+    config_path: Optional[pathlib.Path] = None                     # ~/.config/espbench.json (o ESPBENCH_CONFIG)
 
     FIELDS = ("host", "token", "user", "key", "agent", "session", "purpose", "lock_user", "lock_token")
     # ESPBENCH_USER es el usuario y, sin ESPBENCH_KEY, sigue siendo el lock_user de antes (con ESPBENCH_LOCK_TOKEN).
@@ -238,6 +240,11 @@ class Config:
         if (out.host or "").lower() == "auto":      # "host": "auto" = buscar la placa en los benches
             out.host = None
             out.sources["host"] = "auto"
+        if out.user and not out.key and not out.lock_token:
+            key = keyring_get(out.user, env)        # D15: `espbench login` la guardó en el Llavero / Secret Service
+            if key:
+                out.key, out.sources["key"] = key, "keyring"
+        out.config_path = ucfg_path
         return out
 
     @property
@@ -272,9 +279,15 @@ class Config:
         return f"{self.user}/{self.agent}" if self.agent else self.user
 
     @property
+    def tailscale_mode(self) -> bool:
+        """Usuario sin clave ni lock_token (D15): el bench sabe quién soy por Tailscale (whois)."""
+        return bool(self.user and not self.key and not self.lock_token)
+
+    @property
     def me(self) -> str:
-        """Cómo figuro como dueño de un lock: el principal con usuario; si no, el lock_user."""
-        return self.principal if self.authenticated else self.lock_user
+        """Cómo figuro como dueño de un lock: el principal con usuario (por clave o por Tailscale); si no, el
+        lock_user."""
+        return self.principal if (self.authenticated or self.tailscale_mode) else self.lock_user
 
     def authorization(self) -> Optional[str]:
         if self.authenticated:
@@ -288,9 +301,10 @@ class Config:
         auth = self.authorization()
         if auth:
             out["Authorization"] = auth
-        if self.authenticated and self.agent:
+        identified = self.authenticated or self.tailscale_mode     # por clave o por Tailscale (D15)
+        if identified and self.agent:
             out["X-Espbench-Agent"] = self.agent
-        if self.authenticated and self.session:
+        if identified and self.session:
             out["X-Espbench-Session"] = self.session
             if self.purpose:
                 out["X-Espbench-Purpose"] = self.purpose[:120]
@@ -307,11 +321,75 @@ class Config:
 
     def require_creds(self, what: str) -> dict:
         c = self.creds()
+        if not c and self.tailscale_mode:
+            return {}                               # el bench me reconoce por Tailscale: no hace falta el par
         if not c:
             raise EspbenchError("bad_request", f"{what} necesita usuario y clave (ESPBENCH_USER / ESPBENCH_KEY, o "
                                                "user/key en ~/.config/espbench.json) o el par lock_user/lock_token "
                                                "(ESPBENCH_LOCK_TOKEN, perfil o remote de .flashcfg.json)")
         return c
+
+
+# ---------- la clave en el almacén del sistema (D15: espbench login) ----------
+
+KEYRING_SERVICE = "espbench"
+
+
+def _keyring(env=None):
+    """La librería keyring (Llavero en Mac, Administrador de credenciales en Windows, Secret Service en Linux), o
+    None si no está instalada o ESPBENCH_KEYRING=off (los tests)."""
+    for e in (os.environ, env or {}):
+        if str(e.get("ESPBENCH_KEYRING", "")).lower() in ("off", "0", "no"):
+            return None
+    try:
+        import keyring
+    except Exception:
+        return None
+    return keyring
+
+
+def keyring_get(user: str, env=None) -> Optional[str]:
+    kr = _keyring(env)
+    if kr is None:
+        return None
+    try:
+        return kr.get_password(KEYRING_SERVICE, user) or None
+    except Exception:
+        return None
+
+
+def save_key(user: str, key: str, config_path: Optional[pathlib.Path] = None, env=None) -> str:
+    """Guarda la clave: en el almacén del sistema (keyring) si se puede; si no, en ~/.config/espbench.json (600).
+    El usuario va siempre al archivo (así el CLI sabe quién es). Devuelve dónde quedó: keyring | file."""
+    where = "file"
+    kr = _keyring(env)
+    if kr is not None:
+        try:
+            kr.set_password(KEYRING_SERVICE, user, key)
+            where = "keyring"
+        except Exception:
+            where = "file"
+    update_user_config({"user": user, "key": key if where == "file" else None}, config_path)
+    return where
+
+
+def update_user_config(values: dict, config_path: Optional[pathlib.Path] = None) -> pathlib.Path:
+    """Cambia claves sueltas de ~/.config/espbench.json (None las saca), sin tocar el resto. Queda 600."""
+    path = pathlib.Path(config_path or os.environ.get("ESPBENCH_CONFIG")
+                        or pathlib.Path.home() / ".config" / "espbench.json")
+    data = _read_json(path) or {}
+    for k, v in values.items():
+        if v is None:
+            data.pop(k, None)
+        else:
+            data[k] = v
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".espbench.", suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
 
 
 def derived_lock_token(user: str, key: str) -> str:

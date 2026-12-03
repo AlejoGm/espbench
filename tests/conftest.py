@@ -16,4 +16,5 @@ def _isolated_esp_base(monkeypatch, tmp_path):
     monkeypatch.setenv("ESPBENCH_BENCHES_CONFIG", str(benches_cfg))
     monkeypatch.delenv("ESPBENCH_HOST", raising=False)
     monkeypatch.setenv("ESPBENCH_GEO", "off")
-    monkeypatch.setenv("ESPBENCH_TAILSCALE_ID", "off")      # sin whois al tailscaled real (D15: los tests lo inyectan)
+    monkeypatch.setenv("ESPBENCH_TAILSCALE_ID", "off")
+    monkeypatch.setenv("ESPBENCH_KEYRING", "off")           # nunca el Llavero real del que corre los tests      # sin whois al tailscaled real (D15: los tests lo inyectan)
