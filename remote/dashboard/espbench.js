@@ -59,11 +59,11 @@
                pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
     }
 
-    // output_<YYYYMMDD_HHMMSS_pid>.log → inicio de esa sesión (ISO local), o null. El id lo arma
-    // device_log.make_session_id y el nombre lo valida history.SESSION_RE: tests/test_contract_parity.py.
-    // Los logs viejos (output_<ts>.log, sin pid) llevaban la hora de rotación: null.
+    // output_<YYYYMMDD_HHMMSS_pid>.log (u output_<id>_<n>.log, un segmento cerrado) → inicio de esa sesión
+    // (ISO local), o null. El id lo arma device_log.make_session_id y el nombre lo valida history.SESSION_RE:
+    // tests/test_contract_parity.py. Los logs viejos (output_<ts>.log, sin pid) llevaban la hora de rotación: null.
     function sessionStart(name) {
-        var m = /^output_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)_\d+\.log$/.exec(name);
+        var m = /^output_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)_\d+(?:_\d+)?\.log$/.exec(name);
         return m ? m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + ':' + m[5] + ':' + m[6] : null;
     }
 
@@ -294,10 +294,15 @@
      * el server la ignora, el dashboard también aunque todavía no haya repolleado).
      * reservation: tiene vencimiento (reserve); si no, es el lock del flash.
      */
+    // lock_kind (F2): reservation | flash (D7: el del flash vence a las 4 h, pero no bloquea la consola) | hold (la
+    // cola de bench-master retiene la placa para alguien, D11). Sin lock_kind (bench anterior): con vencimiento es
+    // una reserva; sin, el lock del flash. session: la sesión de agente que lo tiene.
     function lockInfo(d, now) {
         if (!d || !d.lock_user) return null;
+        var kind = d.lock_kind || (d.lock_expires || d.lock_expires_epoch ? 'reservation' : 'flash');
         if (!d.lock_expires && !d.lock_expires_epoch) {
-            return {user: d.lock_user, reservation: false, expires: null, until: null, text: 'sin vencimiento',
+            return {user: d.lock_user, reservation: false, kind: 'flash', expires: null, until: null,
+                    text: 'sin vencimiento', session: d.lock_session || null,
                     title: 'Lock del flash de ' + d.lock_user + ' (sin vencimiento; no bloquea la consola)'};
         }
         // epoch si está (no depende de zonas); si no, el ISO (con offset o local)
@@ -305,8 +310,108 @@
         var text = expiresText(expires, now);
         if (!text) return null;
         var until = isoLocal(parseLocal(expires).getTime() / 1000);   // hora del navegador
-        return {user: d.lock_user, reservation: true, expires: expires, until: until, text: text,
-                title: 'Reservada por ' + d.lock_user + ' hasta ' + until.replace('T', ' ')};
+        var title = kind === 'flash' ? 'Lock del flash de ' + d.lock_user + ' hasta ' + until.replace('T', ' ') +
+                                       ' (no bloquea la consola; volver a flashear lo renueva)'
+                  : kind === 'hold' ? 'En espera para ' + d.lock_user + ' (cola de bench-master) hasta ' + until.replace('T', ' ')
+                  : 'Reservada por ' + d.lock_user + ' hasta ' + until.replace('T', ' ');
+        return {user: d.lock_user, reservation: kind !== 'flash', kind: kind, hold: kind === 'hold', expires: expires,
+                until: until, text: text, session: d.lock_session || null,
+                title: title + (d.lock_session ? ' · sesión de agente' : '')};
+    }
+
+    // ── Sesiones de agente (F2, spec bench-v3 §5) ─────────────────────────
+
+    // Una sesión de GET api/sessions → cómo mostrarla: vivo, o sin señal hace N y se suelta en M (D6).
+    function sessionView(s) {
+        if (!s) return null;
+        var min = function (x) { return Math.max(0, Math.round((x || 0) / 60)); };
+        if (s.status === 'alive') return {cls: 'ok', text: 'vivo', stale: false, title: 'Sesión viva (última señal hace ' + min(s.silent_s) + ' min)'};
+        return {cls: 'warn', stale: true, text: 'sin señal hace ' + min(s.silent_s) + ' min · se suelta en ' + min(s.expires_in) + ' min',
+                title: 'Si no da señales, en ' + min(s.expires_in) + ' min se sueltan sus placas. "Mantener" la renueva.'};
+    }
+
+    // ── Personas por Tailscale (D15) ──────────────────────────────────────
+
+    // De /api/whoami del master: en qué está esta persona. user: ya tiene usuario (entra solo); anon: no la vemos por
+    // Tailscale (login con clave); request: la vemos y no tiene usuario (puede pedir acceso); pending / rejected: ya
+    // pidió.
+    function accessView(w) {
+        w = w || {};
+        var ts = w.tailscale || null;
+        if (w.user) return {state: 'user', user: w.user, role: w.role, via: w.via, tailscale: ts};
+        if (!ts) return {state: 'anon'};
+        var req = w.request || null;
+        var local = String(ts.login || '').split('@')[0].toLowerCase().replace(/[^a-z0-9]+/g, '-')
+            .replace(/^[^a-z]+/, '').replace(/-+$/, '').slice(0, 28);
+        var st = req && req.state === 'pending' ? 'pending' : req && req.state === 'rejected' ? 'rejected' : 'request';
+        return {state: st, tailscale: ts, name: ts.name || ts.login, suggested: (req && req.user) || local || '',
+                request: req};
+    }
+
+    function accessPanelHtml(v) {
+        if (!v || v.state === 'user' || v.state === 'anon') return '';
+        var hi = '<div><b>Hola, ' + escapeHtml(v.name) + '</b> — te vemos por Tailscale como <code>' +
+                 escapeHtml(v.tailscale.login) + '</code>.</div>';
+        if (v.state === 'pending') {
+            return '<div class="access-panel pending"><i class="ti ti-hourglass" aria-hidden="true"></i><div>' + hi +
+                   '<div>Pediste acceso como <b>' + escapeHtml(v.suggested) + '</b>: pendiente de aprobación. ' +
+                   'Esta página entra sola apenas un admin lo apruebe.</div></div></div>';
+        }
+        return '<form class="access-panel" data-access><i class="ti ti-user-plus" aria-hidden="true"></i><div>' + hi +
+               (v.state === 'rejected' ? '<div class="bad">Un admin rechazó el pedido anterior. Podés pedir de nuevo.</div>' : '') +
+               '<div>Para usar los benches con tu nombre (reservar, flashear), pedí un usuario:</div>' +
+               '<div class="access-row"><label>Usuario <input name="user" value="' + escapeHtml(v.suggested) +
+               '" pattern="[a-z][a-z0-9-]{1,31}" autocomplete="off" autocapitalize="off" required></label>' +
+               '<button type="submit" class="pill"><i class="ti ti-send" aria-hidden="true"></i>Pedir acceso</button></div>' +
+               '<div class="access-err"></div></div></form>';
+    }
+
+    // Instrucciones para guardar una clave recién generada (se muestra una sola vez): `espbench login`, o a mano en el
+    // almacén de cada sistema (Llavero, Administrador de credenciales, Secret Service: donde la busca keyring).
+    function keySaveInstructions(user, key) {
+        var u = String(user), k = String(key);
+        return {
+            cli: 'espbench login ' + u,
+            // Lo mismo que hace `espbench login` con keyring; cada uno pide la clave (no queda en el historial).
+            mac: 'security add-generic-password -U -s espbench -a ' + u + ' -w',
+            windows: 'cmdkey /generic:espbench /user:' + u + ' /pass',
+            linux: "secret-tool store --label='espbench " + u + "' service espbench username " + u,
+            env: 'export ESPBENCH_USER=' + u + ' ESPBENCH_KEY=' + k
+        };
+    }
+
+    // Ajustes → Usuarios (admin): filas de usuarios (con sus logins y si tienen clave) y de pedidos pendientes.
+    function usersAdminRows(doc, requests, me) {
+        var users = (doc && doc.users) || {};
+        return {
+            users: Object.keys(users).sort().map(function (n) {
+                var u = users[n];
+                return {name: n, role: u.role, display: u.name || '', logins: u.tailscale || [], disabled: !!u.disabled,
+                        me: n === me, system: u.role === 'master'};
+            }),
+            pending: (requests || []).filter(function (r) { return r.state === 'pending'; })
+                .sort(function (a, b) { return (a.created || 0) - (b.created || 0); })
+        };
+    }
+
+    // Traspaso al liberar (§5.5): si la nota es del que libera (o de su usuario), por defecto se borra; si es de otro,
+    // se deja.
+    function handoffDefault(noteBy, me) {
+        if (!noteBy || !me) return 'keep';
+        return String(noteBy).split('/')[0] === String(me).split('/')[0] ? 'clear' : 'keep';
+    }
+
+    // Lo mío (yo y mis agentes) que vence en menos de `within` segundos: el aviso de 5 min de "Mis placas".
+    function expiringMine(devices, me, now, within) {
+        within = within == null ? 300 : within;
+        now = now || Date.now() / 1000;
+        if (!me) return [];
+        return (devices || []).filter(function (d) {
+            var l = lockInfo(d, now * 1000);
+            if (!l || !l.reservation || l.hold || ['self', 'owner', 'agent'].indexOf(principalRelation(me, l.user)) < 0) return false;
+            var exp = d.lock_expires_epoch || (parseLocal(l.expires).getTime() / 1000);
+            return exp - now <= within && exp > now;
+        });
     }
 
     // Texto del confirm antes de forzar (escritura con 423, o "forzar" la reserva).
@@ -448,7 +553,7 @@
     function propChipsHtml(props, catalog) {
         return propChips(props, catalog).map(function (p) {
             return '<span class="prop-chip' + (p.warn ? ' prop-warn' : '') + (p.unknown ? ' prop-unknown' : '') +
-                   '" data-filter="' + escapeHtml(p.filter) + '" title="' + escapeHtml(p.title) + '">' +
+                   '" data-filter="' + escapeHtml(p.filter) + '" title="' + escapeHtml(p.title + '\nClick: filtrar por ' + p.filter) + '">' +
                    escapeHtml(p.text) + '</span>';
         }).join('');
     }
@@ -706,14 +811,29 @@
             testBarHtml(v) + '</div>';
     }
 
-    // Cursor del log: c:<sesión>:<offset>. Copia de events._CURSOR_RE (Python):
-    // tests/test_contract_parity.py corre los mismos casos en los dos lados.
-    var CURSOR_RE = /^c:(\d{8}_\d{6}_\d+):(\d+)$/;
+    // Cursor del log: c:<sesión>:<offset>, o c:<sesión>:<segmento>:<offset> en un segmento n >= 1 de una sesión
+    // partida (sin segmento = el 0). Copia de events._CURSOR_RE (Python): tests/test_contract_parity.py corre los
+    // mismos casos en los dos lados.
+    var CURSOR_RE = /^c:(\d{8}_\d{6}_\d+)(?::(\d+))?:(\d+)$/;
 
-    // c:<sesión>:<offset> → [sesión, offset], o null.
+    // c:<sesión>[:<segmento>]:<offset> → [sesión, segmento, offset], o null.
     function parseCursor(cursor) {
         var m = CURSOR_RE.exec(cursor || '');
-        return m ? [m[1], +m[2]] : null;
+        return m ? [m[1], +(m[2] || 0), +m[3]] : null;
+    }
+
+    // Orden de dos cursores (<0, 0, >0) por sesión, segmento y offset; null si alguno no es un cursor.
+    function cursorCmp(a, b) {
+        var x = parseCursor(a), y = parseCursor(b);
+        if (!x || !y) return null;
+        if (x[0] !== y[0]) return x[0] < y[0] ? -1 : 1;
+        return x[1] !== y[1] ? x[1] - y[1] : x[2] - y[2];
+    }
+
+    // Segmento de un cursor (0 sin segmento), o null.
+    function cursorSegment(cursor) {
+        var c = parseCursor(cursor);
+        return c ? c[1] : null;
     }
 
     // c:<sesión>:<offset> → sesión, o null.
@@ -728,8 +848,11 @@
         return m ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + m[6] : (sid || '');
     }
 
-    // Archivo de la sesión de un cursor (para /api/device/{tty}/sessions/{name}).
-    function sessionFile(sid, current) {
+    // Archivo de la sesión de un cursor (para /api/device/{tty}/sessions/{name}). Con `seg` (del cursor): el nombre
+    // del segmento cerrado, output_<sesión>_<n>.log; si es el último (todavía output.log, o output_<sesión>.log de una
+    // sesión que terminó), el server lo encuentra por el header (history.session_path).
+    function sessionFile(sid, current, seg) {
+        if (sid && typeof seg === 'number') return 'output_' + sid + '_' + seg + '.log';
         return !sid || sid === current ? 'output.log' : 'output_' + sid + '.log';
     }
 
@@ -746,7 +869,7 @@
             date: ts.slice(0, 10), time: ts.slice(11, 19), detail: detail,
             // release forzado: user es el dueño anterior; "quién" es el que forzó
             who: (ev.type === 'release' && d.forced ? d.by_user || d.by_host : d.user) || '',
-            session: cursorSession(ev.cursor), cursor: ev.cursor || null,
+            session: cursorSession(ev.cursor), segment: cursorSegment(ev.cursor), cursor: ev.cursor || null,
             bad: ev.type === 'panic' || ev.type === 'boot_loop' || (ev.type === 'flash' && d.ok === false) ||
                  (ev.type === 'boot' && !!d.abnormal) || (test && testEventBad(d)),
             type: safeType(ev.type),
@@ -780,10 +903,10 @@
             var k = e.type + '|' + e.cursor + '|' + e.ts;
             if (!seen[k]) { seen[k] = true; out.push(e); }
         });
-        function key(e) { return parseCursor(e.cursor) || ['', 0]; }
+        function key(e) { return parseCursor(e.cursor) || ['', 0, 0]; }
         return out.sort(function (x, y) {
             var a1 = key(x), b1 = key(y);
-            return a1[0] < b1[0] ? -1 : a1[0] > b1[0] ? 1 : a1[1] - b1[1];
+            return a1[0] < b1[0] ? -1 : a1[0] > b1[0] ? 1 : a1[1] !== b1[1] ? a1[1] - b1[1] : a1[2] - b1[2];
         });
     }
 
@@ -838,10 +961,10 @@
         return best;
     }
 
-    // Offset de un cursor c:<sesión>:<offset>, o null.
+    // Offset de un cursor dentro de su segmento, o null. Para comparar dos cursores, cursorCmp.
     function cursorOffset(cursor) {
         var c = parseCursor(cursor);
-        return c ? c[1] : null;
+        return c ? c[2] : null;
     }
 
     // ── Marcas de eventos en el log en vivo ───────────────────────────────
@@ -1174,7 +1297,11 @@
 
     // Directorio de la página: "/" servida directo por el bench, "/bench/<nombre>/"
     // a través de bench-master. Todas las URLs del dashboard son relativas a esto.
+    // Las páginas de un bench en la app del master (/benches/<n>, /benches/<n>/<tty>) llevan
+    // <base href="/bench/<n>/">: sus URLs relativas (api/, ws/, el token de auth.js) van a ese bench.
     function basePath(pathname) {
+        var m = /^(.*?)\/benches\/([^/]+)(?:\/|$)/.exec(pathname || '');
+        if (m) return m[1] + '/bench/' + m[2] + '/';
         return pathname.replace(/[^/]*$/, '') || '/';
     }
 
@@ -1272,6 +1399,32 @@
         return t;
     }
 
+    // Buckets de 1 h → barras de `size` horas, agrupando desde la hora actual (el primer grupo puede quedar
+    // incompleto). Cada barra lleva _h0 (su primera hora) y _n (cuántas horas suma): activityBarsHtml las usa
+    // para el tooltip y para saber si quedó antes del ACK.
+    function aggregateBuckets(buckets, size) {
+        if (!buckets || !(size > 1)) return buckets;
+        var out = [], end = buckets.length;
+        while (end > 0) {
+            var h0 = Math.max(0, end - size), b = {_h0: h0, _n: end - h0};
+            for (var i = h0; i < end; i++) for (var k in buckets[i]) {
+                var v = buckets[i][k];
+                if (typeof v === 'number') b[k] = (b[k] || 0) + v;
+                else if (v === true) b[k] = true;
+            }
+            out.unshift(b);
+            end = h0;
+        }
+        return out;
+    }
+
+    // Horas → "5 h", "3 d 4 h" (desde 48 h, en días).
+    function hoursText(h) {
+        if (h < 48) return h + ' h';
+        var d = Math.floor(h / 24), r = h % 24;
+        return d + ' d' + (r ? ' ' + r + ' h' : '');
+    }
+
     var BAR_H = {boot: 38, test: 52, flash: 66, panic: 100};
     function barKind(b) {
         if (b.panic || b.boot_loop) return 'panic';
@@ -1283,23 +1436,39 @@
 
     // Una barra por hora (la más vieja a la izquierda), coloreada por lo peor que pasó en esa hora.
     // acked: las primeras `acked` horas terminaron antes del ACK (van atenuadas).
-    function activityBarsHtml(buckets, acked) {
+    // Con barras de varias horas (aggregateBuckets) cada una dice su rango y va atenuada si terminó antes del ACK.
+    // Tooltip de una barra (o celda del mapa de calor) y si quedó antes del ACK: {title, before}.
+    function bucketInfo(b, i, hours, acked) {
+        var h0 = b._n ? b._h0 : i, len = b._n || 1;
+        var ago = len > 1 ? hoursText(hours - h0) + ' – ' + hoursText(hours - h0 - len) : hoursText(hours - h0);
+        var before = h0 + len - 1 < (acked || 0);
+        var parts = [];
+        if (b.boot) parts.push(b.boot + (b.boot === 1 ? ' reinicio' : ' reinicios'));
+        if (b.panic) parts.push(b.panic + (b.panic === 1 ? ' panic' : ' panics'));
+        if (b.boot_loop) parts.push('boot loop');
+        if (b.flash) parts.push(b.flash + (b.flash === 1 ? ' flash' : ' flashes'));
+        if (b.test) parts.push(b.test + (b.test === 1 ? ' test' : ' tests') + (b.test_fail ? ' (' + b.test_fail + ' fallaron)' : ''));
+        if (b.test_boot || b.test_panic) parts.push('en los tests: ' + [b.test_boot ? b.test_boot + ' reinicios' : '',
+                                                     b.test_panic ? b.test_panic + ' panics' : ''].filter(Boolean).join(', '));
+        if (b.reserve) parts.push('reservada');
+        var title = 'Hace ' + ago + (parts.length ? ': ' + parts.join(', ') : ': sin novedades') +
+                    (before && parts.length ? ' (antes del ACK)' : '');
+        return {title: title, before: before};
+    }
+
+    // Horas que cubren los buckets (agregados o no).
+    function bucketHours(buckets) {
         var n = (buckets || []).length;
+        return n && buckets[n - 1]._n ? buckets[n - 1]._h0 + buckets[n - 1]._n : n;
+    }
+
+    function activityBarsHtml(buckets, acked) {
+        var hours = bucketHours(buckets);
         return (buckets || []).map(function (b, i) {
-            var k = barKind(b), ago = n - i;
-            var parts = [];
-            if (b.boot) parts.push(b.boot + (b.boot === 1 ? ' reinicio' : ' reinicios'));
-            if (b.panic) parts.push(b.panic + (b.panic === 1 ? ' panic' : ' panics'));
-            if (b.boot_loop) parts.push('boot loop');
-            if (b.flash) parts.push(b.flash + (b.flash === 1 ? ' flash' : ' flashes'));
-            if (b.test) parts.push(b.test + (b.test === 1 ? ' test' : ' tests') + (b.test_fail ? ' (' + b.test_fail + ' fallaron)' : ''));
-            if (b.test_boot || b.test_panic) parts.push('en los tests: ' + [b.test_boot ? b.test_boot + ' reinicios' : '',
-                                                         b.test_panic ? b.test_panic + ' panics' : ''].filter(Boolean).join(', '));
-            if (b.reserve) parts.push('reservada');
-            var title = 'Hace ' + ago + ' h' + (parts.length ? ': ' + parts.join(', ') : ': sin novedades') +
-                        (i < (acked || 0) && parts.length ? ' (antes del ACK)' : '');
-            return '<span class="' + (k + (b.reserve ? ' resv' : '') + (b.test_fail ? ' tfail' : '') + (i < (acked || 0) ? ' acked' : '')).trim() + '" style="height:' +
-                   (k ? BAR_H[k] : 8) + '%" title="' + escapeHtml(title) + '"></span>';
+            var k = barKind(b);
+            var inf = bucketInfo(b, i, hours, acked);
+            return '<span class="' + (k + (b.reserve ? ' resv' : '') + (b.test_fail ? ' tfail' : '') + (inf.before ? ' acked' : '')).trim() + '" style="height:' +
+                   (k ? BAR_H[k] : 8) + '%" title="' + escapeHtml(inf.title) + '"></span>';
         }).join('');
     }
 
@@ -1531,7 +1700,7 @@
         var cls = 'prop-chip pc-' + p.role + (p.cat === 'chip' ? ' pc-chip' : '') + (p.warn ? ' prop-warn' : '') +
                   (p.unknown ? ' prop-unknown' : '');
         return '<span class="' + cls + '" data-filter="' + escapeHtml(p.filter) + '" title="' +
-               escapeHtml(p.text + (p.unknown ? ' (fuera del catálogo)' : '') + '\n' + p.title) + '">' +
+               escapeHtml(p.text + (p.unknown ? ' (fuera del catálogo)' : '') + '\n' + p.title + '\nClick: filtrar por ' + p.filter) + '">' +
                '<i class="ti ti-' + p.icon + '" aria-hidden="true"></i>' + escapeHtml(p.label) + '</span>';
     }
 
@@ -1577,12 +1746,157 @@
                '</span>';
     }
 
+    // ── Usuarios: un muñequito por usuario ──────────────────────────────────
+    // Ícono y color fijos que salen del nombre del dueño, para reconocer de un vistazo de quién es cada placa.
+    // "alejo/ota-pr123" (usuario/agente) o "alejo-ota" (la convención <usuario>-<tarea> de los agentes de hoy):
+    // dueño "alejo", agente el resto. Un agente lleva el muñequito de su dueño con un robot encima.
+    var AVATAR_ICONS = ['cat', 'dog', 'fish', 'butterfly', 'pig', 'deer', 'spider', 'bug', 'ghost', 'alien', 'rocket',
+                        'planet', 'flame', 'cactus', 'mushroom', 'feather', 'snowflake', 'anchor', 'crown', 'cherry',
+                        'pizza', 'coffee'];
+    var AVATAR_COLORS = 8;
+
+    function fnv1a(s) {
+        var h = 0x811c9dc5;
+        for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+        return h >>> 0;
+    }
+
+    // Usuarios del bench (GET api/users, F1): con ellos el dueño es lo de antes de '/' (juan-pablo es un usuario,
+    // no el agente "pablo" de juan) y users.json puede fijar el avatar ({icon, color}) para evitar choques.
+    var knownUsers = null;
+    function setKnownUsers(users) { knownUsers = users && typeof users === 'object' ? users : null; }
+
+    function userAvatar(name) {
+        var s = String(name || '').trim();
+        if (!s) return null;
+        var i = s.indexOf('/');
+        if (i < 0 && !knownUsers) i = s.indexOf('-');
+        var owner = (i > 0 ? s.slice(0, i) : s).toLowerCase(), agent = i > 0 ? s.slice(i + 1) : '';
+        var h = fnv1a(owner);
+        var fixed = (knownUsers && knownUsers[owner] && knownUsers[owner].avatar) || {};
+        var icon = typeof fixed.icon === 'string' && /^[a-z0-9-]+$/.test(fixed.icon) ? fixed.icon
+                 : AVATAR_ICONS[h % AVATAR_ICONS.length];
+        var color = fixed.color >= 0 && fixed.color < AVATAR_COLORS ? fixed.color
+                  : Math.floor(h / AVATAR_ICONS.length) % AVATAR_COLORS;
+        return {owner: owner, agent: agent, icon: icon, color: color,
+                title: agent ? 'Agente ' + agent + ' de ' + owner : owner};
+    }
+
+    function avatarHtml(name) {
+        var a = userAvatar(name);
+        if (!a) return '';
+        return '<span class="uav uav-c' + a.color + (a.agent ? ' agent' : '') + '" title="' + escapeHtml(a.title) + '">' +
+               '<i class="ti ti-' + a.icon + '" aria-hidden="true"></i>' +
+               (a.agent ? '<i class="ti ti-robot uav-bot" aria-hidden="true"></i>' : '') + '</span>';
+    }
+
+    // Último flash para la card: "✓ hace 2 h · alejo" (contesta "¿la puedo pisar?" sin abrir el monitor).
+    function flashInfo(d, now) {
+        if (!d || !d.last_flash_ts) return null;
+        var ok = d.last_flash_ok === true ? true : d.last_flash_ok === false ? false : null;
+        return {ok: ok, mark: ok === true ? '✓' : ok === false ? '✗' : '', user: d.last_flash_user || '',
+                when: relTime(d.last_flash_ts, now) || d.last_flash_ts.slice(0, 16).replace('T', ' '),
+                title: 'Último flash: ' + d.last_flash_ts.replace('T', ' ').slice(0, 19) +
+                       (d.last_flash_user ? ' por ' + d.last_flash_user : '') + (ok === false ? ' (falló)' : '')};
+    }
+
+    function shellArg(s) { return /^[\w.@:+\/-]+$/.test(s) ? s : "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+
+    // Qué ofrece el botón de copiar de una card: el nombre (<dev>@<bench>), el comando del CLI y la config
+    // de deploy.py. bench: nombre del bench (en el bench mismo, el de /api/version); host: para deploy.py.
+    function copyOptions(d, bench, host) {
+        var name = d.device_key || d.mac || d.tty_name;
+        var addr = bench ? name + '@' + bench : name;
+        return [
+            {id: 'name', label: 'Nombre (' + addr + ')', text: addr},
+            {id: 'flash', label: 'Comando espbench flash', text: 'espbench flash ' + shellArg(addr) + ' --verify'},
+            {id: 'deploy', label: 'Config de deploy.py', text: JSON.stringify({name: name, host: host || 'auto', token: '',
+                                                                                lock_user: '', lock_token: ''}, null, 2)}
+        ];
+    }
+
+    // Placas que un update o un reinicio de sesiones interrumpiría: [{name, why}].
+    function busyBoards(devices, nowMs) {
+        var out = [];
+        (devices || []).forEach(function (d) {
+            var why = [];
+            if (d.state === 'flashing' || d.state === 'erasing') why.push(d.state === 'flashing' ? 'flasheando' : 'borrando');
+            if (d.test && d.test.status === 'running') why.push('tests corriendo');
+            var l = lockInfo(d, nowMs);
+            if (l) why.push((l.reservation ? 'reservada por ' : 'lock del flash de ') + l.user);
+            if (why.length) out.push({name: d.device_key || d.tty_name, why: why.join(', ')});
+        });
+        return out;
+    }
+
+    // Reset o bootloader con una corrida de tests en curso: el texto del confirm (null = no preguntar).
+    function resetConfirmText(d, action) {
+        if (!d || !d.test || d.test.status !== 'running') return null;
+        var t = d.test;
+        return action + ' corta la corrida de tests en curso (' + (t.done || 0) + '/' + (t.total || 0) +
+               (t.user ? ', de ' + t.user : '') + '). ¿Seguir?';
+    }
+
+    // Botón de reserva del monitor según el lock y el par recordado: Reservar (libre), Renovar (mía) o null
+    // (de otro: se libera o se fuerza, no se reserva encima).
+    // Qué soy yo (me: principal logueado, "alejo" o "alejo/ota") respecto del dueño de un lock: las reglas del
+    // server (locks.relation, spec bench-v3 §4.3). self/owner/agent pueden escribir, renovar y liberar.
+    function principalRelation(me, holder) {
+        if (!me || !holder) return 'other';
+        if (me === holder) return 'self';
+        var mo = me.split('/')[0], ho = holder.split('/')[0];
+        if (mo !== ho) return 'other';
+        if (me === mo) return 'owner';
+        if (holder === ho) return 'agent';
+        return 'sibling';
+    }
+
+    function reserveAction(lock, pairUser) {
+        if (!lock) return {label: 'Reservar', renew: false};
+        if (['self', 'owner', 'agent'].indexOf(principalRelation(pairUser, lock.user)) >= 0) {
+            return {label: 'Renovar', renew: true};
+        }
+        return null;
+    }
+
+    // ── Usuarios (F1, spec bench-v3 §4.9) ─────────────────────────────────
+
+    // Authorization de un pedido: con login (eb.auth), `Bearer usuario:clave`; si no, el token de la API (legado).
+    function authHeader(auth, token) {
+        if (auth && auth.user && auth.key) return 'Bearer ' + auth.user + ':' + auth.key;
+        return token ? 'Bearer ' + token : null;
+    }
+
+    // Lo que dice /api/version (del bench, o de bench-master) sobre usuarios: si hay (login posible), si es
+    // obligatorio (leer y el WebSocket piden usuario: mode required, o el master con algún bench así).
+    function authMode(version) {
+        var v = version || {};
+        var users = !!(v.users || v.login);
+        return {users: users, required: !!((v.users && v.users.mode === 'required') || v.login)};
+    }
+
+    function parseStoredAuth(text) {
+        try {
+            var a = JSON.parse(text || 'null');
+            return a && typeof a.user === 'string' && typeof a.key === 'string' && a.user && a.key ? a : null;
+        } catch (e) { return null; }
+    }
+
+    // Link permanente a un evento: abre el monitor con el visor en ese punto del log.
+    // base: '' (mismo bench) o 'bench/<n>/' (desde bench-master).
+    function eventHref(base, tty, ev) {
+        if (!ev || !ev.cursor) return (base || '') + 'device.html?tty=' + encodeURIComponent(tty);
+        return (base || '') + 'device.html?tty=' + encodeURIComponent(tty) + '&at=' + encodeURIComponent(ev.cursor) +
+               (ev.type ? '&ev=' + encodeURIComponent(safeType(ev.type)) : '');
+    }
+
     /*
      * Card de una placa. opts: {buckets, totals y acked (de /api/activity: lo de después del ACK, que decide
      * el rojo de Panics y el botón, y cuántas horas quedaron antes, atenuadas), href (monitor), direct (link directo, bench-master),
      * bench (nombre, bench-master), location (del bench), benchTag (false: sin la etiqueta del bench, p. ej.
      * agrupando por bench), rename (bench: lápiz para renombrar), catalog (/api/properties: colorea los chips
-     * y decide "no tocar"), meta (bench: botones para editar nota y propiedades, y ACK), now}.
+     * y decide "no tocar"), meta (bench: botones para editar nota y propiedades, y ACK), edit (bench-master: link
+     * para editarlas en el dashboard del bench), hours (de las barras: 24 o 168), now}.
      * Los botones llevan data-act="rename|copy|note|props|ack" para que la página les ponga el handler.
      */
     function boardCardHtml(d, opts) {
@@ -1606,6 +1920,10 @@
         var canAck = opts.meta && d.mac && 'ack_at' in d &&
                      (newPanics > 0 || panicActive(h, d.acked) || resetActive(h, d.acked));
         var fwTitle = [d.fw_project ? 'Proyecto ' + d.fw_project : '', d.fw_idf ? 'ESP-IDF ' + d.fw_idf : ''].filter(Boolean).join(', ');
+        var fl = flashInfo(d, opts.now);
+        // 7 días = 168 barras de 1 h no entran: de a 4 h (42 barras)
+        var span = opts.buckets ? opts.buckets.length : 0;
+        var bars = opts.buckets ? aggregateBuckets(opts.buckets, span > 48 ? 4 : 1) : null;
         return '<article class="board st-' + st.cls + (d.bench_online === false ? ' bench-off' : '') + '" data-tty="' + escapeHtml(d.tty_name) + '"' + (opts.bench ? ' data-bench="' + escapeHtml(opts.bench) + '"' : '') + '>' +
             (opts.bench && opts.benchTag !== false ? '<div class="b-ctx">' + benchTagHtml(opts.bench, opts.location, d.bench_online) + '</div>' : '') +
             '<div class="bh"><div class="bh-name"><div class="name">' + escapeHtml(title) +
@@ -1614,22 +1932,28 @@
                 '<span class="status ' + st.cls + '">' + escapeHtml(st.text) + '</span></div>' +
             boardMetaHtml(d, opts.catalog, opts.meta, opts.now) +
             '<div class="facts">' +
+                // De quién es (con su muñequito) primero: es lo que se busca al elegir una placa
+                (lock ? '<span class="fact lock" title="' + escapeHtml(lock.title + '\nClick: ver todas las placas de ' + lock.user) + '">' + avatarHtml(lock.user) + '<i class="ti ti-lock"></i>' + escapeHtml(lock.user) +
+                        (lock.reservation ? ' · ' + escapeHtml(lock.text.replace('vence en ', '')) : '') + '</span>' : '') +
                 (live && up ? '<span class="fact" title="Encendida desde el último arranque"><i class="ti ti-clock" aria-label="Encendida"></i><b>' + escapeHtml(up) + '</b></span>' : '') +
                 '<span class="fact' + (silent ? ' warn' : '') + '">' + (silent ? '<i class="ti ti-volume-off"></i>' : (live ? '<span class="live"></span>' : '')) +
                     'Último log <b>' + escapeHtml(agoText(d.last_log_epoch, opts.now)) + '</b></span>' +
-                '<span class="fact">Reinicios <b>' + boots + '</b></span>' +
-                '<span class="fact' + (newPanics ? ' bad' : '') + '"' + (ackTitle ? ' title="' + escapeHtml(ackTitle) + '"' : '') + '>Panics <b>' + panics + '</b></span>' +
+                // Reinicios y panics solo si hubo (en 0 no dicen nada y le quitan lugar al resto)
+                (boots ? '<span class="fact">Reinicios <b>' + boots + '</b></span>' : '') +
+                (panics || newPanics ? '<span class="fact' + (newPanics ? ' bad' : '') + '"' + (ackTitle ? ' title="' + escapeHtml(ackTitle) + '"' : '') + '>Panics <b>' + panics + '</b></span>' : '') +
                 (canAck ? '<button class="fact fact-btn" data-act="ack" title="ACK: dar por vistos los panics hasta ahora (los contadores siguen)">' +
                           '<i class="ti ti-checks" aria-hidden="true"></i>ACK</button>' : '') +
             '</div>' +
             testBlockHtml(d, opts.now) +
-            (opts.buckets ? '<div class="bars" aria-label="Actividad por hora, últimas ' + opts.buckets.length + ' h">' + activityBarsHtml(opts.buckets, opts.acked) + '</div>' +
-                            '<div class="baxis"><span>hace ' + opts.buckets.length + ' h</span><span>ahora</span></div>' : '') +
-            '<div class="bf"><span class="fw"' + (fwTitle ? ' title="' + escapeHtml(fwTitle) + '"' : '') + '>Firmware <b>' + escapeHtml(d.fw_version || '—') + '</b></span>' +
-                (lock ? '<span class="lock" title="' + escapeHtml(lock.title) + '"><i class="ti ti-lock"></i>' + escapeHtml(lock.user) +
-                        (lock.reservation ? ', ' + escapeHtml(lock.text.replace('vence en ', '')) : '') + '</span>' : '') +
+            (bars ? '<div class="bars" aria-label="Actividad, últimas ' + escapeHtml(hoursText(span)) + '">' + activityBarsHtml(bars, opts.acked) + '</div>' +
+                    '<div class="baxis"><span>hace ' + escapeHtml(hoursText(span)) + '</span><span>ahora</span></div>' : '') +
+            '<div class="bf"><span class="fw"' + (fwTitle ? ' title="' + escapeHtml(fwTitle) + '"' : '') + '><span>Firmware <b>' + escapeHtml(d.fw_version || '—') + '</b></span>' +
+                    (fl ? '<small class="flash-info' + (fl.ok === false ? ' bad' : '') + '" title="' + escapeHtml(fl.title) + '">' +
+                          (fl.mark ? '<span class="' + (fl.ok ? 'ok-mark' : 'fail-mark') + '">' + fl.mark + '</span> ' : '') +
+                          escapeHtml(fl.when) + (fl.user ? ' · ' + avatarHtml(fl.user) + escapeHtml(fl.user) : '') + '</small>' : '') + '</span>' +
+                (opts.edit ? '<a class="icon-btn" href="' + escapeHtml(opts.edit) + '" title="Editar nota y propiedades en el dashboard del bench"><i class="ti ti-pencil"></i></a>' : '') +
                 (opts.direct ? '<a class="icon-btn" href="' + escapeHtml(opts.direct) + '" title="Abrir directo en el bench"><i class="ti ti-external-link"></i></a>' : '') +
-                '<button class="icon-btn" data-act="copy" title="Copiar config para deploy.py"><i class="ti ti-copy"></i></button>' +
+                '<button class="icon-btn" data-act="copy" title="Copiar el nombre, el comando de espbench o la config de deploy.py"><i class="ti ti-copy"></i></button>' +
                 '<a class="btn" href="' + escapeHtml(opts.href || ('device.html?tty=' + encodeURIComponent(d.tty_name))) + '"><i class="ti ti-terminal-2"></i>Monitor</a>' +
             '</div>' +
         '</article>';
@@ -1765,6 +2089,363 @@
         return {ok: true, text: t, error: null};
     }
 
+    // ── Dashboard v3 (spec bench-v3 §7.2): KPIs, matriz de disponibilidad, mapa de calor y tabla ──
+    // Todo recibe ctx = {catalog, act, now}: catalog es el catálogo (o una función d → el de su bench, en
+    // bench-master), act(d) la actividad de la placa ({buckets, totals, acked} de /api/activity) y now en ms.
+
+    function ctxCatalog(ctx, d) {
+        var c = ctx && ctx.catalog;
+        return typeof c === 'function' ? c(d) : c || null;
+    }
+    function ctxAct(ctx, d) { return (ctx && ctx.act && ctx.act(d)) || null; }
+    function boardName(d) { return d.device_key || d.tty_name || d.mac || ''; }
+
+    // KPIs (reemplazan las pestañas). Cada uno filtra la grilla (kpiMatch); en la URL como ?kpi=.
+    // online: sin problemas (lo que no está en "con problemas"); down: las placas de benches que no responden.
+    var KPIS = [
+        {id: 'online', label: 'En línea', icon: 'activity'},
+        {id: 'free', label: 'Libres', icon: 'circle-check'},
+        {id: 'reserved', label: 'Reservadas', icon: 'lock'},
+        {id: 'problems', label: 'Con problemas', icon: 'alert-triangle'},
+        {id: 'avoid', label: 'No tocar / rotas', icon: 'hand-stop'},
+        {id: 'down', label: 'Benches caídos', icon: 'server-off'}
+    ];
+
+    function kpiMatch(d, id, ctx) {
+        var now = ctx && ctx.now;
+        switch (id) {
+            case 'online': return !boardProblem(d, now);
+            case 'free': return boardFree(d, ctxCatalog(ctx, d), now);
+            case 'reserved': var l = lockInfo(d, now); return !!(l && l.reservation);
+            case 'problems': return boardProblem(d, now);
+            case 'avoid': return boardStatus(d, now, ctxCatalog(ctx, d)).cls === 'avoid';
+            case 'down': return d.bench_online === false;
+            default: return true;
+        }
+    }
+
+    // Un ?kpi= que no existe es "todas".
+    function pickKpi(v) { return KPIS.some(function (k) { return k.id === v; }) ? v : ''; }
+
+    /*
+     * Los números de la franja. benches: la lista de bench-master (sin ella, en la Pi, no hay "benches caídos").
+     * → {total, online, free, reserved, problems, avoid, down (placas de benches caídos), benches, benchesDown}
+     */
+    function boardKpis(devices, ctx, benches) {
+        var out = {total: (devices || []).length, benches: benches ? benches.length : null,
+                   benchesDown: benches ? benches.filter(function (b) { return !b.online; }).length : null};
+        KPIS.forEach(function (k) {
+            out[k.id] = (devices || []).filter(function (d) { return kpiMatch(d, k.id, ctx); }).length;
+        });
+        return out;
+    }
+
+    /*
+     * La franja de KPIs: botones data-kpi (el activo con .on; click otra vez = todas). opts: {benches: mostrar
+     * benches caídos (bench-master), tv: sin botones}. "No tocar" solo si hay alguna (o está elegido).
+     */
+    function kpiStripHtml(k, active, opts) {
+        opts = opts || {};
+        var tiles = [
+            {id: 'online', value: k.online + '<small>/' + k.total + '</small>', level: k.total && k.online < k.total ? '' : 'ok',
+             title: k.online + ' de ' + k.total + ' placas sin problemas'},
+            {id: 'free', value: String(k.free), level: k.total && !k.free ? 'warn' : 'ok', title: 'Sanas y sin reserva ni lock: lo que elegiría pick'},
+            {id: 'reserved', value: String(k.reserved), level: '', title: 'Con una reserva vigente'},
+            {id: 'problems', value: String(k.problems), level: k.problems ? 'bad' : '', title: 'Panic, boot loop, sin log, reset anormal, caídas u offline'}
+        ];
+        if (k.avoid || active === 'avoid') tiles.push({id: 'avoid', value: String(k.avoid), level: '', title: 'Estado no tocar o roto: pick no las elige'});
+        if (opts.benches && k.benches !== null) {
+            tiles.push({id: 'down', value: k.benchesDown + '<small>/' + k.benches + '</small>', level: k.benchesDown ? 'bad' : '',
+                        title: k.benchesDown ? k.down + ' placas en benches que no responden' : 'Todos los benches responden'});
+        }
+        var tag = opts.tv ? 'div' : 'button';
+        return tiles.map(function (t) {
+            var kp = KPIS.filter(function (x) { return x.id === t.id; })[0];
+            return '<' + tag + ' class="kpi' + (t.level ? ' ' + t.level : '') + (t.id === active ? ' on' : '') + '"' +
+                   (opts.tv ? '' : ' data-kpi="' + t.id + '" aria-pressed="' + (t.id === active) + '"') +
+                   ' title="' + escapeHtml(t.title + (opts.tv ? '' : t.id === active ? '\nClick: sacar el filtro' : '\nClick: filtrar')) + '"><span class="kpi-l"><i class="ti ti-' + kp.icon + '" aria-hidden="true"></i>' +
+                   escapeHtml(kp.label) + (opts.tv ? '' : '<i class="ti ti-' + (t.id === active ? 'filter-off' : 'filter') + ' kpi-f" aria-hidden="true"></i>') +
+                   '</span><b>' + t.value + '</b></' + tag + '>';
+        }).join('');
+    }
+
+    // ── Matriz de disponibilidad chip × conectividad (bench-master) ──
+
+    // Valores de una categoría en una placa; sin ninguno, [''] ("Sin chip").
+    function cellValues(d, cat) {
+        var v = propValues((d.props || {})[cat]);
+        return v.length ? v : [''];
+    }
+
+    function matrixAxis(cat, catalog, seen, empty) {
+        var c = (catalog || []).filter(function (x) { return x.id === cat; })[0];
+        var order = c ? (c.values || []).map(function (v) { return [v.id, v.label || v.id]; }) : [];
+        var ids = order.map(function (o) { return o[0]; });
+        Object.keys(seen).sort().forEach(function (id) { if (id && ids.indexOf(id) < 0) order.push([id, id]); });
+        if (seen['']) order.push(['', empty]);
+        return order.filter(function (o) { return seen[o[0]]; }).map(function (o) { return {id: o[0], label: o[1]}; });
+    }
+
+    /*
+     * Libres / total por chip (filas) y conectividad (columnas). Una placa con varios valores en una categoría
+     * multi (WiFi y LTE) cuenta en cada celda, como groupBoards. Libre = boardFree (el criterio de pick), con el
+     * catálogo del bench de la placa. Orden: el del catálogo (ctx.order, o ctx.catalog si no es una función; en el
+     * master, la unión de los catálogos);
+     * las sin valor al final. → {rows, cols, cells: {chip: {conn: {free, total}}}}
+     */
+    function availabilityMatrix(devices, ctx) {
+        var cells = {}, rowSeen = {}, colSeen = {};
+        (devices || []).forEach(function (d) {
+            var free = boardFree(d, ctxCatalog(ctx, d), ctx && ctx.now);
+            cellValues(d, 'chip').forEach(function (r) {
+                cellValues(d, 'conectividad').forEach(function (c) {
+                    rowSeen[r] = colSeen[c] = true;
+                    var row = cells[r] = cells[r] || {};
+                    var cell = row[c] = row[c] || {free: 0, total: 0};
+                    cell.total++;
+                    if (free) cell.free++;
+                });
+            });
+        });
+        var cat = ctx && (ctx.order || (typeof ctx.catalog !== 'function' ? ctx.catalog : null));
+        return {rows: matrixAxis('chip', cat, rowSeen, 'Sin chip'), cols: matrixAxis('conectividad', cat, colSeen, 'Sin conectividad'),
+                cells: cells};
+    }
+
+    // Color de una celda: rojo sin libres, ámbar si quedan menos de la mitad, verde si no.
+    function matrixLevel(free, total) {
+        if (!total) return '';
+        if (!free) return 'bad';
+        return free * 2 < total ? 'warn' : 'ok';
+    }
+
+    // La celda elegida (?cell=chip|conectividad; '' = sin valor). '' o null: sin filtro.
+    function matrixMatch(d, cell) {
+        if (!cell) return true;
+        var i = cell.indexOf('|');
+        if (i < 0) return true;
+        return cellValues(d, 'chip').indexOf(cell.slice(0, i)) >= 0 && cellValues(d, 'conectividad').indexOf(cell.slice(i + 1)) >= 0;
+    }
+
+    function matrixCellLabel(m, cell) {
+        var i = (cell || '').indexOf('|');
+        if (i < 0) return '';
+        var r = m.rows.filter(function (x) { return x.id === cell.slice(0, i); })[0];
+        var c = m.cols.filter(function (x) { return x.id === cell.slice(i + 1); })[0];
+        return (r ? r.label : cell.slice(0, i) || 'Sin chip') + ' × ' + (c ? c.label : cell.slice(i + 1) || 'Sin conectividad');
+    }
+
+    // La matriz como tabla: cada celda con placas es un botón data-cell="chip|conn" (libres/total).
+    function matrixHtml(m, active) {
+        if (!m.rows.length) return '';
+        return '<table class="matrix"><thead><tr><th></th>' + m.cols.map(function (c) {
+            return '<th scope="col">' + (c.id ? '<i class="ti ti-' + propIcon('conectividad', c.id) + '" aria-hidden="true"></i>' : '') + escapeHtml(c.label) + '</th>';
+        }).join('') + '</tr></thead><tbody>' + m.rows.map(function (r) {
+            return '<tr><th scope="row">' + escapeHtml(r.label) + '</th>' + m.cols.map(function (c) {
+                var x = (m.cells[r.id] || {})[c.id];
+                if (!x) return '<td></td>';
+                var key = r.id + '|' + c.id;
+                return '<td><button class="mx ' + matrixLevel(x.free, x.total) + (key === active ? ' on' : '') + '" data-cell="' + escapeHtml(key) + '" title="' +
+                       escapeHtml(r.label + ' × ' + c.label + ': ' + x.free + (x.free === 1 ? ' libre' : ' libres') + ' de ' + x.total +
+                                   (key === active ? '\nClick: sacar el filtro' : '\nClick: ver solo estas')) + '"><b>' + x.free + '</b>/' + x.total + '</button></td>';
+            }).join('') + '</tr>';
+        }).join('') + '</tbody></table>';
+    }
+
+    // ── Mapa de calor: una fila por placa, una columna por hora (por 4 h en 7 d) ──
+
+    // El peor evento de un bucket: panic/boot loop > reinicio > tests que fallaron > flash > tests.
+    function heatKind(b) {
+        if (!b) return '';
+        if (b.panic || b.boot_loop) return 'panic';
+        if (b.boot) return 'boot';
+        if (b.test_fail) return 'tfail';
+        if (b.flash) return 'flash';
+        if (b.test || b.test_boot || b.test_panic) return 'test';
+        return '';
+    }
+    var STATUS_WEIGHT = {bad: 300, warn: 200, off: 100};
+
+    /*
+     * Filas del mapa de calor, ordenadas por problemas: primero el estado (bad, warn, off), después cuántos
+     * panics/boot loops y reinicios sin ACK hay en el rango. Sana = sin problema de estado y sin panic ni boot
+     * loop después del ACK: van aparte (colapsadas). → {rows: [{d, status, cells: [{kind, title, acked, resv}],
+     * score}], healthy: [...], hours}
+     */
+    function heatRows(devices, ctx) {
+        var now = ctx && ctx.now, hours = 0;
+        var all = (devices || []).map(function (d) {
+            var a = ctxAct(ctx, d) || {};
+            var raw = a.buckets || [];
+            var bs = aggregateBuckets(raw, raw.length > 48 ? 4 : 1) || [];
+            var span = bucketHours(bs);
+            if (span > hours) hours = span;
+            var bad = 0, boots = 0;
+            var cells = bs.map(function (b, i) {
+                var inf = bucketInfo(b, i, span, a.acked);
+                if (!inf.before) {
+                    bad += (b.panic || 0) + (b.boot_loop ? 1 : 0);
+                    boots += b.boot || 0;
+                }
+                return {kind: heatKind(b), title: inf.title, acked: inf.before, resv: !!b.reserve};
+            });
+            var st = boardStatus(d, now, ctxCatalog(ctx, d));
+            var score = (STATUS_WEIGHT[st.cls] || 0) + bad * 10 + boots;
+            return {d: d, status: st, cells: cells, score: score, healthy: !STATUS_WEIGHT[st.cls] && !bad};
+        });
+        var byName = function (x, y) { return boardName(x.d).localeCompare(boardName(y.d)) || String(x.d.bench || '').localeCompare(String(y.d.bench || '')); };
+        return {rows: all.filter(function (r) { return !r.healthy; }).sort(function (x, y) { return y.score - x.score || byName(x, y); }),
+                healthy: all.filter(function (r) { return r.healthy; }).sort(byName), hours: hours};
+    }
+
+    /*
+     * El mapa de calor. opts: {href(d) (el monitor; la fila es un link), bench (mostrar el bench, bench-master),
+     * expanded (las sanas también; si no, una fila "+N sanas" con data-act="heat-expand"), tv (sin links)}.
+     */
+    function heatmapHtml(h, opts) {
+        opts = opts || {};
+        function row(r) {
+            var d = r.d, tag = opts.tv || !opts.href ? 'div' : 'a';
+            return '<' + tag + ' class="hrow' + (r.healthy ? ' sana' : '') + '"' + (tag === 'a' ? ' href="' + escapeHtml(opts.href(d)) + '"' : '') +
+                   (tag === 'a' ? ' aria-label="Abrir el monitor de ' + escapeHtml(boardName(d)) + '"' : '') +
+                   ' data-tty="' + escapeHtml(d.tty_name) + '"' + (d.bench ? ' data-bench="' + escapeHtml(d.bench) + '"' : '') + '>' +
+                   '<span class="hname" title="' + escapeHtml([boardName(d), d.bench, d.tty_name].filter(Boolean).join(' · ')) + '"><b>' + escapeHtml(boardName(d)) + '</b>' +
+                   (opts.bench && d.bench ? '<small>' + escapeHtml(d.bench) + '</small>' : '') + '</span>' +
+                   '<span class="status ' + r.status.cls + '">' + escapeHtml(r.status.text) + '</span>' +
+                   '<span class="hcells">' + (r.cells.length ? r.cells.map(function (c) {
+                       return '<i class="' + (c.kind + (c.resv ? ' resv' : '') + (c.acked ? ' acked' : '')).trim() + '" title="' + escapeHtml(c.title) + '"></i>';
+                   }).join('') : '<em>sin actividad</em>') + '</span>' +
+                   (tag === 'a' ? '<span class="hgo" title="Abrir el monitor"><i class="ti ti-chevron-right" aria-hidden="true"></i></span>' : '<span></span>') +
+                   '</' + tag + '>';
+        }
+        var html = '<div class="heat-axis"><span></span><span></span><span class="hcells"><small>hace ' + escapeHtml(hoursText(h.hours || 24)) +
+                   '</small><small>ahora</small></span><span></span></div>' + h.rows.map(row).join('');
+        if (!h.rows.length && h.healthy.length && !opts.expanded && !opts.tv) html += '<div class="heat-ok">Ninguna con problemas en el rango.</div>';
+        if (h.healthy.length) {
+            html += opts.expanded || !h.rows.length && opts.tv ? h.healthy.map(row).join('')
+                  : '<' + (opts.tv ? 'div' : 'button') + ' class="heat-more"' + (opts.tv ? '' : ' data-act="heat-expand"') + '>+' + h.healthy.length +
+                    (h.healthy.length === 1 ? ' sana' : ' sanas') + '</' + (opts.tv ? 'div' : 'button') + '>';
+        }
+        if (opts.expanded && h.healthy.length && !opts.tv) html += '<button class="heat-more" data-act="heat-collapse">Ocultar las sanas</button>';
+        return '<div class="heat' + (opts.tv ? ' tv' : '') + '">' + html + '</div>';
+    }
+
+    // ── Tabla: una fila por placa, columnas ordenables ──
+
+    var TABLE_COLS = [
+        {id: 'status', label: 'Estado'}, {id: 'name', label: 'Placa'}, {id: 'bench', label: 'Bench', master: true},
+        {id: 'chip', label: 'Chip'}, {id: 'fw', label: 'Firmware'}, {id: 'flash', label: 'Último flash', dir: 'desc'},
+        {id: 'lock', label: 'Lock'}, {id: 'uptime', label: 'Encendida', dir: 'desc'}, {id: 'panics', label: 'Panics', dir: 'desc'}
+    ];
+    // Estado de peor a mejor (orden ascendente = lo que hay que mirar primero).
+    var STATUS_RANK = {bad: 0, warn: 1, off: 2, flash: 3, test: 4, avoid: 5, ok: 6};
+
+    function uptimeSeconds(d, now) {
+        var r = d && d.health && d.health.last_reset, t = r && parseLocal(r.ts);
+        if (!t || d.state !== 'monitoring') return null;
+        return Math.max(0, ((now === undefined ? Date.now() : now) - t.getTime()) / 1000);
+    }
+
+    function boardPanics(d, ctx) {
+        var a = ctxAct(ctx, d);
+        if (a && a.buckets) return activityTotals(a.buckets).panic;
+        return (d.health && d.health.panics) || 0;
+    }
+
+    function chipLabel(d, ctx) {
+        var cat = (ctxCatalog(ctx, d) || []).filter(function (c) { return c.id === 'chip'; })[0];
+        return propValues((d.props || {}).chip).map(function (v) {
+            var f = cat ? (cat.values || []).filter(function (x) { return x.id === v; })[0] : null;
+            return f && f.label ? f.label : v;
+        }).join(', ');
+    }
+
+    // Valor de una columna para ordenar (null = vacío: va al final en los dos sentidos).
+    function tableValue(d, col, ctx) {
+        var now = ctx && ctx.now;
+        switch (col) {
+            case 'status': return STATUS_RANK[boardStatus(d, now, ctxCatalog(ctx, d)).cls];
+            case 'name': return boardName(d).toLowerCase();
+            case 'bench': return d.bench ? String(d.bench).toLowerCase() : null;
+            case 'chip': return chipLabel(d, ctx).toLowerCase() || null;
+            case 'fw': return [d.fw_project, d.fw_version].filter(Boolean).join(' ').toLowerCase() || null;
+            case 'flash': var f = d.last_flash_ts && parseLocal(d.last_flash_ts); return f ? f.getTime() : null;
+            case 'lock': var l = lockInfo(d, now); return l ? l.user.toLowerCase() : null;
+            case 'uptime': return uptimeSeconds(d, now);
+            case 'panics': return boardPanics(d, ctx);
+            default: return null;
+        }
+    }
+
+    // Columna y sentido: ?sort no válido → estado ascendente (lo peor arriba).
+    function pickSort(col, dir) {
+        return {col: TABLE_COLS.some(function (c) { return c.id === col; }) ? col : 'status', dir: dir === 'desc' ? 'desc' : 'asc'};
+    }
+
+    // Click en un encabezado: la misma columna invierte el sentido; otra arranca en el suyo (los números que
+    // importan —panics, último flash, encendida— de mayor a menor).
+    function sortToggle(sort, col) {
+        if (sort && sort.col === col) return {col: col, dir: sort.dir === 'asc' ? 'desc' : 'asc'};
+        var c = TABLE_COLS.filter(function (x) { return x.id === col; })[0];
+        return pickSort(col, c && c.dir);
+    }
+
+    // Ordena (copia): por la columna, vacíos al final, empate por nombre y bench.
+    function sortBoards(devices, col, dir, ctx) {
+        var sign = dir === 'desc' ? -1 : 1;
+        return (devices || []).map(function (d) { return {d: d, v: tableValue(d, col, ctx)}; }).sort(function (a, b) {
+            var an = a.v === null || a.v === undefined, bn = b.v === null || b.v === undefined;
+            if (an !== bn) return an ? 1 : -1;
+            if (!an && a.v !== b.v) return (typeof a.v === 'number' ? a.v - b.v : String(a.v).localeCompare(String(b.v))) * sign;
+            return boardName(a.d).localeCompare(boardName(b.d)) || String(a.d.bench || '').localeCompare(String(b.d.bench || ''));
+        }).map(function (x) { return x.d; });
+    }
+
+    /*
+     * La tabla. opts: {sort: {col, dir}, master (columna bench), href(d) (monitor), ctx}. Encabezados: botones
+     * data-sort con aria-sort. Filas data-tty / data-bench; el nombre es el link al monitor.
+     */
+    function boardTableHtml(devices, opts) {
+        opts = opts || {};
+        var ctx = opts.ctx || {}, now = ctx.now, sort = opts.sort || pickSort();
+        var cols = TABLE_COLS.filter(function (c) { return !c.master || opts.master; });
+        return '<div class="btable-wrap"><table class="btable"><thead><tr>' + cols.map(function (c) {
+            var on = sort.col === c.id;
+            return '<th scope="col"' + (on ? ' aria-sort="' + (sort.dir === 'desc' ? 'descending' : 'ascending') + '"' : '') + '><button data-sort="' + c.id + '"' +
+                   (on ? ' class="on"' : '') + '>' + escapeHtml(c.label) + (on ? '<i class="ti ti-chevron-' + (sort.dir === 'desc' ? 'down' : 'up') + '" aria-hidden="true"></i>' : '') +
+                   '</button></th>';
+        }).join('') + '</tr></thead><tbody>' + devices.map(function (d) {
+            var st = boardStatus(d, now, ctxCatalog(ctx, d)), lock = lockInfo(d, now), fl = flashInfo(d, now);
+            var up = uptimeText(uptimeParts(d, now)), pn = boardPanics(d, ctx);
+            var href = opts.href ? opts.href(d) : 'device.html?tty=' + encodeURIComponent(d.tty_name);
+            var cell = {
+                status: '<span class="status ' + st.cls + '">' + escapeHtml(st.text) + '</span>',
+                name: '<a class="mon-link" href="' + escapeHtml(href) + '" title="Abrir el monitor (log en vivo y consola)">' +
+                      '<i class="ti ti-terminal-2" aria-hidden="true"></i><b>' + escapeHtml(boardName(d)) + '</b></a><small>' + escapeHtml(d.tty_name || '') + '</small>',
+                bench: escapeHtml(d.bench || ''),
+                chip: escapeHtml(chipLabel(d, ctx) || '—'),
+                fw: '<span title="' + escapeHtml([d.fw_project, d.fw_idf ? 'ESP-IDF ' + d.fw_idf : ''].filter(Boolean).join(' · ')) + '">' + escapeHtml(d.fw_version || '—') + '</span>',
+                flash: fl ? '<span title="' + escapeHtml(fl.title) + '">' + (fl.mark ? '<span class="' + (fl.ok ? 'ok-mark' : 'fail-mark') + '">' + fl.mark + '</span> ' : '') +
+                            escapeHtml(fl.when) + (fl.user ? ' ' + avatarHtml(fl.user) : '') + '</span>' : '—',
+                lock: lock ? '<span class="lock" title="' + escapeHtml(lock.title) + '">' + avatarHtml(lock.user) + escapeHtml(lock.user) + '</span>' : '',
+                uptime: escapeHtml(up || '—'),
+                panics: pn ? '<b class="fail-mark">' + pn + '</b>' : '<span class="dim">0</span>'
+            };
+            // La fila entera abre el monitor (data-href, lo maneja la página); el nombre es el link visible
+            return '<tr data-tty="' + escapeHtml(d.tty_name) + '"' + (d.bench ? ' data-bench="' + escapeHtml(d.bench) + '"' : '') +
+                   ' data-href="' + escapeHtml(href) + '" class="st-' + st.cls + '">' +
+                   cols.map(function (c) { return '<td class="c-' + c.id + '">' + cell[c.id] + '</td>'; }).join('') + '</tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+
+    // Vistas de la grilla: ?view= gana a la recordada (eb.view).
+    var VIEWS = [['cards', 'Cards', 'layout-grid'], ['table', 'Tabla', 'table'], ['heat', 'Calor', 'grid-dots']];
+    function pickView(fromUrl, stored) {
+        var ok = VIEWS.map(function (v) { return v[0]; });
+        if (ok.indexOf(fromUrl) >= 0) return fromUrl;
+        return ok.indexOf(stored) >= 0 ? stored : 'cards';
+    }
+
     // ── Monitor (device.html): a dónde vuelve y la nota y propiedades en el header ──
 
     /*
@@ -1775,6 +2456,8 @@
      * → {home, href, master: nombre del bench si es por el master, o null}. `home` es a donde filtran los chips.
      */
     function monitorNav(pathname, referrer, origin) {
+        var app = /^(.*?)\/benches\/([^/]+)\/([^/]+)$/.exec(pathname || '');
+        if (app) return appMonitorNav(app, pathname, referrer, origin);
         var m = /^(.*?)\/bench\/([^/]+)\/device\.html$/.exec(pathname || '');
         var home = m ? m[1] + '/' : basePath(pathname || '/');
         var out = {home: home, href: home, master: null};
@@ -1787,6 +2470,20 @@
         return out;
     }
 
+    // El monitor adentro de la app del master (/benches/<n>/<tty>, D14): vuelve a donde estabas (la página
+    // anterior de la app, con su ?q=/?group=/?tab=); si no se sabe, a Placas. Los chips filtran en Placas.
+    function appMonitorNav(m, pathname, referrer, origin) {
+        var bench = m[2];
+        try { bench = decodeURIComponent(bench); } catch (e) { /* tal cual */ }
+        var home = m[1] + '/';
+        var out = {home: home, href: home, master: bench, app: true};
+        var r = null;
+        try { r = referrer ? new URL(referrer) : null; } catch (e) { r = null; }
+        if (r && r.origin === origin && r.pathname !== pathname && r.pathname.indexOf(m[1] + '/') === 0 &&
+            r.pathname.indexOf(m[1] + '/bench/') !== 0) out.href = r.pathname + r.search;
+        return out;
+    }
+
     // Home filtrada por una propiedad (click en un chip del monitor): el master o el bench, según nav.
     function navFilterHref(nav, filter) {
         return nav.home + '?q=' + encodeURIComponent(filter);
@@ -1796,13 +2493,113 @@
      * ¿El bench guarda nota y propiedades? false si /api/properties dio 404 (catalogStatus) o si
      * el device no trae `props` ni `note` (un server anterior); null si todavía no se sabe.
      */
-    function metaSupported(d, catalogStatus) {
+    function metaSupported(d, catalogStatus, version) {
+        var f = hasFeature(version, 'props');
+        if (f !== null) return f;
         if (catalogStatus === 404) return false;
         if (d && d.mac && !('props' in d) && !('note' in d)) return false;
         return catalogStatus ? true : null;
     }
 
     var META_OFF_TITLE = 'Este bench no soporta notas ni propiedades: actualizalo';
+
+    /*
+     * ¿El bench soporta `feature`? Lo dice /api/version `features` (D13: una sola UI, servida por el
+     * master, contra benches de versiones distintas). true / false, o null si el bench no manda
+     * `features` (anterior a D13) o todavía no se sabe: ahí cada página sigue con lo de antes (el 404).
+     */
+    function hasFeature(version, feature) {
+        var f = version && version.features;
+        if (!Array.isArray(f)) return null;
+        return f.indexOf(feature) >= 0;
+    }
+
+    // ── bench-master (app, D14): alertas y reservas, sin DOM ───────────────
+
+    // Tipo de alerta → [clase, ícono, título]
+    var ALERT_KINDS = {panic: ['bad', 'bolt', 'Panic en '], boot_loop: ['bad', 'repeat', 'Boot loop en '], flash: ['flash', 'upload', 'Flash en '],
+                       silent: ['warn', 'volume-off', 'Sin log: '], down: ['bad', 'server-off', 'No responde: '],
+                       tests: ['bad', 'flask', 'Tests fallaron en ']};
+
+    /*
+     * Alertas de bench-master: benches que no responden, panics, boot loops y flashes de `recent`
+     * (/api/activity de cada bench: extra[bench].activity), placas sin log y corridas de tests con fallas.
+     * opts.href(bench, tty, ev) arma el link al evento (ev puede faltar) y opts.benchHref(bench) el de un
+     * bench caído. → [{id, type, who, sub, ts, href, bench, tty}], la más nueva primero.
+     */
+    function masterAlerts(benches, extra, devices, opts) {
+        opts = opts || {};
+        var href = opts.href || function () { return null; };
+        var benchHref = opts.benchHref || function (b) { return b.url; };
+        var out = [];
+        (benches || []).forEach(function (b) {
+            if (!b.online) out.push({id: 'down:' + b.name, type: 'down', who: b.name, sub: 'bench', ts: b.last_seen,
+                                     href: benchHref(b), bench: b.name, tty: null});
+            var act = (((extra || {})[b.name] || {}).activity || {}).devices || {};
+            Object.keys(act).forEach(function (tty) {
+                (act[tty].recent || []).forEach(function (ev) {
+                    if (ev.type === 'boot_loop' && ev.detail && ev.detail.phase === 'end') return;
+                    var det = ev.detail || {};
+                    det = ev.type === 'panic' ? (det.reason || det.kind || '') : ev.type === 'flash' ? (det.user || '') : '';
+                    out.push({id: b.name + ':' + tty + ':' + ev.ts + ':' + ev.type, type: ev.type, who: act[tty].key || tty,
+                              sub: [b.name, det].filter(Boolean).join(', '), ts: ev.ts, href: href(b.name, tty, ev), bench: b.name, tty: tty});
+                });
+            });
+        });
+        (devices || []).forEach(function (d) {
+            if (silentFor(d, opts.now) !== null) out.push({id: 'silent:' + d.bench + ':' + d.tty_name, type: 'silent', who: d.device_key || d.tty_name,
+                                                           sub: d.bench, ts: isoLocal(d.last_log_epoch), href: href(d.bench, d.tty_name),
+                                                           bench: d.bench, tty: d.tty_name});
+            // Una corrida de tests terminada con fallas en las últimas 24 h (testView: después no se muestra)
+            var tv = testView(d.test, opts.now);
+            if (tv && tv.status === 'done' && tv.failed) out.push({id: 'tests:' + d.bench + ':' + d.tty_name + ':' + d.test.run_id, type: 'tests',
+                                                                  who: d.device_key || d.tty_name, sub: [d.bench, tv.text].join(', '),
+                                                                  ts: isoLocal(d.test.ended), href: href(d.bench, d.tty_name),
+                                                                  bench: d.bench, tty: d.tty_name});
+        });
+        return out.filter(function (a) { return ALERT_KINDS[a.type]; })
+                  .sort(function (a, b) { return (b.ts || '').localeCompare(a.ts || ''); });
+    }
+
+    /*
+     * Reservas y locks agrupados por usuario (página Reservas del master): cada usuario con sus placas y
+     * sus agentes anidados (`alejo/ota-pr123` y `alejo-ota` son agentes de alejo, como en userAvatar).
+     * → [{owner, total, boards: [{d, lock}], agents: [{agent, holder, boards}]}]; usuarios y agentes en
+     * orden alfabético, placas por nombre. Las sesiones con lease (F2) se suman después.
+     */
+    // sessions (F2): [{principal, status, bench, ...}] de GET api/sessions de cada bench: cada agente lleva las
+    // suyas (`sessions`), y un agente con sesión y sin placas también aparece.
+    function reservationsByUser(devices, now, sessions) {
+        var users = {};
+        var user = function (owner) { return users[owner] = users[owner] || {owner: owner, total: 0, boards: [], agents: {}}; };
+        var agentOf = function (u, a, holder) {
+            return u.agents[a] = u.agents[a] || {agent: a, holder: holder, boards: [], sessions: []};
+        };
+        (devices || []).forEach(function (d) {
+            var lock = lockInfo(d, now);
+            if (!lock) return;
+            var a = userAvatar(lock.user);
+            var u = user(a.owner);
+            u.total++;
+            if (!a.agent) { u.boards.push({d: d, lock: lock}); return; }
+            agentOf(u, a.agent, lock.user).boards.push({d: d, lock: lock});
+        });
+        (sessions || []).forEach(function (s) {
+            var p = String(s.principal || ''), i = p.indexOf('/');
+            if (i <= 0) return;
+            agentOf(user(p.slice(0, i)), p.slice(i + 1), p).sessions.push(s);
+        });
+        var byName = function (x, y) {
+            var nx = x.d.device_key || x.d.tty_name || '', ny = y.d.device_key || y.d.tty_name || '';
+            return nx.localeCompare(ny) || String(x.d.bench || '').localeCompare(String(y.d.bench || ''));
+        };
+        return Object.keys(users).sort().map(function (k) {
+            var u = users[k];
+            u.boards.sort(byName);
+            u.agents = Object.keys(u.agents).sort().map(function (n) { u.agents[n].boards.sort(byName); return u.agents[n]; });
+            return u;
+        });
+    }
 
     /*
      * Nota y propiedades en el header del monitor, compactas: los chips (mismo orden y roles que la
@@ -1857,7 +2654,21 @@
             '<path class="line" d="' + d + '"/>' + dots + '</svg>'};
     }
 
+    // Aviso del monitor cuando la lectura viene del archivo de bench-master (header X-Espbench-Source: archive): el
+    // bench no contesta. `iso`: X-Espbench-Archived-At, el último pull bueno. `nowMs` para los tests.
+    function archiveNotice(iso, nowMs) {
+        var d = iso ? new Date(iso) : null;
+        if (!d || isNaN(d.getTime())) return 'bench offline: historial respaldado';
+        var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+        var now = new Date(nowMs === undefined ? Date.now() : nowMs);
+        var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() &&
+                      d.getDate() === now.getDate();
+        return 'bench offline: historial respaldado hasta ' +
+               (sameDay ? 'las ' + hm : 'el ' + pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1) + ' a las ' + hm);
+    }
+
     return {
+        archiveNotice: archiveNotice,
         fmtDur: fmtDur, secondsUntil: secondsUntil, expiresText: expiresText, lockInfo: lockInfo,
         forceConfirmText: forceConfirmText, searchMatch: searchMatch,
         propValues: propValues, PROP_CATEGORIES: PROP_CATEGORIES, avoided: avoided, avoidedBy: avoidedBy, noteInfo: noteInfo, noteHtml: noteHtml, noteCheck: noteCheck, NOTE_MAX: NOTE_MAX,
@@ -1867,7 +2678,7 @@
         eventCounts: eventCounts, eventContext: eventContext, cursorSession: cursorSession, parseCursor: parseCursor,
         safeType: safeType, mergeEvents: mergeEvents, backoffMs: backoffMs,
         sessionLabel: sessionLabel, sessionFile: sessionFile, expandRangeLine: expandRangeLine, findLine: findLine,
-        cursorOffset: cursorOffset,
+        cursorOffset: cursorOffset, cursorCmp: cursorCmp, cursorSegment: cursorSegment,
         lineMark: lineMark, tsMs: tsMs, EventMarks: EventMarks,
         logCategorizer: logCategorizer, logFilterPasses: logFilterPasses, logFilterSelection: logFilterSelection,
         logCatBarHtml: logCatBarHtml, compactCount: compactCount, LOG_LEVELS: LOG_LEVELS,
@@ -1884,10 +2695,23 @@
         lastFlashHtml: lastFlashHtml, summarize: summarize, basePath: basePath, wsUrl: wsUrl,
         SILENT_S: SILENT_S, silentFor: silentFor, boardStatus: boardStatus, monitorState: monitorState, uptimeParts: uptimeParts, uptimeText: uptimeText, agoText: agoText,
         activityTotals: activityTotals, activityBarsHtml: activityBarsHtml, benchChips: benchChips, boardCardHtml: boardCardHtml, boardMetaHtml: boardMetaHtml,
+        aggregateBuckets: aggregateBuckets, hoursText: hoursText, userAvatar: userAvatar, avatarHtml: avatarHtml,
+        flashInfo: flashInfo, copyOptions: copyOptions, busyBoards: busyBoards, resetConfirmText: resetConfirmText,
+        reserveAction: reserveAction, eventHref: eventHref, principalRelation: principalRelation,
+        sessionView: sessionView, handoffDefault: handoffDefault, expiringMine: expiringMine,
+        accessView: accessView, accessPanelHtml: accessPanelHtml, keySaveInstructions: keySaveInstructions,
+        usersAdminRows: usersAdminRows,
+        setKnownUsers: setKnownUsers, authHeader: authHeader, authMode: authMode, parseStoredAuth: parseStoredAuth,
         cardProps: cardProps, propIcon: propIcon, benchTagHtml: benchTagHtml,
         groupOptions: groupOptions, pickGroup: pickGroup, groupBoards: groupBoards, groupHeaderHtml: groupHeaderHtml,
         boardFree: boardFree, locationCheck: locationCheck, locationView: locationView, LOCATION_MAX: LOCATION_MAX,
-        monitorNav: monitorNav, navFilterHref: navFilterHref, metaSupported: metaSupported,
+        monitorNav: monitorNav, navFilterHref: navFilterHref, metaSupported: metaSupported, hasFeature: hasFeature,
+        ALERT_KINDS: ALERT_KINDS, masterAlerts: masterAlerts, reservationsByUser: reservationsByUser,
+        KPIS: KPIS, kpiMatch: kpiMatch, pickKpi: pickKpi, boardKpis: boardKpis, kpiStripHtml: kpiStripHtml,
+        availabilityMatrix: availabilityMatrix, matrixLevel: matrixLevel, matrixMatch: matrixMatch, matrixHtml: matrixHtml,
+        matrixCellLabel: matrixCellLabel, heatKind: heatKind, heatRows: heatRows, heatmapHtml: heatmapHtml,
+        TABLE_COLS: TABLE_COLS, tableValue: tableValue, pickSort: pickSort, sortToggle: sortToggle, sortBoards: sortBoards, boardTableHtml: boardTableHtml,
+        VIEWS: VIEWS, pickView: pickView, bucketInfo: bucketInfo,
         monitorMetaHtml: monitorMetaHtml, META_OFF_TITLE: META_OFF_TITLE,
         areaChartSvg: areaChartSvg,
         TEST_RESULTS: TEST_RESULTS, TEST_FAILED: TEST_FAILED, testView: testView, testBarHtml: testBarHtml,

@@ -9,7 +9,30 @@ description: Flashear y observar placas ESP32 reales en la Pi de espbench con el
 
 ## Configuración (una vez, antes de reservar)
 
-`ESPBENCH_USER` y `ESPBENCH_LOCK_TOKEN` son tu identidad en el banco: **uno por agente**. Dos agentes con el mismo par comparten la reserva y se pisan sin enterarse. Si el entorno no los tiene, pedíselos al usuario (o usá `<usuario>-<tarea>` con un token propio). `espbench who <dev> --json` muestra quién tiene la placa (`mine: true` = vos).
+Usás el **usuario y la clave de la persona que te lanzó** (`ESPBENCH_USER` + `ESPBENCH_KEY`, o `user`/`key` en `~/.config/espbench.json`) y te nombrás con **`ESPBENCH_AGENT`**: un nombre corto por tarea (`ota-pr123`; a-z, 0-9, `.`, `_`, `-`). Todo lo que hagas queda a nombre de `usuario/agente` (`alejo/ota-pr123`): tus reservas, tus flashes y los eventos. No inventes un par ni pidas otra clave. `espbench whoami --json` dice cómo te ve cada bench (`principal`, `role`; un bench con `error: auth` no acepta la clave).
+
+- **Un `ESPBENCH_AGENT` distinto por agente.** Dos agentes del mismo usuario son hermanos: no pueden tocar la placa del otro (`locked`, "la tiene tu agente ..."). Lo que reservó tu usuario sí lo podés usar (y liberar), y tu usuario puede usar y soltar lo tuyo.
+- Si el entorno no tiene `ESPBENCH_KEY` (bench o usuario sin claves todavía), sigue andando el par de antes: `ESPBENCH_USER` + `ESPBENCH_LOCK_TOKEN`, **uno por agente** (`<usuario>-<tarea>` con un token propio). Si un bench contesta `auth` pidiendo usuario (`mode: required`), avisale a la persona: necesitás su clave.
+- **Por Tailscale** (D15): si la persona tiene usuario con su login de Tailscale y no hay `ESPBENCH_KEY`, alcanza con `ESPBENCH_USER` + `ESPBENCH_AGENT`: el bench te reconoce por la máquina (whois) y queda igual a nombre de `usuario/agente` (`espbench whoami --json` trae `tailscale` y `via: tailscale`). La clave, si la hay, la lee el CLI del almacén del sistema (`espbench login <usuario>`, lo corre la persona, no vos). Si `whoami` dice que la persona no tiene usuario, avisale: lo pide ella con `espbench register` (un admin lo aprueba); vos no pidas acceso ni guardes claves.
+- `espbench who <dev> --json` muestra quién tiene la placa (`mine: true` = vos). `espbench mine --agents --json`: lo tuyo y lo de los agentes de tu usuario.
+
+### Sesión de agente (al empezar y al terminar)
+
+Con usuario y clave, **abrí una sesión al empezar** y **cerrala al terminar**: lo que reserves o flashees queda atado a
+ella, y si te morís sin cerrarla el banco lo suelta solo (15 min sin señal + 5 de gracia; antes le avisa a tu dueño).
+
+```bash
+eval "$(espbench agent start ota-pr123 --purpose 'OTA del PR 123')"   # exporta ESPBENCH_AGENT, ESPBENCH_SESSION, ESPBENCH_PURPOSE
+# ... reserve / flash / send / logs: cada comando ya es señal de vida
+espbench agent ping --json      # si vas a estar más de 10 min sin hablarle al banco (un build largo)
+espbench agent stop --json      # al terminar: suelta todo lo de la sesión en todos los benches
+```
+
+- `espbench agents --json`: tus sesiones (y las de los otros agentes de tu usuario) con sus placas.
+- Error `session_expired` (exit 6): tu sesión venció y el banco ya soltó sus placas. Abrí otra (`agent start`) y
+  volvé a reservar; no reintentes con la vieja.
+- Sin placa libre: `espbench pick --where chip=esp32-s3 --wait 30m --json` se pone en la cola de bench-master
+  (`ESPBENCH_MASTER`) y te reserva la primera que se libere (o `queue_timeout`, exit 4).
 
 ## Reglas
 
@@ -36,6 +59,8 @@ Cada placa tiene **propiedades** (`props`, categorías fijas: `estado`, `uso`, `
 4. `espbench send <dev> "<comando>" --until "<texto esperado>" --json` → `match` trae la línea que lo cumplió; `lines`, lo que salió desde el envío.
 5. Si algo crasheó: `espbench events <dev> --type panic --json`, después `espbench logs <dev> --around panic --json` (del boot anterior al siguiente).
 6. Iterá 3–5. Al terminar: `espbench release <dev> --json` (y `note --clear` si dejaste una nota).
+
+Otros útiles: `espbench mine --agents --json` (lo que tenés tomado vos y tus agentes, en todos los benches), `espbench ack <dev> --json` (si provocaste panics a propósito: deja de verse en rojo en el dashboard; los contadores siguen), `espbench open <dev> --print --json` (la URL del monitor para pasarle al usuario). `logs -f` es para humanos (stream, sin `--json`).
 
 ## Esperas
 
@@ -96,13 +121,13 @@ Si el bench tiene dongle (`espbench wifi` no da `unsupported`), la red WiFi de l
 | 1 | `bad_request`, `unexpected`, `in_use`, `unsupported` | corregí el pedido (regex, anchor de tiempo, opción); `unexpected`: reportalo. `in_use`: el valor de propiedad que querés borrar lo usa alguna placa (`message` dice cuáles): no lo saques de las placas sin preguntar. `unsupported`: ese bench es anterior a notas/propiedades: avisale al usuario que lo actualice |
 | 2 | `flash_failed` | leé `error_hint` y `log_tail`; rc 2 suele ser placa que no entra en download mode: `espbench reset <dev> --bootloader` y reintentá una vez |
 | 3 | `crashed` | el firmware crasheó: mirá `crash` y `lines`, después `logs --around panic`. Es un bug del firmware, no del banco |
-| 4 | `timeout` | no apareció el `until`: mirá `lines` (¿salió otra cosa?) antes de subir el `--timeout` |
+| 4 | `timeout`, `queue_timeout` | no apareció el `until`: mirá `lines` (¿salió otra cosa?) antes de subir el `--timeout`. `queue_timeout`: `pick --wait` no consiguió placa a tiempo; avisá |
 | 5 | `busy` | la placa está flasheando o sin MAC todavía: reintentá en unos segundos |
-| 6 | `locked`, `reservation_lost`, `token_mismatch` | `locked`: otra persona tiene la placa. `espbench who <dev> --json`: con `reservation: true` es una reserva (vence sola: elegí otra placa o esperá); con `reservation: false` es el **lock permanente de su último flash** (no vence): elegí otra placa con `available: true`, o pedile al usuario que el dueño la suelte (`python client/deploy.py --unlock` con su `.flashcfg.json`, o `devremote --unlock <tty>` en la Pi). Nunca reintentes en loop. `reservation_lost`: tu reserva venció o la soltaron; `message` dice cuál. Si venció y nadie la tomó, `espbench reserve <dev> --json` y reintentá la escritura una vez; si la tiene otro, pará y avisá |
+| 6 | `locked`, `reservation_lost`, `token_mismatch`, `session_expired`, `session_mismatch` | `locked`: otra persona tiene la placa. `espbench who <dev> --json`: con `reservation: true` es una reserva (vence sola: elegí otra placa o esperá); con `reservation: false` es el **lock permanente de su último flash** (no vence): elegí otra placa con `available: true`, o pedile al usuario que el dueño la suelte (`espbench release` del dueño, `python client/deploy.py --unlock` con su `.flashcfg.json`, o `espbench-admin unlock <tty>` en la Pi). "la tiene tu agente X": es de otro agente de tu mismo usuario; no la pises, elegí otra o pedile a la persona que la suelte. Nunca reintentes en loop. `reservation_lost`: tu reserva venció o la soltaron; `message` dice cuál. Si venció y nadie la tomó, `espbench reserve <dev> --json` y reintentá la escritura una vez; si la tiene otro, pará y avisá |
 | 7 | `not_found`, `ambiguous`, `device_changed`, `session_down` | la placa no está o en su puerto hay otra: `espbench ls --json` y resolvé de nuevo. `ambiguous`: el mismo nombre en dos benches, elegí con `<dev>@<bench>`. `session_down`: el proceso de la placa en la Pi no corre: `espbench restart-session <dev> --json` y reintentá una vez |
 | 8 | `bad_anchor`, `cursor_expired` | el anchor no existe en esta sesión (`panic` sin panics) o el cursor es de una sesión borrada: usá `session` o `5m` |
 | 9 | `session_ended` | la placa se desconectó o su proceso se relanzó: `espbench ls --json`; si volvió, seguí desde `--since session` |
-| 10 | `network`, `auth`, `auth_config` | sin conexión con la Pi o token de la API faltante/incorrecto (`ESPBENCH_TOKEN`): avisale al usuario |
+| 10 | `network`, `auth`, `auth_config`, `forbidden` | sin conexión con la Pi, o la clave (`ESPBENCH_USER`/`ESPBENCH_KEY`) o el token de la API (`ESPBENCH_TOKEN`) faltan o no valen, o el rol del usuario no alcanza (`forbidden`: p. ej. forzar es de admin): avisale al usuario |
 | 11 | `tests_failed` | `espbench test` corrió y fallaron tests: mirá `tests[]` (`result`, `message`, `file:line`, `log`). No es un error del banco |
 
 Salvo el `reserve` de una reserva vencida, con exit 6 o 10 no reintentes en loop: lo resuelve una persona. Si un error llega **después** de escribir, el JSON trae lo que ya salió (`sent`, `cursor`, `job_id`): no repitas la escritura a ciegas, leé desde ese `cursor`.

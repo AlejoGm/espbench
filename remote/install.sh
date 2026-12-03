@@ -180,6 +180,11 @@ info "Instalando espbench-wifi en /usr/local/bin/..."
 cp "$REMOTE_DIR/infra/espbench-wifi" /usr/local/bin/espbench-wifi
 chmod +x /usr/local/bin/espbench-wifi
 
+# espbench-admin: administración con subcomandos (status, restart, unlock, cleanup, update, master); llama a los de siempre.
+info "Instalando espbench-admin en /usr/local/bin/..."
+cp "$REMOTE_DIR/infra/espbench-admin" /usr/local/bin/espbench-admin
+chmod +x /usr/local/bin/espbench-admin
+
 # espbench-master: bench-master en este bench, para el equipo. Se instala siempre pero no corre: se
 # activa a mano (sudo espbench-master enable), y el servicio solo arranca si existe bench-master.conf.
 info "Instalando espbench-master en /usr/local/bin/..."

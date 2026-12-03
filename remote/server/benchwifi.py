@@ -223,11 +223,12 @@ def status(boards: Optional[Dict[str, str]] = None) -> dict:
 # ---------- cambios ----------
 
 def reserved_by_others(lock_user: str, lock_token: str, now: Optional[float] = None) -> List[Tuple[str, "locks.Lock"]]:
-    """Placas del bench con una reserva que no es de este par: cambiar el WiFi les cambia la red."""
+    """Placas del bench con una reserva que no es de este par (o principal: ~auth, locks.relation): cambiar el WiFi
+    les cambia la red."""
     out = []
     for tty in runstate.list_all():
         lock = locks.read(tty, now)
-        if lock is not None and lock.reservation and not lock.owned_by(lock_user, lock_token):
+        if lock is not None and lock.reservation and locks.relation(lock, lock_user, lock_token) not in locks.MINE:
             out.append((tty, lock))
     return out
 
@@ -509,7 +510,7 @@ def _reserved_for_mac(mac: str, lock_user: str, lock_token: str, now: float) -> 
         if locks.normalize_mac(state.get("mac")) != want:
             continue
         lock = locks.read(tty, now)
-        if lock is not None and lock.reservation and not lock.owned_by(lock_user, lock_token):
+        if lock is not None and lock.reservation and locks.relation(lock, lock_user, lock_token) not in locks.MINE:
             out.append((tty, lock))
     return out
 

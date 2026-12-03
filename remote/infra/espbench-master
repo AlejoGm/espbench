@@ -6,6 +6,12 @@
 #   sudo espbench-master disable   apaga el servicio y saca la config (el bench queda como antes)
 #   espbench-master status         si está activado, en qué dirección escucha y con qué nombres
 #   espbench-master run            lo que corre el servicio (bench-master.service, como sfypi)
+#   sudo espbench-master https on|off|status
+#                                  HTTPS con `tailscale serve`: https://<nombre MagicDNS>/ → el master. Sin HTTPS el
+#                                  navegador no da notificaciones del sistema (ni portapapeles): con http los avisos van
+#                                  dentro de la página. Necesita los certificados HTTPS prendidos en la tailnet
+#                                  (admin de Tailscale → DNS → HTTPS Certificates) y que la ACL deje a los miembros
+#                                  llegar al 443 de tag:benchmaster (docs/security.md).
 #
 # Escucha solo en la IP de Tailscale del bench (no en la red local): el proxy de bench-master da consola
 # serie y resets de todos los benches. Acepta como Host esa IP, el nombre del bench y su nombre MagicDNS.
@@ -13,7 +19,11 @@
 # tag:bench:8080 y que los miembros le lleguen en el puerto del master (docs/security.md).
 #
 # Config $ESP_BASE/bench-master.conf: PORT (8090), ALLOW_HOSTS (nombres separados por coma), HOST (vacío =
-# la IP de Tailscale al arrancar). Solo para tests: ESPBENCH_MASTER_TEST=1 (sin root ni systemctl reales).
+# la IP de Tailscale al arrancar). Usuarios (spec bench-v3 §7.4): su copia de users.json en
+# $ESP_BASE/meta/master-users.json (`espbench users push` la escribe) y la clave del usuario benchmaster en
+# $ESP_BASE/master.key (del usuario del servicio, 600), si existe; la del usuario de rol scheduler (cola de espera,
+# D11) en $ESP_BASE/master-scheduler.key.
+# Solo para tests: ESPBENCH_MASTER_TEST=1 (sin root ni systemctl reales).
 set -euo pipefail
 
 ESP_BASE="${ESP_BASE:-/opt/esp}"
@@ -53,8 +63,17 @@ cmd_enable() {
     "$VENV/bin/pip" install -q -r "$repo/master/requirements.txt"
     names="$(conf_get ALLOW_HOSTS)"
     names="${names:-$(default_names)}"
+    local admin
+    admin="$(conf_get ADMIN)"
     printf 'PORT=%s\nALLOW_HOSTS=%s\nHOST=%s\n' "$(conf_get PORT | grep . || echo 8090)" "$names" "$(conf_get HOST)" > "$CONF"
+    [ -n "$admin" ] && echo "ADMIN=$admin" >> "$CONF"
     chmod 644 "$CONF"
+    # D15: la credencial del master (usuario benchmaster, rol master): lee los benches, reparte users.json y habla
+    # por las personas. Se crea una vez; el master la pone en su users.json y la reparte.
+    if [ ! -f "$ESP_BASE/master.key" ]; then
+        (umask 077; head -c 24 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n' > "$ESP_BASE/master.key")
+        chown sfypi "$ESP_BASE/master.key" 2>/dev/null || true
+    fi
     systemctl enable --now bench-master
     echo "bench-master activado: http://$(echo "$names" | cut -d, -f1):$(conf_get PORT)/ (solo por Tailscale)"
 }
@@ -88,16 +107,50 @@ cmd_run() {
     mkdir -p "$ESP_BASE/meta"
     printf '{"tailscale": true, "hosts": ["%s:8080"]}\n' "$host" > "$ESP_BASE/meta/master-benches.json"
     export ESPBENCH_BENCHES_CONFIG="$ESP_BASE/meta/master-benches.json"
-    args=(-m master --host "$host" --port "$port")
+    args=(-m master --host "$host" --port "$port" --users-file "$ESP_BASE/meta/master-users.json")
     [ -n "$names" ] && args+=(--allow-host "$names")
+    # Clave del usuario benchmaster (rol master, D15; antes archiver): la usan el BenchCache, el archiver (salvo
+    # --archive-auth-file), el reparto de users.json y el On-Behalf del proxy
+    [ -f "$ESP_BASE/master.key" ] && args+=(--users-key-file "$ESP_BASE/master.key")
+    # Clave del usuario de rol scheduler: la cola de espera del master pone holds en los benches (D11)
+    [ -f "$ESP_BASE/master-scheduler.key" ] && args+=(--scheduler-key-file "$ESP_BASE/master-scheduler.key")
+    # D15: un admin por su login de Tailscale (bootstrap: ADMIN=alejo@sensify.com en bench-master.conf)
+    local admin
+    admin="$(conf_get ADMIN)"
+    [ -n "$admin" ] && args+=(--admin "$admin")
     cd "$(repo_dir)"
     exec "$VENV/bin/python" "${args[@]}"
 }
 
+cmd_https() {
+    local action="${1:-status}" host port dns
+    [ -f "$CONF" ] || die "bench-master no está activado (sudo espbench-master enable)"
+    host="$(conf_get HOST)"; host="${host:-$(tailscale_ip)}"
+    port="$(conf_get PORT)"; port="${port:-8090}"
+    dns="$(conf_get ALLOW_HOSTS | tr ',' '\n' | grep '\.' | head -1)"
+    case "$action" in
+        on)
+            need_root
+            [ -n "$host" ] || die "Tailscale no tiene IP: ¿está conectado (tailscale up)?"
+            [ -n "$dns" ] || die "no sé el nombre MagicDNS del bench (ALLOW_HOSTS en $CONF)"
+            tailscale serve --bg --https=443 "http://$host:$port" \
+                || die "tailscale serve falló: ¿están prendidos los certificados HTTPS de la tailnet (admin → DNS → HTTPS Certificates)?"
+            echo "bench-master por HTTPS: https://$dns/" ;;
+        off)
+            need_root
+            tailscale serve --https=443 off || true
+            echo "bench-master sin HTTPS: http://$dns:$port/" ;;
+        status)
+            tailscale serve status 2>/dev/null || echo "sin tailscale serve" ;;
+        *) die "uso: espbench-master https on|off|status" ;;
+    esac
+}
+
 case "${1:-}" in
+    https)   shift; cmd_https "$@" ;;
     enable)  cmd_enable ;;
     disable) cmd_disable ;;
     status)  cmd_status ;;
     run)     cmd_run ;;
-    *)       echo "uso: espbench-master enable|disable|status|run" >&2; exit 2 ;;
+    *)       echo "uso: espbench-master enable|disable|status|run|https" >&2; exit 2 ;;
 esac

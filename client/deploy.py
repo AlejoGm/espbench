@@ -459,6 +459,8 @@ _TEMPLATE_CFG = {
             "name": "mi-board",
             "host": "sensipi01",
             "token": "",
+            "user": "tu-usuario",
+            "key": "",
             "lock_user": "tu-nombre",
             "lock_token": "token-secreto"
         }
@@ -497,10 +499,34 @@ def _normalize_remotes(cfg) -> list:
     if r is None:
         return []
     if isinstance(r, dict):
-        return [r]
-    if isinstance(r, list):
+        r = [r]
+    if not isinstance(r, list):
+        return []
+    return [_with_user(x) if isinstance(x, dict) else x for x in r]
+
+
+def _with_user(r: dict) -> dict:
+    """Usuario del bench (spec bench-v3 §4.7): `remote.user`/`remote.key` del .flashcfg.json o, si no están, los de
+    ESPBENCH_USER/ESPBENCH_KEY o ~/.config/espbench.json. Sin usuario, sigue con lock_user/lock_token."""
+    if r.get("user") and r.get("key"):
         return r
-    return []
+    try:
+        c = _lib.Config.load()
+    except Exception:
+        return r
+    if not c.authenticated:
+        return r
+    out = dict(r, user=c.user, key=c.key)
+    if c.agent and not r.get("agent"):
+        out["agent"] = c.agent
+    return out
+
+
+def _auth_headers(r: dict) -> dict:
+    """Para leer del bench (un bench en mode required no contesta sin usuario)."""
+    if r.get("user") and r.get("key"):
+        return {"Authorization": f"Bearer {r['user']}:{r['key']}"}
+    return {}
 
 def _remote_name(r: dict) -> str:
     return r.get("name") or r.get("device_key") or r.get("host", "?")
@@ -523,7 +549,8 @@ def _resolve_device_port(r: dict) -> tuple:
         global _benches_cache
         if _benches_cache is None:
             print("[REMOTE] Buscando benches (Tailscale + ~/.config/espbench-benches.json)...")
-            _benches_cache = benches.scan()
+            hdrs = _auth_headers(r)
+            _benches_cache = benches.scan(get_json=benches.authed_get_json(hdrs)) if hdrs else benches.scan()
         bench, info = benches.resolve(device_key, _benches_cache)
         r["host"] = bench.address
         print(f"[REMOTE] '{device_key}' está en el bench {bench.name} ({bench.address}), {info.get('tty_name')}")
@@ -532,7 +559,7 @@ def _resolve_device_port(r: dict) -> tuple:
     import urllib.request as _urllib
     url = f"http://{host}:{DASHBOARD_PORT}/api/device/by-key/{device_key}"
     try:
-        with _urllib.urlopen(url, timeout=10) as resp:
+        with _urllib.urlopen(_urllib.Request(url, headers=_auth_headers(r)), timeout=10) as resp:
             info = json.loads(resp.read())
         return int(info["port_tcp"]), info
     except Exception as e:
@@ -726,11 +753,12 @@ def unlock_remote(cfg):
     def unlock_one(r):
         r = dict(r)
         name       = _remote_name(r)
-        lock_user  = str(r.get("lock_user",  "")).strip()
-        lock_token = str(r.get("lock_token", "")).strip()
-        if not lock_user or not lock_token:
+        lock_user  = str(r.get("lock_user") or "").strip()
+        lock_token = str(r.get("lock_token") or "").strip()
+        user, key = str(r.get("user") or "").strip(), str(r.get("key") or "").strip()
+        if not (user and key) and (not lock_user or not lock_token):
             with results_lock:
-                results[name] = {"ok": False, "name": name, "error": "falta lock_user/lock_token"}
+                results[name] = {"ok": False, "name": name, "error": "falta user/key (o lock_user/lock_token)"}
             return
         if "port" not in r or r.get("host", "auto") == "auto":
             try:
@@ -746,8 +774,10 @@ def unlock_remote(cfg):
         try:
             s = socket.create_connection((host, port), timeout=30)
             try:
-                send_msg(s, {"token": token, "action": "unlock",
-                             "lock_user": lock_user, "lock_token": lock_token})
+                msg = {"token": token, "action": "unlock", "lock_user": lock_user, "lock_token": lock_token}
+                if user and key:
+                    msg.update(user=user, key=key, **({"agent": r["agent"]} if r.get("agent") else {}))
+                send_msg(s, msg)
                 resp = recv_msg(s)
                 resp.setdefault("name", name)
             finally:

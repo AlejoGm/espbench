@@ -127,7 +127,9 @@ test('boardCardHtml: card completa, escapada, con acciones', () => {
     assert.match(html, /data-act="rename"/);
     assert.match(html, /data-act="copy"/);
     assert.match(html, /href="device.html\?tty=ttyUSB0"/);
-    assert.match(html, /class="lock"[^>]*><i class="ti ti-lock"><\/i>ana</);
+    assert.match(html, /class="fact lock"[^>]*><span class="uav uav-c\d"[^>]*><i class="ti ti-[a-z-]+"[^>]*><\/i><\/span><i class="ti ti-lock"><\/i>ana</);
+    assert.doesNotMatch(html, /Reinicios|Panics/);                 // en 0 no se muestran
+    assert.match(html, /aria-label="Actividad, últimas 24 h"/);
     assert.match(html, /Último log <b>2 s<\/b>/);
     const m = EB.boardCardHtml(dev({}), {now: NOW, bench: 'pi2', href: 'bench/pi2/device.html?tty=ttyUSB0', direct: 'http://x:8080/device.html'});
     assert.match(m, /<div class="meta">SFY1 · ttyUSB0<\/div>/);              // el bench no va mezclado con el modelo
@@ -313,4 +315,93 @@ test('areaChartSvg: puntos dentro del área y marcas', () => {
     assert.equal(c.points[0][0], 12);
     assert.match(c.svg, /<circle class="mark"/);
     assert.equal((c.svg.match(/<circle/g) || []).length, 1);
+});
+
+// ── F0 (docs/specs/bench-v3.md §3) ──
+
+test('userAvatar: el mismo muñequito para el usuario y sus agentes; el agente con robot', () => {
+    const a = EB.userAvatar('alejo'), b = EB.userAvatar('alejo/ota-pr123'), c = EB.userAvatar('Alejo-ota');
+    assert.equal(a.owner, 'alejo');
+    assert.equal(b.owner, 'alejo'); assert.equal(b.agent, 'ota-pr123');
+    assert.equal(c.owner, 'alejo'); assert.equal(c.agent, 'ota');
+    assert.equal(a.icon, b.icon); assert.equal(a.color, c.color);
+    assert.ok(a.color >= 0 && a.color < 8);
+    assert.equal(EB.userAvatar(''), null);
+    assert.equal(EB.avatarHtml(null), '');
+    assert.match(EB.avatarHtml('alejo/ota'), /class="uav uav-c\d agent" title="Agente ota de alejo"/);
+    assert.match(EB.avatarHtml('alejo/ota'), /ti-robot uav-bot/);
+    assert.doesNotMatch(EB.avatarHtml('alejo'), /robot/);
+    // varios usuarios no caen todos en el mismo
+    const set = new Set(['alejo', 'facu', 'nachito', 'ana', 'pedro', 'lucia'].map((u) => { const x = EB.userAvatar(u); return x.icon + x.color; }));
+    assert.ok(set.size >= 5);
+    assert.match(EB.avatarHtml('<x>'), /title="&lt;x&gt;"/);
+});
+
+test('flashInfo y la card: último flash con resultado, quién y su muñequito', () => {
+    assert.equal(EB.flashInfo(dev({})), null);
+    const f = EB.flashInfo(dev({last_flash_ts: '2026-10-06T10:00:00', last_flash_user: 'facu', last_flash_ok: true}), NOW);
+    assert.deepEqual([f.ok, f.mark, f.user, f.when], [true, '✓', 'facu', 'hace 2 h']);
+    assert.equal(EB.flashInfo(dev({last_flash_ts: '2026-10-06T10:00:00', last_flash_ok: false}), NOW).mark, '✗');
+    const html = EB.boardCardHtml(dev({last_flash_ts: '2026-10-06T10:00:00', last_flash_user: 'facu', last_flash_ok: false}), {now: NOW});
+    assert.match(html, /class="flash-info bad"[^>]*><span class="fail-mark">✗<\/span> hace 2 h · <span class="uav/);
+    assert.match(html, /<\/span>facu<\/small>/);
+});
+
+test('card: reinicios y panics solo si hubo; 7 días en barras de 4 h', () => {
+    const b = Array(24).fill(0).map(() => ({boot: 0, panic: 0, flash: 0, boot_loop: 0, reserve: 0}));
+    b[20].boot = 2; b[22].panic = 1;
+    const html = EB.boardCardHtml(dev({}), {now: NOW, buckets: b});
+    assert.match(html, /Reinicios <b>2<\/b>/);
+    assert.match(html, /Panics <b>1<\/b>/);
+    const week = Array(168).fill(0).map(() => ({boot: 0, panic: 0, flash: 0, boot_loop: 0, reserve: 0}));
+    const w = EB.boardCardHtml(dev({}), {now: NOW, buckets: week});
+    assert.equal((w.match(/<span class="[^"]*" style="height:/g) || []).length, 42);
+    assert.match(w, /hace 7 d<\/span>/);
+});
+
+test('aggregateBuckets: agrupa desde la hora actual, suma y marca el rango', () => {
+    const b = [{boot: 1}, {boot: 2, reserve: 1}, {panic: 1}, {flash: 1}, {boot: 1}];
+    const g = EB.aggregateBuckets(b, 2);
+    assert.equal(g.length, 3);
+    assert.deepEqual(g[0], {_h0: 0, _n: 1, boot: 1});
+    assert.deepEqual(g[1], {_h0: 1, _n: 2, boot: 2, reserve: 1, panic: 1});
+    assert.deepEqual(g[2], {_h0: 3, _n: 2, flash: 1, boot: 1});
+    assert.equal(EB.aggregateBuckets(b, 1), b);
+    const html = EB.activityBarsHtml(g, 3);
+    assert.match(html, /title="Hace 5 h: 1 reinicio \(antes del ACK\)"/);
+    assert.match(html, /class="panic resv acked"[^>]*title="Hace 4 h – 2 h: 2 reinicios, 1 panic, reservada \(antes del ACK\)"/);
+    assert.doesNotMatch(html, /Hace 2 h – 0 h[^"]*antes del ACK/);
+    assert.equal(EB.hoursText(30), '30 h');
+    assert.equal(EB.hoursText(100), '4 d 4 h');
+    assert.equal(EB.hoursText(168), '7 d');
+});
+
+test('copyOptions: nombre@bench, comando del CLI y config de deploy.py', () => {
+    const o = EB.copyOptions(dev({}), 'sensibox', 'sensibox');
+    assert.deepEqual(o.map((x) => x.id), ['name', 'flash', 'deploy']);
+    assert.equal(o[0].text, 'medidor@sensibox');
+    assert.equal(o[1].text, 'espbench flash medidor@sensibox --verify');
+    assert.deepEqual(JSON.parse(o[2].text), {name: 'medidor', host: 'sensibox', token: '', lock_user: '', lock_token: ''});
+    assert.equal(EB.copyOptions(dev({device_key: "la de juan"}), null)[1].text, "espbench flash 'la de juan' --verify");
+});
+
+test('busyBoards: lo que un update interrumpiría', () => {
+    const exp = new Date(NOW + 3600e3);
+    const list = EB.busyBoards([dev({}), dev({device_key: 'a', state: 'flashing'}),
+                                dev({device_key: 'b', test: {status: 'running'}, lock_user: 'facu/ci', lock_expires_epoch: exp / 1000})], NOW);
+    assert.deepEqual(list, [{name: 'a', why: 'flasheando'}, {name: 'b', why: 'tests corriendo, reservada por facu/ci'}]);
+});
+
+test('resetConfirmText, reserveAction y eventHref', () => {
+    assert.equal(EB.resetConfirmText(dev({}), 'Resetear'), null);
+    assert.equal(EB.resetConfirmText(dev({test: {status: 'done'}}), 'Resetear'), null);
+    assert.equal(EB.resetConfirmText(dev({test: {status: 'running', done: 3, total: 9, user: 'ana'}}), 'Resetear'),
+                 'Resetear corta la corrida de tests en curso (3/9, de ana). ¿Seguir?');
+    assert.deepEqual(EB.reserveAction(null, 'ana'), {label: 'Reservar', renew: false});
+    assert.deepEqual(EB.reserveAction({user: 'ana'}, 'ana'), {label: 'Renovar', renew: true});
+    assert.equal(EB.reserveAction({user: 'pepe'}, 'ana'), null);
+    assert.equal(EB.reserveAction({user: 'pepe'}, null), null);
+    assert.equal(EB.eventHref('bench/pi 2/', 'ttyUSB0', {cursor: '20261006_120000_1:42', type: 'panic'}),
+                 'bench/pi 2/device.html?tty=ttyUSB0&at=20261006_120000_1%3A42&ev=panic');
+    assert.equal(EB.eventHref('', 'esp-slot1', {}), 'device.html?tty=esp-slot1');
 });

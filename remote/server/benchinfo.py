@@ -261,7 +261,7 @@ def device_activity(events_path, hours: int, now: float, ack: Optional[float] = 
                 totals[typ] += 1
                 after_ack.add(i)
         if typ in NOTABLE:
-            recent.append({"ts": ev["ts"], "type": typ, "detail": ev.get("detail") or {}})
+            recent.append({"ts": ev["ts"], "type": typ, "detail": ev.get("detail") or {}, "cursor": ev.get("cursor")})
     acked = 0 if ack is None else max(0, min(hours, math.ceil((ack - start) / 3600)))
     if acked and ack is not None and (acked - 1) in after_ack:
         acked -= 1

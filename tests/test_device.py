@@ -512,7 +512,7 @@ def test_transitions_are_state_events(monkeypatch, tmp_path):
     from server.events import parse_cursor
     log = (tmp_path / "devices" / "AABBCCDDEEFF" / "output.log").read_bytes()
     ev = [e for e in _events(tmp_path) if e["type"] == "state"][1]
-    _, off = parse_cursor(ev["cursor"])
+    _, _, off = parse_cursor(ev["cursor"])
     assert log[off:].split(b"\n")[0].endswith(b"monitoring -> flashing")
 
 
@@ -539,7 +539,7 @@ def test_serial_events_point_to_their_line(monkeypatch, tmp_path):
     found = {}
     for e in _events(tmp_path):
         if e["type"] in ("boot", "panic"):
-            _, off = parse_cursor(e["cursor"])
+            _, _, off = parse_cursor(e["cursor"])
             found[e["type"]] = log[off:].split(b"\n")[0].decode()[26:]
     assert found["boot"].startswith("rst:0x1 (POWERON_RESET)")
     assert found["panic"].startswith("Guru Meditation Error")
@@ -572,7 +572,7 @@ def test_state_event_cursor_is_atomic_with_its_taglog_line(monkeypatch, tmp_path
     data = (tmp_path / "devices" / "AABBCCDDEEFF" / "output.log").read_bytes()
     for e in _events(tmp_path):
         if e["type"] == "state":
-            _, off = parse_cursor(e["cursor"])
+            _, _, off = parse_cursor(e["cursor"])
             line = data[off:].split(b"\n")[0].decode()
             assert line.endswith(f"{e['detail']['from']} -> {e['detail']['to']}"), line
     assert data.count(b"intrusa") == 2

@@ -85,3 +85,42 @@ def test_read_returns_tail_of_big_log(monkeypatch):
     (home / "output.log").write_text("A" * 100 + "FINAL")
     monkeypatch.setattr(history, "MAX_READ", 10)
     assert history.read_session("ttyUSB0", MAC, "output.log") == "AAAAAFINAL"
+
+
+def _hdr(sid, seg=0):
+    tail = f" segmento {seg}" if seg else ""
+    return f"2026-10-05 16:00:00.000 | INFO  | devicelog      | sesión {sid} tty=ttyUSB0{tail}\n"
+
+
+def test_sessions_with_segments_are_grouped_and_ordered():
+    """Una sesión partida en segmentos (spec bench-v3 §6.2): cada archivo con su sesión y segmento; la actual primero,
+    después por sesión y segmento, del más nuevo al más viejo (el segmento 10 después del 9)."""
+    home = paths.device_home(MAC)
+    home.mkdir(parents=True)
+    old, cur = "20261004_100000_7", "20261005_100000_8"
+    for n in range(2):
+        (home / f"output_{old}_{n}.log").write_text(_hdr(old, n))
+    (home / f"output_{old}.log").write_text(_hdr(old, 2))               # el último de la sesión que terminó
+    for n in (0, 9, 10):
+        (home / f"output_{cur}_{n}.log").write_text(_hdr(cur, n))
+    (home / "output.log").write_text(_hdr(cur, 11))
+    got = [(s["name"], s["session"], s["segment"]) for s in history.list_sessions("ttyUSB0", MAC)]
+    assert got == [("output.log", cur, 11), (f"output_{cur}_10.log", cur, 10), (f"output_{cur}_9.log", cur, 9),
+                   (f"output_{cur}_0.log", cur, 0), (f"output_{old}.log", old, 2), (f"output_{old}_1.log", old, 1),
+                   (f"output_{old}_0.log", old, 0)]
+
+
+def test_session_path_finds_a_segment_by_header_when_it_is_still_the_last():
+    """El dashboard pide output_<sesión>_<n>.log (sale del cursor); si ese segmento es el último (output.log, o
+    output_<sesión>.log de una sesión que terminó), se encuentra por el header."""
+    home = paths.device_home(MAC)
+    home.mkdir(parents=True)
+    old, cur = "20261004_100000_7", "20261005_100000_8"
+    (home / f"output_{old}_0.log").write_text(_hdr(old))
+    (home / f"output_{old}.log").write_text(_hdr(old, 1))
+    (home / "output.log").write_text(_hdr(cur, 3))
+    assert history.session_path("ttyUSB0", MAC, f"output_{old}_0.log") == home / f"output_{old}_0.log"
+    assert history.session_path("ttyUSB0", MAC, f"output_{old}_1.log") == home / f"output_{old}.log"
+    assert history.session_path("ttyUSB0", MAC, f"output_{cur}_3.log") == home / "output.log"
+    assert history.session_path("ttyUSB0", MAC, f"output_{cur}_2.log") is None          # borrado
+    assert history.session_path("ttyUSB0", MAC, f"output_{old}_3.log") is None

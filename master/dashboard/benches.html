@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Benches · Bench Master</title>
+    <script src="/shared/theme.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/app.js"></script>
+</head>
+<body>
+<!-- Benches: una fila por bench (salud, WiFi, PIN); click abre su página (/benches/<n>) -->
+<main class="app-main">
+    <header class="page-h">
+        <h1>Benches</h1>
+        <span class="dim">Encontrados por Tailscale y tu lista</span>
+        <button class="pill sm" id="rescan" style="margin-left:auto"><i class="ti ti-refresh" aria-hidden="true"></i>Buscar benches</button>
+    </header>
+    <section class="card"><div class="list" id="benches"><div class="empty">Buscando benches…</div></div></section>
+</main>
+
+<script>
+    var esc = EB.escapeHtml;
+    EBApp.start();
+
+    function render(st) {
+        if (!st.loaded) return;
+        EBUi.patch(document.getElementById('benches'), st.benches.map(function(b) {
+            var ex = EBApp.extra(b.name), n = b.device_count, u = ex.update, w = EB.wifiView(ex.wifi);
+            var loc = EB.locationView(b.location);
+            var sub = b.online ? [loc && loc.label, n + (n === 1 ? ' placa' : ' placas'), 'v' + (b.version || '?')].filter(Boolean).join(' · ')
+                               : 'Sin respuesta desde ' + (EB.relTime(b.last_seen) || 'antes');
+            var chips = b.online ? EB.benchChips(ex.health).map(function(c) {
+                return '<span class="mchip ' + c.level + '" title="' + esc(c.label) + '"><i class="ti ti-' + c.icon + '" aria-hidden="true"></i><b>' +
+                       esc(c.value) + '</b></span>';
+            }).join('') + (w ? '<span class="mchip" title="' + esc(w.title) + '"><i class="ti ti-' + w.icon + '" aria-hidden="true"></i><b>' + esc(w.value) + '</b></span>' : '') +
+              (u && u.pin ? '<span class="mchip pin" title="Fijo en esta rama: el update automático no lo toca"><i class="ti ti-pin" aria-hidden="true"></i>' + esc(u.pin) + '</span>' : '') : '';
+            return '<div class="lrow brow' + (b.online ? '' : ' dim') + '">' +
+                '<a class="av" href="' + esc(EBNav.benchHref(b.name)) + '"><i class="ti ti-' + (b.online ? 'server-2' : 'server-off') + '" aria-hidden="true"></i></a>' +
+                '<a class="tx" href="' + esc(EBNav.benchHref(b.name)) + '"><div class="t">' + esc(b.name) + (b.online ? '' : ' <span class="status">Sin respuesta</span>') + '</div>' +
+                '<div class="s" title="' + esc(sub) + '">' + esc(sub) + '</div></a>' +
+                '<div class="mchips">' + chips + '</div>' +
+                '<div class="end">' +
+                    '<a class="icon-btn" href="' + esc(EBNav.benchHref(b.name, 'placas')) + '" title="Sus placas"><i class="ti ti-cpu"></i></a>' +
+                    '<a class="icon-btn" href="' + esc(EBNav.benchHref(b.name, 'mantenimiento')) + '" title="Mantenimiento: actualizar, liberar espacio"><i class="ti ti-tools"></i></a>' +
+                    '<a class="icon-btn" href="' + esc(b.url + '/') + '" title="Dashboard de respaldo en la Pi (directo, sin el master)"><i class="ti ti-external-link"></i></a>' +
+                '</div></div>';
+        }).join('') || '<div class="empty"><b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.</div>');
+    }
+    EBApp.on(render);
+
+    document.getElementById('rescan').addEventListener('click', function() {
+        var btn = this;
+        btn.disabled = true;
+        EBApp.getJson('/api/rescan', {method: 'POST'}).then(EBApp.refresh).then(EBApp.loadExtra)
+            .catch(function() {}).then(function() { btn.disabled = false; });
+    });
+</script>
+</body>
+</html>

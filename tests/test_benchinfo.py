@@ -182,6 +182,7 @@ def test_activity_buckets_by_hour():
     assert sum(x["boot"] for x in b) == 3
     assert [e["type"] for e in a["recent"]] == ["panic", "boot_loop", "flash"]     # más nuevo primero
     assert a["recent"][0]["detail"] == {"kind": "guru"}
+    assert a["recent"][0]["cursor"] == "c:20261006_000000_1:0"     # el master abre el monitor en el evento
 
 
 def test_activity_without_events_file():

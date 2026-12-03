@@ -82,6 +82,11 @@ def properties_file() -> pathlib.Path:
     return meta_dir() / "properties.json"
 
 
+def users_file() -> pathlib.Path:
+    """Usuarios fijos con clave y rol (users.py, docs/specs/bench-v3.md §4.1). Sin el archivo, auth como siempre."""
+    return meta_dir() / "users.json"
+
+
 def wifi_conf() -> pathlib.Path:
     """WiFi del banco (benchwifi, espbench-wifi setup): IFACE, SSID, CHANNEL. Sin la clave (vive en el keyfile de NM)."""
     return esp_base() / "wifi.conf"
@@ -100,6 +105,21 @@ def wifi_degrade_file() -> pathlib.Path:
 def log_categories_file() -> pathlib.Path:
     """Catálogo de categorías del log de este bench (logcat); sin el archivo, el default."""
     return meta_dir() / "log_categories.json"
+
+
+def archive_index_file() -> pathlib.Path:
+    """Índice del archivo para bench-master (archive.py): seq y sha256 de cada archivo cerrado, calculados una vez."""
+    return meta_dir() / "archive_index.json"
+
+
+def archive_acked_file() -> pathlib.Path:
+    """Acks del master (archive.py): path → sha256 + cuándo. Lo lee cleanup.py (como root) para borrar."""
+    return meta_dir() / "archive_acked.json"
+
+
+def archive_lock_file() -> pathlib.Path:
+    """flock del índice y los acks entre pedidos del api."""
+    return meta_dir() / "archive.lck"
 
 
 def legacy_properties_file() -> pathlib.Path:

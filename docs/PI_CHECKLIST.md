@@ -97,3 +97,125 @@ bench-master y el bench nuevo (identidad, URLs relativas, proxy, `host: auto`): 
       muestra la línea y el fan prende recién arriba de 70 °C (`vcgencmd measure_temp`).
 - [ ] `devremote --cleanup` y después `espbench logs <dev> --around <cursor de una sesión borrada>` →
       `cursor_expired` (esperado: los eventos quedan, el log no).
+
+## P4 — archivo para el master (bench-v3 F3)
+
+Lo que los tests en host no pueden ver: el api corriendo como `sfypi`, `sudo -n` de verdad, el reloj de la Pi y un
+disco lleno de verdad.
+
+- [ ] Segmentos por día: una placa que queda monitoreando de un día a otro → después de las 00:00 hay un
+      `devices/<MAC>/output_<sesión>_0.log` y el `output.log` empieza con `sesión <id> tty=<tty> segmento 1`;
+      `espbench logs <dev> --since <cursor de ayer>` sigue hasta hoy sin cortar, y el log en vivo del dashboard
+      no perdió ni repitió líneas a la medianoche.
+- [ ] Segmentos por tamaño: con un firmware muy verboso (o el tope bajado a mano en `device.py` para la prueba),
+      el segmento se cierra a los ~50 MB y los cursores nuevos son `c:<sesión>:<n>:<offset>`; el visor de un
+      evento de un segmento anterior abre su archivo (⤓ baja el segmento correcto).
+- [ ] Binarios (D8): después de un `espbench flash` (y de uno que falla), `ls devices/<MAC>/jobs/<job>/` muestra solo
+      `job.log`, `result.json` y `firmware.elf`; `current.elf` sigue y decodifica un backtrace.
+- [ ] `curl -H "Authorization: Bearer $(sudo cat /opt/esp/api_token)" localhost:8080/api/archive/manifest`: lista
+      sesiones, segmentos y jobs con sha256, y `sha256sum` del archivo coincide. El primer manifest de un bench con
+      muchos logs viejos contesta en pocos segundos (`pending` > 0 hasta terminar de hashear).
+- [ ] `GET /api/archive/file?path=../api_token` y `?path=devices/<MAC>/output.log` → 400.
+- [ ] `POST /api/archive/ack` con el sha256 de un segmento viejo → se borra de verdad (el api como `sfypi`,
+      `sudo -n` corre `cleanup.py --archive`); el último cerrado de la placa y `output.log` quedan; un ack con otro
+      sha256 → `rejected: sha256_mismatch` y no se borra nada.
+- [ ] `meta/archive_index.json` y `meta/archive_acked.json` los escribe `sfypi` (no root) y el api los puede reescribir
+      después de una limpieza.
+- [ ] Disco > 90 % (llenarlo con un archivo grande en un USB de prueba o en una Pi de descarte):
+      `sudo /opt/esp/venv/bin/python -m server.cleanup --archive --dry-run --base /opt/esp` muestra lo más viejo con
+      `disk`; sin `--dry-run` lo borra hasta bajar del 90 % y queda un evento `cleanup` con `unarchived: true` en la
+      placa (pestaña Eventos del dashboard).
+
+## P5 — archiver de bench-master (en la sensibox)
+
+- [ ] `espbench-master` con `--archive-auth-file` (root 600, `Bearer <api_token>` del bench; con F1, `Bearer
+      benchmaster:<clave>`): `curl localhost:8090/api/archive/status` lista cada bench con `last_pull` y sin
+      `last_error`; `/opt/esp/archive/devices/<MAC>/` se llena (`sessions/*.gz`, `live/`, `events/`, `jobs/`).
+- [ ] El primer pull de un bench con mucho log viejo: el uso de red de la Pi no pasa de ~1 MB/s (`iftop`/`nload` en la
+      Pi) y el dashboard del bench sigue respondiendo; `pending` baja vuelta a vuelta.
+- [ ] Después del pull, en la Pi quedan solo el `output.log`, el último cerrado de cada placa y el último job
+      (`ls /opt/esp/devices/<MAC>/`), y `zcat` del `.gz` en la sensibox da el mismo `sha256sum` que tenía en la Pi.
+- [ ] Un panic en una placa (`espbench send <dev> panic`): en menos de una vuelta (≤ 60 s) la copia viva de la
+      sensibox tiene el Guru Meditation; un segundo panic a los 2 min no dispara otro pull hasta los 10 min.
+- [ ] Durante un `espbench flash` o un `espbench test` el status del bench dice `paused` y la Pi no recibe pedidos
+      del archivo (log del api).
+- [ ] Apagar un bench: el monitor de una placa suya (`/benches/<n>/<tty>`) muestra "bench offline: historial
+      respaldado hasta las HH:MM", y las pestañas Eventos y Sesiones y el visor de un evento funcionan; al volver,
+      el archiver retoma sin bajar de nuevo lo que ya tenía.
+- [ ] Reiniciar el master con un bench apagado: el historial de ese bench se sigue viendo (sale del disco).
+- [ ] Medir el disco de la sensibox (`du -sh /opt/esp/archive`, `/api/bench/health`) a la semana, para confirmar los
+      180 días de `--archive-days` (D10).
+
+## P6 — usuarios (spec bench-v3 F1)
+
+- [ ] `sudo espbench-admin users add <vos> --role admin` imprime la clave una vez; `meta/users.json` queda 644 y del
+      dueño de `meta/` (el api lo puede reemplazar con `PUT /api/users`). `espbench-admin users list` sin claves.
+- [ ] `mode: optional`: el dashboard muestra "Entrar"; con login, reservar desde el monitor deja
+      `🔒 <usuario>` y el evento `reserve` con `auth: user`. Un `.flashcfg.json` viejo (par) sigue flasheando.
+- [ ] `ESPBENCH_USER`/`ESPBENCH_KEY`/`ESPBENCH_AGENT=prueba` en la Mac: `espbench whoami --json` válido en el bench,
+      `espbench flash <dev> --verify` deja el lock `<usuario>/prueba:~auth` (`cat /opt/esp/locks/<tty>`).
+- [ ] `sudo espbench-admin users mode required`: sin login el dashboard pide entrar (también para leer), el log en
+      vivo conecta con ticket (`?ticket=` en la pestaña Network) y `curl :8080/api/devices` da 401.
+- [ ] bench-master en la sensibox con `$ESP_BASE/master.key` (clave de `benchmaster`, rol archiver): con un bench en
+      `required` sigue viendo sus placas; su página pide login; el monitor de una placa por el proxy anda (log en
+      vivo con ticket). `espbench users push` (con `ESPBENCH_MASTER`) llega a los benches y al master.
+
+## P7 — sesiones de agente y cola (spec bench-v3 F2 y D11)
+
+- [ ] `eval "$(espbench agent start prueba)"`, `espbench reserve <dev>`: `cat /opt/esp/locks/<tty>` termina en
+      `:<sesión>`; `/opt/esp/meta/sessions/<sesión>.json` existe (dueño `sfypi`, 666). Sin `agent ping` 15 min:
+      Reservas del master la muestra "sin señal" y (con notificaciones) avisa al dueño; "Mantener" la renueva. Sin
+      nada 20 min: el reaper suelta la placa (evento `release` `lease_expired`) y borra el archivo.
+- [ ] `espbench agent stop`: suelta la reserva en todos los benches donde se usó la sesión.
+- [ ] Flash con `deploy.py` (sin sesión): el lock queda `...:<exp>:<MAC>::flash` y vence a las 4 h; la consola del
+      dashboard de otro usuario sigue escribiendo (no bloquea); un replug no lo borra (`esp32_tmux.sh`).
+- [ ] Cola: con un usuario de rol `scheduler` y `$ESP_BASE/master-scheduler.key` en la sensibox, `espbench pick
+      --where chip=<algo ocupado> --wait 10m` espera; al liberar la placa (otro `release`), en un poll del master
+      queda `hold` a tu nombre y el CLI la reserva. Un hold que nadie reclama vence a los 5 min.
+
+## P8 — HTTPS del master y avisos
+
+- [ ] Con los certificados HTTPS prendidos en la tailnet y el 443 en la ACL: `sudo espbench-master https on` → `https://<sensibox MagicDNS>/` abre la app con candado; login, monitor (WebSocket por `wss://`), reservar y editar una nota funcionan (el guard acepta el Origin https).
+- [ ] Por HTTPS: Alertas → avisarme pide permiso y llega una notificación del sistema con un panic provocado.
+- [ ] Por `http://sensibox:8090`: el interruptor prende igual y el panic llega como tarjeta en la página, con sonido y "(1)" en el título.
+- [ ] `sudo espbench-master https off` lo saca.
+
+## P9 — identidad por Tailscale y el master dueño de users.json (spec bench-v3 D15, §10)
+
+Antes de esto, actualizar **todos** los benches a la versión con D15: uno anterior rechaza el users.json del master
+(usuarios sin clave, rol `master`) y el master lo marca `error` en el estado del reparto.
+
+- [ ] **whois como `sfypi`** (el api y los `remote_esp32.py` corren como `sfypi`, no root): en un bench,
+      `sudo -u sfypi tailscale whois --json <IP de Tailscale de tu Mac>` devuelve `UserProfile.LoginName` con tu
+      login, y `sudo -u sfypi curl -s --unix-socket /var/run/tailscale/tailscaled.sock
+      'http://local-tailscaled.sock/localapi/v0/whois?addr=<IP>:1'` también. Si alguno da `permission denied` /
+      `Access denied`: `sudo tailscale set --operator=sfypi` y repetir. Con un nodo con tag (otra Pi):
+      `UserProfile.LoginName` = `tagged-devices` → el bench no lo toma como persona.
+- [ ] **Bootstrap único** (en la sensibox, la del master): `sudo espbench-master enable` crea
+      `/opt/esp/master.key` (600, de `sfypi`) si no estaba; poner `ADMIN=<tu login de Tailscale>` en
+      `/opt/esp/bench-master.conf` y `sudo systemctl restart bench-master`. Al arrancar, el master agrega a
+      `/opt/esp/meta/master-users.json` el usuario `benchmaster` (rol `master`, con la clave de `master.key`) y a vos
+      como admin sin clave. Después, **una vez por Pi** (antes el master no puede escribirle: el bench todavía no
+      conoce al rol `master`): copiar `/opt/esp/meta/master-users.json` de la sensibox al bench (`scp`) y
+      `sudo espbench-admin users import /tmp/master-users.json`.
+      `espbench-admin users list` muestra `benchmaster` (master) y tu login.
+- [ ] **Headers de `tailscale serve`** (con `espbench-master https on`): `https://<sensibox MagicDNS>/` sin login
+      guardado te muestra como tu usuario (chip "por Tailscale"), sin pedir clave. `curl -H 'Tailscale-User-Login:
+      otro@x.com' http://<sensibox>:8090/api/whoami` desde la Mac **no** te convierte en `otro`: sale tu login por
+      whois (los headers solo valen si el pedido viene del propio nodo).
+- [ ] **Pedir acceso**: desde una máquina de la tailnet con un login sin usuario, el master muestra "Hola, <nombre> —
+      te vemos por Tailscale como <login>" con el usuario propuesto; "Pedir acceso" → al admin le llega el aviso y el
+      número en Ajustes; Aprobar con rol `user` → la página de la otra persona entra sola (≤ 10 s) y en cada bench
+      online `espbench-admin users list` la muestra con su login (versión nueva). Rechazar → "rechazado".
+- [ ] `espbench register --wait` desde la Mac de alguien sin usuario: queda esperando, el admin aprueba, el CLI guarda
+      `user` en `~/.config/espbench.json`; `espbench whoami` muestra `tailscale` y `via: tailscale` en cada bench.
+- [ ] Sin clave (solo Tailscale): `ESPBENCH_AGENT=prueba espbench reserve <dev>` deja el lock
+      `<usuario>/prueba:~auth`; un flash con `espbench flash` también (el TCP de flasheo reconoce la IP por whois).
+- [ ] Desde el master, reservar una placa de un bench en `required`: el bench la deja a nombre de la persona (no de
+      `benchmaster`), con `X-Espbench-On-Behalf` (evento `reserve` con el principal de la persona).
+- [ ] Ajustes → Usuarios (admin): regenerar la clave de alguien muestra el modal con la clave una vez y las
+      pestañas Mac/Windows/Linux; en la Mac, `espbench login <usuario>` (pega la clave sin eco) la guarda en el
+      llavero (`security find-generic-password -s espbench -a <usuario>`) y `espbench whoami` entra por clave.
+- [ ] Reconciliación: con un bench apagado durante un cambio de usuarios, al volver se actualiza solo en ≤ 10 min
+      (estado del reparto en Ajustes: `ok` con la versión del master).
+

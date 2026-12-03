@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Alertas · Bench Master</title>
+    <script src="/shared/theme.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/app.js"></script>
+</head>
+<body>
+<!-- Alertas: todas (EB.masterAlerts), cada una con link al monitor de la placa en ese evento -->
+<main class="app-main">
+    <header class="page-h">
+        <h1>Alertas</h1>
+        <span class="dim">Del rango de las barras (24 h o 7 d) · click abre la placa en el evento</span>
+    </header>
+    <div class="section-h"><div class="tabs" id="types"></div></div>
+    <section class="card">
+        <div class="list" id="alerts"><div class="empty">Cargando…</div></div>
+        <div class="notify-row setting" style="margin-top:14px"><i class="ti ti-bell-ringing" aria-hidden="true"></i>
+            <div class="tx"><b>Avisarme con una notificación del sistema</b><span>De lo que aparece después de abrir una página del master; nunca de un flash</span></div>
+            <button class="switch" id="notify" role="switch" aria-checked="false" aria-label="Notificaciones"></button></div>
+    </section>
+</main>
+
+<script>
+    var esc = EB.escapeHtml;
+    var type = new URLSearchParams(location.search).get('type') || '';
+    EBApp.start();
+
+    function render(st) {
+        if (!st.loaded) return;
+        var all = EBApp.alerts();
+        var counts = {};
+        all.forEach(function(a) { counts[a.type] = (counts[a.type] || 0) + 1; });
+        EBUi.patch(document.getElementById('types'), '<button class="tab' + (type ? '' : ' on') + '" data-type="">Todas<b>' + all.length + '</b></button>' +
+            Object.keys(EB.ALERT_KINDS).filter(function(t) { return counts[t]; }).map(function(t) {
+                return '<button class="tab' + (t === type ? ' on' : '') + '" data-type="' + t + '">' + esc(EB.ALERT_KINDS[t][2].replace(/( en |: )$/, '')) + '<b>' + counts[t] + '</b></button>';
+            }).join(''));
+        var shown = all.filter(function(a) { return !type || a.type === type; });
+        EBUi.patch(document.getElementById('alerts'), shown.map(EBApp.alertRowHtml).join('') ||
+            '<div class="empty" style="padding:24px 8px">' + (st.extraLoaded ? 'Nada que revisar.' : 'Leyendo la actividad de los benches…') + '</div>');
+    }
+    EBApp.on(render);
+    document.getElementById('types').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-type]');
+        if (!b) return;
+        type = b.dataset.type;
+        var u = new URL(location.href);
+        if (type) u.searchParams.set('type', type); else u.searchParams.delete('type');
+        history.replaceState(null, '', u.pathname + u.search);
+        render(EBApp.state);
+    });
+
+    function syncNotify() { document.getElementById('notify').setAttribute('aria-checked', EBApp.notifyOn() ? 'true' : 'false'); }
+    document.getElementById('notify').addEventListener('click', function() {
+        EBApp.setNotify(!EBApp.notifyOn()).then(function(mode) {
+            // Sin HTTPS (o si el navegador las niega) no hay notificaciones del sistema: los avisos van en la página
+            if (mode === 'page') EBUi.pageNotify('Avisos dentro de esta página',
+                'Sin HTTPS el navegador no da notificaciones del sistema: llegan acá, con sonido, mientras la pestaña esté abierta.');
+        }, function(e) {
+            EBUi.modal({title: 'Notificaciones', html: esc(e.message), actions: [{id: 'cancel', label: 'Cerrar'}]});
+        }).then(syncNotify);
+    });
+    syncNotify();
+</script>
+</body>
+</html>
