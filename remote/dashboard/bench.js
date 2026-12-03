@@ -271,6 +271,50 @@
             ], function (id) { if (id === 'update') askUpdate(); else askCleanup(); });
         });
 
+        // ¿Soy admin de este bench? (api/whoami del bench; por el master, la persona). Para ofrecer "Forzar".
+        function whoP() {
+            return fetch('api/whoami').then(function (r) { return r.ok ? r.json() : null; }, function () { return null; });
+        }
+
+        // El interruptor "Forzar aunque haya placas en uso" de un modal (update y limpieza): solo para un admin
+        // (EB.canForceBench), apagado; prendido, lista quién tiene cada placa y el botón pasa a "Forzar…".
+        function forceBox(m, ctx) {
+            var slot = m.body.querySelector('[data-force]');
+            function draw() {
+                var v = EB.forceView({admin: ctx.admin, busy: ctx.busy, busyError: ctx.busyError, checked: ctx.checked});
+                slot.innerHTML = !v.offer ? '' :
+                    '<label class="enter-opt force-opt"><input type="checkbox" data-force-on' + (v.on ? ' checked' : '') + '> ' +
+                    'Forzar aunque haya placas en uso <span class="dim">(admin)</span></label>' +
+                    (v.on ? '<div class="warn-box"><b>Se cortan:</b><ul>' + (ctx.busy.length ? ctx.busy.map(function (x) {
+                        return '<li><b>' + esc(x.name) + '</b>: ' + esc(x.why) + '</li>';
+                    }).join('') : '<li>' + esc(ctx.busyError || 'las placas en uso') + '</li>') + '</ul></div>' : '');
+                var go = m.box.querySelector('[data-id=go]');
+                if (go && ctx.label) go.lastChild.textContent = v.on ? 'Forzar…' : ctx.label;
+                return v;
+            }
+            slot.addEventListener('change', function (e) {
+                if (e.target.matches('[data-force-on]')) { ctx.checked = e.target.checked; draw(); }
+            });
+            ctx.draw = draw;
+            whoP().then(function (w) { ctx.admin = EB.canForceBench(w, st.version); draw(); });
+            return ctx;
+        }
+
+        // POST con force: confirmar antes (quién tiene cada placa). → Promise de la respuesta, o null si no se confirmó.
+        function confirmForce(v) {
+            return new Promise(function (resolve) {
+                if (!v.confirm) { resolve(true); return; }
+                EBUi.modal({title: 'Forzar', html: esc(v.confirm),
+                    actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Forzar', icon: 'alert-triangle', danger: true}],
+                    onAction: function (id) { resolve(id === 'go'); }});
+            });
+        }
+
+        function postJson(url, body) {
+            return EBAuth.fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+                .then(function (r) { return r.json().catch(function () { return null; }).then(function (d) { return [r.ok, r.status, d]; }); });
+        }
+
         function askUpdate() {
             var busy = EB.busyBoards(devices());
             var u = st.update, version = st.version && st.version.version;
@@ -281,33 +325,52 @@
                        '<div class="note">Con una ref queda fijo ahí. Vacío vuelve a seguir los releases.</div>' +
                        (busy.length ? '<div class="warn-box"><b>Se reinician las sesiones de estas placas en uso:</b><ul>' +
                                       busy.map(function (x) { return '<li><b>' + esc(x.name) + '</b>: ' + esc(x.why) + '</li>'; }).join('') +
-                                      '</ul></div>' : '<div class="note">Ninguna placa en uso.</div>');
-            EBUi.modal({title: 'Actualizar ' + ((st.version && st.version.name) || 'el bench'), html: html,
+                                      '</ul></div>' : '<div class="note">Ninguna placa en uso.</div>') +
+                       '<div data-force></div>';
+            var ctx = {admin: false, busy: busy, busyError: null, checked: false, label: 'Actualizar'};
+            var m = EBUi.modal({title: 'Actualizar ' + ((st.version && st.version.name) || 'el bench'), html: html,
                         actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Actualizar', icon: 'download', primary: true}],
                         onAction: function (id, m) {
                             if (id !== 'go') return;
                             var ref = m.body.querySelector('[name=ref]').value.trim();
+                            var v = ctx.draw();
                             m.busy(true);
-                            EBAuth.fetch('api/update', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                                        body: JSON.stringify(ref ? {ref: ref} : {})})
-                                .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); }); })
-                                .then(function () {
+                            confirmForce(v).then(function (ok) {
+                                if (!ok) { m.busy(false); return null; }
+                                return postJson('api/update', EB.forceView({admin: ctx.admin, busy: busy, busyError: ctx.busyError,
+                                                                           checked: ctx.checked, body: ref ? {ref: ref} : {}}).body);
+                            }).then(function (res) {
+                                if (!res) return;
+                                if (res[0]) {
                                     m.close();
                                     $('upd').textContent = 'Actualizando…';
                                     loadUpdate();
-                                })
-                                .catch(function (e) { m.busy(false); m.error('No se pudo actualizar: ' + e.message); });
+                                    return;
+                                }
+                                m.busy(false);
+                                // Ocupado (placas en uso): a un admin se le ofrece forzar ahí mismo
+                                if (EB.forceableBusy(res[1], res[2]) && ctx.admin && !ctx.checked) {
+                                    ctx.busyError = EB.errorText(res[2], res[1]);
+                                    ctx.checked = true;
+                                    ctx.draw();
+                                    m.error(ctx.busyError + ' · Podés forzarlo.');
+                                    return;
+                                }
+                                m.error('No se pudo actualizar: ' + EB.errorText(res[2], res[1]));
+                            }).catch(function (e) { m.busy(false); m.error('No se pudo actualizar: ' + e.message); });
                             return false;
                         }});
+            forceBox(m, ctx);
         }
 
         // Liberar espacio (cleanup.py): días → vista previa (GET) → borrar (POST). La sesión en curso y el último
-        // flasheo de cada placa quedan siempre.
+        // flasheo de cada placa quedan siempre. Si el bench lo rechaza por ocupado (409 busy), un admin puede forzar.
         function askCleanup() {
             var plan = null;
             var html = '<label>Borrar lo que tenga más de (días)<input name="days" type="number" min="1" value="14"></label>' +
                        '<div class="note">La sesión en curso y el último flasheo de cada placa quedan siempre.</div>' +
-                       '<div data-preview></div>';
+                       '<div data-preview></div><div data-force></div>';
+            var ctx = {admin: false, busy: [], busyError: null, checked: false, label: 'Borrar'};
             var m = EBUi.modal({title: 'Liberar espacio', html: html,
                 actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'preview', label: 'Ver qué se borra', primary: true},
                           {id: 'go', label: 'Borrar', icon: 'trash', danger: true}],
@@ -328,22 +391,38 @@
                         return false;
                     }
                     if (id !== 'go' || !plan) return id === 'go' ? false : undefined;
+                    var v = ctx.draw();
                     m.busy(true);
-                    EBAuth.fetch('api/bench/cleanup', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                                       body: JSON.stringify({days: plan.days})})
-                        .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); return d; }); })
-                        .then(function (d) {
-                            m.body.innerHTML = '<div>Liberados <b>' + esc(EB.fmtBytes(d.freed_bytes)) + '</b> (' + d.sessions.count + ' sesiones, ' +
-                                               d.jobs.count + ' flasheos).</div>' +
-                                               (d.errors && d.errors.length ? '<div class="warn-box">' + d.errors.length + ' no se pudieron borrar: ' +
-                                                                              esc(d.errors[0].error) + '</div>' : '');
-                            m.box.querySelector('.ui-modal-acts').innerHTML = '<button class="pill" data-id="cancel">Cerrar</button>';
-                            loadHealth();
-                        })
-                        .catch(function (e) { m.busy(false); m.error('No se pudo liberar espacio: ' + e.message); });
+                    confirmForce(v).then(function (ok) {
+                        if (!ok) { m.busy(false); return null; }
+                        return postJson('api/bench/cleanup', EB.forceView({admin: ctx.admin, busy: [], busyError: ctx.busyError,
+                                                                           checked: ctx.checked, body: {days: plan.days}}).body);
+                    }).then(function (res) {
+                        if (!res) return;
+                        if (!res[0]) {
+                            m.busy(false);
+                            if (EB.forceableBusy(res[1], res[2]) && ctx.admin && !ctx.checked) {
+                                ctx.busyError = EB.errorText(res[2], res[1]);
+                                ctx.checked = true;
+                                ctx.draw();
+                                m.error(ctx.busyError + ' · Podés forzarlo.');
+                                return;
+                            }
+                            m.error('No se pudo liberar espacio: ' + EB.errorText(res[2], res[1]));
+                            return;
+                        }
+                        var d = res[2];
+                        m.body.innerHTML = '<div>Liberados <b>' + esc(EB.fmtBytes(d.freed_bytes)) + '</b> (' + d.sessions.count + ' sesiones, ' +
+                                           d.jobs.count + ' flasheos).</div>' +
+                                           (d.errors && d.errors.length ? '<div class="warn-box">' + d.errors.length + ' no se pudieron borrar: ' +
+                                                                          esc(d.errors[0].error) + '</div>' : '');
+                        m.box.querySelector('.ui-modal-acts').innerHTML = '<button class="pill" data-id="cancel">Cerrar</button>';
+                        loadHealth();
+                    }).catch(function (e) { m.busy(false); m.error('No se pudo liberar espacio: ' + e.message); });
                     return false;
                 }});
             m.box.querySelector('[data-id=go]').disabled = true;
+            forceBox(m, ctx);
         }
 
         // ── datos ──

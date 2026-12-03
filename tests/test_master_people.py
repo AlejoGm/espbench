@@ -236,3 +236,21 @@ def test_master_login_with_tailscale_person(world):
             return (await alejo.get("/api/devices")).status_code, (await facu.get("/api/devices")).status_code, \
                 (await facu.post("/api/access/request", json={})).status_code
     assert run(go()) == (200, 401, 200)                         # facu: sin usuario, pero puede pedir acceso
+
+
+def test_whoami_with_a_key_that_no_longer_works_says_bad_key_and_who_you_are_by_tailscale(world):
+    """Un navegador con una clave guardada de antes de D15 (alejo ya no tiene clave, solo Tailscale): whoami no la
+    confunde con "sin usuario": 401 `bad_key` con quién es por Tailscale, para que auth.js la descarte y siga así."""
+    async def go():
+        async with client(world["app"], ALEJO_IP) as alejo, client(world["app"], "192.168.1.9") as lan:
+            bad = await alejo.get("/api/whoami", headers={"Authorization": "Bearer alejo:clave-vieja"})
+            clean = (await alejo.get("/api/whoami")).json()
+            nobody = await lan.get("/api/whoami", headers={"Authorization": "Bearer alejo:clave-vieja"})
+            return bad, clean, nobody
+    bad, clean, nobody = run(go())
+    d = bad.json()["detail"]
+    assert bad.status_code == 401 and d["error"] == "bad_key" and d["tailscale_user"] == "alejo"
+    assert d["tailscale"]["login"] == "alejo@sensify.com" and "sin clave" in d["message"]
+    assert (clean["user"], clean["role"], clean["via"]) == ("alejo", "admin", "tailscale")
+    nd = nobody.json()["detail"]
+    assert nobody.status_code == 401 and nd["error"] == "bad_key" and nd["tailscale"] is None and nd["tailscale_user"] is None

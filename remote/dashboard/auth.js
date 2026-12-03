@@ -20,7 +20,8 @@
 (function (root) {
     'use strict';
 
-    // env: {fetch, storage, base, version(): Promise<objeto de api/version>, ask(mode): Promise<bool>, onChange()}
+    // env: {fetch, storage, base, version(): Promise<objeto de api/version>, ask(mode): Promise<bool>, onChange(),
+    //       blocked(version, response): el aviso de un bench que no acepta ninguna clave de acá (D15), o null}
     function makeAuth(env) {
         var EBl = env.EB;
         var BASE = env.base || '/';
@@ -51,9 +52,20 @@
         }
         function identity() { return tsIdentity; }
 
+        var versionP = null;
+        function versionInfo() {
+            if (!versionP) versionP = Promise.resolve().then(env.version).then(null, function () { return null; });
+            return versionP;
+        }
         function mode() {
-            if (!modeP) modeP = Promise.resolve().then(env.version).then(EBl.authMode, function () { return EBl.authMode(null); });
+            if (!modeP) modeP = versionInfo().then(EBl.authMode);
             return modeP;
+        }
+
+        // Un bench con usuarios anterior a D15 (por el master): ninguna clave de esta barra sirve. env.blocked muestra el
+        // aviso de actualizarlo y no se pide nada.
+        function blocked(why) {
+            return versionInfo().then(function (v) { return env.blocked ? env.blocked(v, why) || null : null; });
         }
 
         function withAuth(opts, value) {
@@ -68,7 +80,10 @@
         // Una barra a la vez: resuelve true si se guardó algo (login o token), false si se canceló.
         function ask(why) {
             if (pending) return pending;
-            pending = mode().then(function (m) { return env.ask(m.users ? 'login' : 'token', why); })
+            pending = blocked(why).then(function (n) {
+                if (n) return null;
+                return mode().then(function (m) { return env.ask(m.users ? 'login' : 'token', why); });
+            })
                 .then(function (res) {
                     pending = null;
                     if (!res) { dismissed = true; return false; }
@@ -83,6 +98,7 @@
 
         function authFetch(url, opts) {
             return env.fetch(url, withAuth(opts, header())).then(function (r) {
+                if (r.status === 403) return blocked(r).then(function () { return r; });
                 if (r.status !== 401) return r;
                 return ask(r).then(function (ok) { return ok ? env.fetch(url, withAuth(opts, header())) : r; });
             });
@@ -93,6 +109,7 @@
         function passiveFetch(url, opts) {
             return env.fetch(url, withAuth(opts, header())).then(function (r) {
                 if (r.status === 401 && !login() && !dismissed) ask(r);
+                else if (r.status === 401 || r.status === 403) blocked(r);       // con clave guardada: solo el aviso D15
                 return r;
             });
         }
@@ -114,8 +131,44 @@
             if (env.onChange) env.onChange();
         }
 
-        return {fetch: authFetch, passiveFetch: passiveFetch, token: token, header: header, user: user, login: login,
-                setIdentity: setIdentity, identity: identity,
+        // Una clave nueva del mismo usuario (el perfil del master la genera): si entré con clave, sigo adentro con
+        // la nueva (la vieja ya no vale). Por Tailscale (sin login guardado) no cambia nada.
+        function setLogin(user, key) {
+            var a = login();
+            if (!a || a.user !== user || !key) return false;
+            write(AUTH_KEY, JSON.stringify({user: user, key: key}));
+            if (env.onChange) env.onChange();
+            return true;
+        }
+
+        /*
+         * api/whoami con la clave guardada. Si no vale (401, o vuelve sin usuario) y sin la clave el pedido es alguien
+         * por Tailscale (o por el master), la clave guardada sobra (de antes de D15: ese usuario ya no tiene clave): se
+         * descarta sola, se avisa (env.notice) y sigue por Tailscale. Si no, queda como estaba ({error: 401}).
+         */
+        function whoami() {
+            return env.fetch('api/whoami', withAuth({}, header())).then(function (r) {
+                if (!login()) return r.ok ? r.json() : {error: r.status};
+                return r.json().catch(function () { return {}; }).then(function (w) {
+                    if (r.ok && w && w.user) return w;
+                    return env.fetch('api/whoami', {headers: {}}).then(function (r2) { return r2.ok ? r2.json() : null; })
+                        .catch(function () { return null; }).then(function (w2) {
+                            if (w2 && w2.principal && (w2.via === 'tailscale' || w2.via === 'master')) {
+                                var old = login().user;
+                                write(AUTH_KEY, '');
+                                setIdentity(w2);
+                                if (env.notice) env.notice('Tu clave guardada (' + old + ') ya no vale: seguís por Tailscale como ' + w2.principal + '.');
+                                if (env.onChange) env.onChange();
+                                return Object.assign({dropped_key: old}, w2);
+                            }
+                            return r.ok ? w : {error: r.status, detail: w && w.detail};
+                        });
+                });
+            });
+        }
+
+        return {fetch: authFetch, passiveFetch: passiveFetch, blocked: blocked, whoami: whoami, token: token, header: header, user: user, login: login,
+                setIdentity: setIdentity, identity: identity, setLogin: setLogin,
                 mode: mode, wsUrl: wsUrl, ask: ask, logout: logout, withAuth: withAuth};
     }
 
@@ -168,8 +221,44 @@
         });
     }
 
+    // D15: el aviso (una vez por página) de un bench anterior a la identidad por Tailscale, en vez de la barra de clave.
+    // De la página de un bench (por el master, base /bench/<n>/): su versión. De otra página del master (Placas):
+    // la que conoce app.js de ese bench por la URL del pedido (EBAuth.blockedFor).
+    var noticeShown = false;
+    function blockedNotice(v, why) {
+        var url = (why && why.url) || '';
+        var n = (auth && auth.blockedFor && auth.blockedFor(url)) || (BASE.indexOf('/bench/') === 0 ? EB.blockedWriteNotice(v) : null);
+        if (n && !noticeShown) {
+            noticeShown = true;
+            var bar = document.createElement('div');
+            bar.className = 'token-bar eb-blocked';
+            bar.setAttribute('role', 'alert');
+            bar.innerHTML = '<i class="ti ti-alert-triangle" aria-hidden="true"></i><span><b>' + EB.escapeHtml(n.name) + ' (' +
+                EB.escapeHtml(n.version) + ')</b>: ' + EB.escapeHtml(n.text) + '</span>' +
+                '<a class="tool-btn" href="' + EB.escapeHtml(n.href) + '" target="_blank" rel="noopener">Ver los pasos</a>' +
+                '<button type="button" class="tool-btn">Cerrar</button>';
+            document.body.appendChild(bar);
+            bar.querySelector('button').onclick = function () { bar.remove(); noticeShown = false; };
+        }
+        return n;
+    }
+
+    // Un aviso chico que se va solo (la clave guardada que se descartó).
+    function smallNotice(text) {
+        var bar = document.createElement('div');
+        bar.className = 'token-bar eb-notice';
+        bar.setAttribute('role', 'status');
+        bar.innerHTML = '<i class="ti ti-info-circle" aria-hidden="true"></i><span>' + EB.escapeHtml(text) + '</span>';
+        (document.body || document.documentElement).appendChild(bar);
+        setTimeout(function () { bar.remove(); }, 8000);
+    }
+
     var auth = makeAuth({
-        EB: EB, base: BASE, fetch: nativeFetch, storage: root.localStorage, ask: askBar,
+        EB: EB, base: BASE, fetch: nativeFetch, storage: root.localStorage, ask: askBar, blocked: blockedNotice,
+        notice: function (t) {
+            if (document.body) smallNotice(t);
+            else document.addEventListener('DOMContentLoaded', function () { smallNotice(t); });
+        },
         version: function () { return nativeFetch('api/version').then(function (r) { return r.ok ? r.json() : {}; }); },
         onChange: function () {
             whoCache = null;
@@ -188,8 +277,7 @@
     function whoami() {
         if (!whoCache) {
             // Siempre: sin login, el master (o el bench) puede reconocerme por Tailscale (D15)
-            whoCache = nativeFetch('api/whoami', auth.withAuth({}, auth.header()))
-                .then(function (r) { return r.ok ? r.json() : {error: r.status}; })
+            whoCache = auth.resolveWho()       // con una clave guardada que ya no vale y Tailscale: la descarta
                 .catch(function () { return {}; })
                 .then(function (w) {
                     var before = auth.user();
@@ -202,6 +290,7 @@
         }
         return whoCache;
     }
+    auth.resolveWho = auth.whoami;     // la de makeAuth (con el descarte de la clave vieja); auth.whoami queda cacheada
     auth.whoami = function (fresh) { if (fresh) whoCache = null; return whoami(); };
 
     function loadUsers() {
@@ -249,6 +338,8 @@
                 if (ts && ts.tailscale) el.title += ' · por Tailscale (' + ts.tailscale.login + ')';
                 el.onclick = function () {
                     var items = [{id: 'role', icon: 'user', label: (w && w.role ? 'Rol: ' + w.role : 'Rol: —')}];
+                    // En la app de bench-master: su página de perfil (avatar, nombre, clave, preferencias)
+                    if (document.querySelector('.app-nav')) items.unshift({id: 'profile', icon: 'user-circle', label: 'Mi perfil'});
                     if (ts) {
                         items.push({id: 'ts', icon: 'shield-check', label: 'Por Tailscale' + (ts.tailscale ? ': ' + ts.tailscale.login : '')});
                         items.push({id: 'login', icon: 'key', label: 'Entrar con clave…'});
@@ -256,6 +347,7 @@
                         items.push({id: 'logout', icon: 'logout', label: 'Salir'});
                     }
                     var pick = function (id) {
+                        if (id === 'profile') location.href = '/perfil';
                         if (id === 'logout') auth.logout();
                         if (id === 'login') auth.ask();
                     };

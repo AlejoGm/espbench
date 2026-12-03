@@ -1022,3 +1022,11 @@ a.hrow:hover .hgo { color: var(--ink); opacity: 1; }
 button.kpi:hover .kpi-f, .kpi.on .kpi-f { opacity: 1; }
 .mx:hover { outline: 2px solid var(--ink3); outline-offset: -2px; }
 .prop-chip:hover, .fact.lock:hover { filter: brightness(1.08); }
+/* D15: aviso de un bench anterior a la identidad por Tailscale (auth.js), en vez de la barra de clave */
+.token-bar.eb-blocked { border-color: var(--bad); max-width: min(760px, calc(100vw - 32px)); }
+.token-bar.eb-blocked > .ti { color: var(--bad); font-size: 18px; }
+.token-bar.eb-blocked a.tool-btn { text-decoration: underline; }
+/* "Forzar aunque haya placas en uso" (bench.js, solo admin) */
+.force-opt { margin-top: 6px; }
+.ui-modal-body label.force-opt { flex-direction: row; align-items: center; gap: 8px; font-weight: 600; }
+.ui-modal-body label.force-opt input { width: auto; height: auto; }

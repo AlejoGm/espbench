@@ -72,7 +72,7 @@ EXIT_CODES = {
     "not_found": 7, "device_changed": 7, "session_down": 7, "ambiguous": 7,
     "bad_anchor": 8, "cursor_expired": 8,
     "session_ended": 9,
-    "network": 10, "auth": 10, "auth_config": 10, "forbidden": 10, "stale_version": 1,
+    "network": 10, "auth": 10, "bad_key": 10, "auth_config": 10, "forbidden": 10, "stale_version": 1,
     "session_expired": 6, "session_mismatch": 6, "queue_timeout": 4,
     "no_tailscale": 10, "rejected": 10, "has_user": 1, "user_taken": 1,
     "tests_failed": 11,     # espbench test: corrió, y algún test falló, se colgó o tuvo un panic

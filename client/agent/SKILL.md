@@ -127,7 +127,7 @@ Si el bench tiene dongle (`espbench wifi` no da `unsupported`), la red WiFi de l
 | 7 | `not_found`, `ambiguous`, `device_changed`, `session_down` | la placa no está o en su puerto hay otra: `espbench ls --json` y resolvé de nuevo. `ambiguous`: el mismo nombre en dos benches, elegí con `<dev>@<bench>`. `session_down`: el proceso de la placa en la Pi no corre: `espbench restart-session <dev> --json` y reintentá una vez |
 | 8 | `bad_anchor`, `cursor_expired` | el anchor no existe en esta sesión (`panic` sin panics) o el cursor es de una sesión borrada: usá `session` o `5m` |
 | 9 | `session_ended` | la placa se desconectó o su proceso se relanzó: `espbench ls --json`; si volvió, seguí desde `--since session` |
-| 10 | `network`, `auth`, `auth_config`, `forbidden` | sin conexión con la Pi, o la clave (`ESPBENCH_USER`/`ESPBENCH_KEY`) o el token de la API (`ESPBENCH_TOKEN`) faltan o no valen, o el rol del usuario no alcanza (`forbidden`: p. ej. forzar es de admin): avisale al usuario |
+| 10 | `network`, `auth`, `bad_key`, `auth_config`, `forbidden` | sin conexión con la Pi, o la clave (`bad_key`: bench-master dice que la clave no vale) (`ESPBENCH_USER`/`ESPBENCH_KEY`) o el token de la API (`ESPBENCH_TOKEN`) faltan o no valen, o el rol del usuario no alcanza (`forbidden`: p. ej. forzar es de admin): avisale al usuario |
 | 11 | `tests_failed` | `espbench test` corrió y fallaron tests: mirá `tests[]` (`result`, `message`, `file:line`, `log`). No es un error del banco |
 
 Salvo el `reserve` de una reserva vencida, con exit 6 o 10 no reintentes en loop: lo resuelve una persona. Si un error llega **después** de escribir, el JSON trae lo que ya salió (`sent`, `cursor`, `job_id`): no repitas la escritura a ciegas, leé desde ese `cursor`.

@@ -945,7 +945,8 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   benches; la Pi sigue haciendo cumplir locks y reservas, y conserva su dashboard en el 8080 como respaldo (los
   mismos archivos, sin el menú lateral).
 - **UI nueva contra API vieja**: `/api/version` trae `features` (`props`, `ack`, `location`, `health`, `activity`,
-  `update`, `cleanup`, `wifi`, `wifi-degrade`, `test`, `logcat`, `reserve`; `api.FEATURES`, solo se agregan). La UI
+  `update`, `cleanup`, `wifi`, `wifi-degrade`, `test`, `logcat`, `reserve`, `users`, `sessions`, `hold`, `tailscale`
+  —D15: acepta al master hablando por una persona—; `api.FEATURES`, solo se agregan). La UI
   decide con `EB.hasFeature` qué pedir y qué mostrar; un bench sin `features` (anterior) da `null` y la UI sigue como
   antes (el 404 de `/api/properties`, `EB.metaSupported`).
 - **La app (D14)**: menú lateral (`nav.js`) con Placas (`/`, el dashboard v3: KPIs que filtran, matriz de disponibilidad
@@ -971,6 +972,9 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   con el usuario `benchmaster` (rol `archiver`): `--users-key-file` (la clave, o `usuario:clave`) o
   `ESPBENCH_MASTER_KEY`; en la sensibox, `$ESP_BASE/master.key`. El archiver lee con la misma credencial salvo
   `--archive-auth-file` / `ESPBENCH_ARCHIVE_AUTH`.
+- **Perfil** (spec §11; `profile.py`): `GET/PATCH /api/me` (name y avatar → users.json por `People.profile`,
+  version+1 y reparto; prefs → `user_prefs.json` del master, por usuario, no a los benches), `POST /api/me/reset-key`
+  (self-service) y `PATCH /api/users/{n}/profile` (admin). La página `/perfil` y localStorage como cache de las prefs.
 - **Personas y users.json** (D15, spec §10; `people.py`): `People.who` = Bearer contra la copia del master o la
   persona de Tailscale con usuario (lo usan `_MasterLogin`, whoami, la cola y el proxy). Pedir acceso:
   `POST /api/access/request` (identidad de Tailscale; `access_requests.json` al lado del users.json),

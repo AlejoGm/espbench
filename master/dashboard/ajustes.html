@@ -72,6 +72,7 @@
         if (!b) return;
         var t = b.dataset.t;
         try { if (t) localStorage.setItem('eb.theme', t); else localStorage.removeItem('eb.theme'); } catch (e2) {}
+        EBApp.savePrefs({theme: t});        // con usuario, también en el master (sigue al usuario: Perfil)
         document.documentElement.dataset.theme = t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
         if (window.EBTheme) EBTheme.sync();
         syncTheme();
@@ -109,6 +110,7 @@
     // ── Usuarios (F1 + D15): quién soy (por clave o por Tailscale) y, para un admin: pedidos de acceso (Aprobar con
     // rol / Rechazar), usuarios con sus logins de Tailscale (rol, borrar, regenerar clave) y optional/required. ──
     var ROLES = ['user', 'admin', 'archiver', 'scheduler'];
+    var usersDoc = null;
     function api(method, url, body) {
         return fetch(url, {method: method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined})
             .then(function(r) { return r.json().catch(function() { return null; }).then(function(d) { return [r.ok, r.status, d]; }); });
@@ -121,26 +123,19 @@
             return '<option value="' + r + '"' + (r === cur ? ' selected' : '') + '>' + r + '</option>';
         }).join('') + '</select>';
     }
-    function showKey(user, key) {
-        var i = EB.keySaveInstructions(user, key);
-        var tabs = [['mac', 'Mac'], ['windows', 'Windows'], ['linux', 'Linux']];
-        var m = EBUi.modal({title: 'Clave nueva de ' + user,
-            html: '<div>Se muestra <b>una sola vez</b>. Para el CLI y los agentes (en el navegador y en los benches nuevos, Tailscale alcanza).</div>' +
-                  '<div class="key-cmd">' + esc(key) + '</div>' +
-                  '<div>En la máquina de ' + esc(user) + ', guardala en el almacén seguro del sistema:</div>' +
-                  '<div class="key-cmd">' + esc(i.cli) + '</div>' +
-                  '<div class="dim">(pide la clave sin mostrarla). O a mano:</div>' +
-                  '<div class="key-tabs">' + tabs.map(function(t, n) { return '<button class="pill sm' + (n ? '' : ' on') + '" data-tab="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>' +
-                  '<div class="key-cmd" data-cmd>' + esc(i.mac) + '</div>' +
-                  '<div class="dim">Pide la clave: pegala ahí. En un CI o un contenedor, como variables: <code>' + esc(i.env.replace(key, '<clave>')) + '</code></div>',
-            actions: [{id: 'copy', label: 'Copiar la clave', icon: 'copy'}, {id: 'cancel', label: 'Listo', primary: true}],
-            onAction: function(id, mm) { if (id === 'copy') { EBUi.copy(key); return false; } }});
-        m.body.addEventListener('click', function(e) {
-            var b = e.target.closest('[data-tab]');
-            if (!b) return;
-            m.body.querySelectorAll('[data-tab]').forEach(function(x) { x.classList.toggle('on', x === b); });
-            m.body.querySelector('[data-cmd]').textContent = i[b.dataset.tab];
-        });
+    var showKey = EBApp.showKey;     // la clave una vez, con cómo guardarla (app.js; también la usa el perfil)
+
+    // El nombre y el avatar de otro (admin): el mismo editor del perfil, en un modal. Las prefs son de cada uno.
+    function editProfile(user) {
+        var u = (usersDoc && usersDoc.users[user]) || {};
+        var m = EBUi.modal({title: 'Perfil de ' + user, html: '<div data-ed></div>', actions: [{id: 'cancel', label: 'Cerrar'}]});
+        EBApp.profileEditor(m.body.querySelector('[data-ed]'), {user: user, name: u.name, avatar: u.avatar, save: function(body) {
+            return api('PATCH', '/api/users/' + encodeURIComponent(user) + '/profile', body).then(function(res) {
+                if (!res[0]) throw new Error(EB.errorText(res[2], res[1]));
+                renderUsers();
+                return res[2];
+            });
+        }});
     }
 
     function renderUsers() {
@@ -162,11 +157,12 @@
             me.innerHTML = '<div class="setting">' + EB.avatarHtml(u) + '<div class="tx"><b>' + esc(u) + '</b><span>' +
                 (w.role ? 'Rol ' + esc(w.role) : (w.error ? 'La clave guardada no vale en este master' : 'Sin rol en este master')) +
                 ' · ' + how + (w.mode ? ' · mode ' + esc(w.mode) : '') + '</span></div>' +
+                '<a class="pill sm" href="/perfil"><i class="ti ti-user-circle" aria-hidden="true"></i>Mi perfil</a>' +
                 (EBAuth.login() ? '<button class="pill sm" id="logout">Salir</button>' : '') + '</div>';
             var lo = document.getElementById('logout');
             if (lo) lo.onclick = function() { EBAuth.logout(); };
             if (w.role !== 'admin') { list.innerHTML = ''; return; }
-            Promise.all([fetch('/api/users').then(function(r) { return r.ok ? r.json() : null; }),
+            Promise.all([fetch('/api/users').then(function(r) { return r.ok ? r.json() : null; }).then(function(x) { usersDoc = x; return x; }),
                          fetch('/api/access/requests').then(function(r) { return r.ok ? r.json() : {requests: []}; })]).then(function(res) {
                 var d = res[0];
                 if (!d) { list.innerHTML = '<div class="dim">No se pudo leer la lista de usuarios.</div>'; return; }
@@ -193,6 +189,7 @@
                             '<span>' + (x.logins.length ? 'Tailscale: ' + x.logins.map(esc).join(', ') : 'sin Tailscale') + '</span></div>' +
                             (x.system ? '<span class="dim">bench-master</span>' :
                                 roleSelect(x.role, 'data-act="role"' + (x.me ? ' disabled title="Lo cambia otro admin"' : '')) +
+                                '<button class="pill sm" data-act="profile" title="Nombre para mostrar y avatar"><i class="ti ti-user-circle" aria-hidden="true"></i>Perfil</button>' +
                                 '<button class="pill sm" data-act="key" title="Regenerar la clave (para el CLI y los agentes)"><i class="ti ti-key" aria-hidden="true"></i>Clave</button>' +
                                 (x.me ? '' : '<button class="icon-btn" data-act="rm" title="Borrar"><i class="ti ti-trash"></i></button>')) +
                             '</div>';
@@ -233,6 +230,7 @@
             return;
         }
         var user = row && row.dataset.user;
+        if (act === 'profile') { editProfile(user); return; }
         if (act === 'key') {
             EBUi.modal({title: 'Regenerar la clave de ' + user, html: 'La clave anterior deja de valer (el CLI y los agentes que la usen). En el navegador y en los benches nuevos, Tailscale alcanza.',
                 actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Regenerar', icon: 'key', primary: true}],

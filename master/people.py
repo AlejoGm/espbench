@@ -107,6 +107,35 @@ class People:
             self.users.replace(doc)
         return doc, key
 
+    _UNSET = object()
+
+    def profile(self, name: str, by: Optional[str], display=_UNSET, avatar=_UNSET):
+        """Nombre para mostrar y avatar de un usuario (profile.py, ya validados; None los saca). Sube `version` solo
+        si algo cambió. Devuelve (doc, cambió). Repartir es aparte (`push_all`)."""
+        with self._lock:
+            doc = self._doc()
+            cur = doc["users"].get(name)
+            if cur is None:
+                raise AccessError(404, "not_found", f"no existe el usuario {name}")
+            entry = dict(cur)
+            for key, val in (("name", display), ("avatar", avatar)):
+                if val is self._UNSET:
+                    continue
+                if val:
+                    entry[key] = val
+                else:
+                    entry.pop(key, None)
+            if entry == cur:
+                return doc, False
+            new = dict(doc, users=dict(doc["users"], **{name: entry}), version=doc["version"] + 1,
+                       updated=_iso(self.now()), updated_by=by)
+            try:
+                new = common.validate_users_doc(new)
+            except common.UsersError as e:
+                raise AccessError(400, "bad_request", str(e))
+            self.users.replace(new)
+        return new, True
+
     def ensure(self, admin_login: Optional[str] = None) -> Optional[dict]:
         """Al arrancar: el usuario del propio master (rol master, la clave de su credencial) y, con `admin_login`,
         un admin con ese login de Tailscale (si nadie lo tiene). Devuelve el doc si cambió."""

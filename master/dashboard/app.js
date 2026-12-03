@@ -52,6 +52,15 @@
         });
     }
 
+    // D15: una escritura a un bench anterior a la identidad por Tailscale vuelve 401/403 y ninguna clave de la barra
+    // sirve. auth.js pregunta acá (por la URL del pedido) antes de abrir la barra, y muestra el aviso de actualizarlo.
+    if (window.EBAuth) EBAuth.blockedFor = function (url) {
+        var m = /\/bench\/([^/]+)\//.exec(url || '');
+        if (!m) return null;
+        var v = extra(decodeURIComponent(m[1])).version;
+        return v ? EB.blockedWriteNotice(v) : null;
+    };
+
     // POST/PATCH con JSON → [ok, status, body]
     function benchSend(name, method, path, body) {
         return benchFetch(name, benchUrl(name, path), {method: method, headers: {'Content-Type': 'application/json'},
@@ -120,12 +129,81 @@
         }).catch(function () { return refresh(); });
     }
 
-    function setHours(h) {
+    function setHours(h, fromPrefs) {
         if (h === hours) return;
         hours = h;
         try { localStorage.setItem(RANGE_KEY, String(hours)); } catch (e) {}
+        if (!fromPrefs) savePrefs({range: hours});
         loadExtra();
     }
+
+    // ── preferencias del usuario (perfil): lo siguen entre equipos ──
+    // Con usuario: las del master (GET/PATCH /api/me prefs, master/profile.py) y localStorage como cache. Sin usuario,
+    // solo localStorage (como antes). La primera vez que un usuario entra, sube lo que tenía este navegador.
+    var prefs = EB.prefsMerge(null, EB.prefsFromLocal(lsGet));
+    var me = null;                    // el último GET /api/me (null: sin usuario, o el master no lo tiene)
+    var prefsListeners = [];
+    var pendingPrefs = null, prefsTimer = null;
+
+    function writeLocal(p) {
+        EB.prefsLocalPairs(p).forEach(function (kv) { lsSet(kv[0], kv[1]); });
+    }
+    function applyTheme(t) {
+        var want = t || (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        if (document.documentElement.dataset.theme !== want) document.documentElement.dataset.theme = want;
+        if (window.EBTheme) EBTheme.sync();
+    }
+    function emitPrefs() { prefsListeners.forEach(function (fn) { try { fn(prefs); } catch (e) { console.error(e); } }); }
+
+    function sendMe(body) {
+        return fetch('/api/me', {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+            .then(function (r) { return r.json().catch(function () { return null; }).then(function (d) {
+                if (!r.ok) throw new Error(EB.errorText(d, r.status));
+                me = d;
+                return d;
+            }); });
+    }
+
+    // Cambia algunas prefs: las aplica acá, las deja en localStorage y (con usuario) las guarda en el master.
+    function savePrefs(patch) {
+        prefs = EB.prefsMerge(prefs, patch);
+        writeLocal(prefs);
+        if (!me) return;
+        pendingPrefs = pendingPrefs || {};
+        Object.keys(patch).forEach(function (k) {
+            pendingPrefs[k] = k === 'notify' ? Object.assign({}, pendingPrefs.notify, patch.notify) : patch[k];
+        });
+        clearTimeout(prefsTimer);
+        prefsTimer = setTimeout(function () {
+            var body = pendingPrefs;
+            pendingPrefs = null;
+            sendMe({prefs: body}).catch(function (e) { console.warn('prefs: ' + e.message); });
+        }, 400);
+    }
+
+    function loadMe() {
+        if (!window.EBAuth || !EBAuth.user()) { me = null; return Promise.resolve(null); }
+        return fetch('/api/me').then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+            me = d;
+            if (!d) return null;
+            if (!d.prefs_saved) {
+                sendMe({prefs: prefs}).catch(function () {});     // primera vez: lo de este navegador
+            } else {
+                var before = JSON.stringify(prefs);
+                prefs = EB.prefsMerge(null, d.prefs);
+                writeLocal(prefs);
+                applyTheme(prefs.theme);
+                if (prefs.range !== hours) setHours(prefs.range, true);
+                if (JSON.stringify(prefs) !== before) emitPrefs();
+            }
+            return d;
+        }, function () { return null; });
+    }
+
+    // El tema del menú (theme.js lo alterna antes: su listener va primero) también sigue al usuario.
+    document.addEventListener('click', function (e) {
+        if (e.target.closest && e.target.closest('[data-theme-toggle]')) savePrefs({theme: lsGet('eb.theme')});
+    });
 
     function bench(name) { return state.benches.filter(function (b) { return b.name === name; })[0] || null; }
     function extra(name) { return state.extra[name] || {}; }
@@ -151,6 +229,7 @@
     // Prender: con HTTPS pide permiso al navegador; si lo niega, o sin HTTPS, quedan los avisos dentro de la página.
     // → Promise<'system'|'page'|'off'>. Lo llama el click del interruptor, que además habilita el sonido.
     function setNotify(on) {
+        savePrefs({notify: {on: !!on}});
         if (!on) { lsSet(NOTIFY_KEY, '0'); return Promise.resolve('off'); }
         if (window.EBUi) EBUi.unlockSound();
         lsSet(NOTIFY_KEY, '1');
@@ -178,7 +257,8 @@
         var on = notifyOn();
         Object.keys(ids).forEach(function (id) {
             var a = ids[id];
-            if (seenAlerts[id] || a.type === 'flash' || !on) return;
+            // los tipos que eligió en su perfil (y "solo mis placas"); un flash nunca
+            if (seenAlerts[id] || !on || !EB.alertWanted(a, prefs.notify, window.EBAuth && EBAuth.user(), state.devices)) return;
             notify(EB.ALERT_KINDS[a.type][2] + a.who, a.sub, a.href, id);
         });
         seenAlerts = ids;
@@ -238,6 +318,7 @@
         var kpi = EB.pickKpi(params.get('kpi'));
         var cell = params.get('cell') || '';
         var view = tv ? 'heat' : EB.pickView(params.get('view'), lsGet('eb.view') || null);
+        var viewTouched = !!params.get('view'), groupTouched = params.get('group') !== null;
         var sort = (function () { var s = lsGet('eb.sort').split(':'); return EB.pickSort(s[0], s[1]); })();
         var GROUP_KEY = master ? 'eb.group.master' : 'eb.group.bench';
         var groupBy = EB.pickGroup(params.get('group'), lsGet(GROUP_KEY) || null, master);
@@ -350,13 +431,26 @@
         function setSearch(q) { search.value = q; syncUrl(); render(); }
 
         listeners.push(render);
+        // Las prefs del master llegan después del primer render (otro equipo): la vista y el agrupar, si en esta
+        // página no se eligieron (ni vienen en la URL).
+        prefsListeners.push(function (p) {
+            if (tv) return;
+            if (!viewTouched) view = p.view;
+            if (master && !groupTouched && groupBy !== p.group) {
+                groupBy = p.group;
+                if ($('group')) $('group').value = groupBy;
+            }
+            render();
+        });
         render();
         if (tv) return {render: render};
 
         search.addEventListener('input', function () { syncUrl(); render(); });
         $('group').addEventListener('change', function () {
             groupBy = this.value;
+            groupTouched = true;
             lsSet(GROUP_KEY, groupBy);
+            if (master) savePrefs({group: groupBy});
             syncUrl();
             render();
         });
@@ -368,7 +462,8 @@
             var b = e.target.closest('button[data-view]');
             if (!b || b.dataset.view === view) return;
             view = b.dataset.view;
-            lsSet('eb.view', view);
+            viewTouched = true;
+            savePrefs({view: view});
             syncUrl();
             render();
         });
@@ -518,6 +613,93 @@
         requestsTimer = setInterval(poll, 30000);
     }
 
+    // ── clave nueva (Ajustes → Usuarios y el perfil): se muestra una vez, con cómo guardarla ──
+    function showKey(user, key) {
+        var i = EB.keySaveInstructions(user, key);
+        var tabs = [['mac', 'Mac'], ['windows', 'Windows'], ['linux', 'Linux']];
+        var m = EBUi.modal({title: 'Clave nueva de ' + user,
+            html: '<div>Se muestra <b>una sola vez</b>. Para el CLI y los agentes (en el navegador y en los benches nuevos, Tailscale alcanza).</div>' +
+                  '<div class="key-cmd">' + esc(key) + '</div>' +
+                  '<div>En la máquina de ' + esc(user) + ', guardala en el almacén seguro del sistema:</div>' +
+                  '<div class="key-cmd">' + esc(i.cli) + '</div>' +
+                  '<div class="dim">(pide la clave sin mostrarla). O a mano:</div>' +
+                  '<div class="key-tabs">' + tabs.map(function (t, n) { return '<button class="pill sm' + (n ? '' : ' on') + '" data-tab="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>' +
+                  '<div class="key-cmd" data-cmd>' + esc(i.mac) + '</div>' +
+                  '<div class="dim">Pide la clave: pegala ahí. En un CI o un contenedor, como variables: <code>' + esc(i.env.replace(key, '<clave>')) + '</code></div>',
+            actions: [{id: 'copy', label: 'Copiar la clave', icon: 'copy'}, {id: 'cancel', label: 'Listo', primary: true}],
+            onAction: function (id) { if (id === 'copy') { EBUi.copy(key); return false; } }});
+        m.body.addEventListener('click', function (e) {
+            var b = e.target.closest('[data-tab]');
+            if (!b) return;
+            m.body.querySelectorAll('[data-tab]').forEach(function (x) { x.classList.toggle('on', x === b); });
+            m.body.querySelector('[data-cmd]').textContent = i[b.dataset.tab];
+        });
+    }
+
+    /*
+     * Editor del nombre para mostrar y el avatar (el perfil propio y, para un admin, el de otro en Ajustes → Usuarios).
+     * opts: {user, name, avatar ({icon, color} guardado, o null = el automático), save(body) → Promise (body: {name,
+     * avatar}; avatar null = volver al automático)}. Vista previa grande y la de un agente suyo (con el robot).
+     */
+    function profileEditor(host, opts) {
+        var user = opts.user;
+        var auto = EB.userAvatar(user, null);
+        var sel = opts.avatar ? {icon: opts.avatar.icon, color: opts.avatar.color} : {icon: auto.icon, color: auto.color};
+        var isAuto = !opts.avatar;
+        host.innerHTML =
+            '<div class="prof-ed">' +
+                '<div class="prof-prev"><div class="prof-big" data-p="me"></div><div class="prof-big agent" data-p="agent"></div>' +
+                    '<div class="prof-cap"><b data-p="label"></b><span data-p="sub"></span></div></div>' +
+                '<label class="prof-field">Nombre para mostrar<input name="display" maxlength="60" placeholder="' + esc(user) + '" value="' + esc(opts.name || '') + '"></label>' +
+                '<div class="prof-label">Ícono y color</div><div data-p="picker"></div>' +
+                '<div class="acts"><button class="pill sm accent" data-act="save"><i class="ti ti-device-floppy" aria-hidden="true"></i>Guardar</button>' +
+                    '<button class="pill sm" data-act="auto" title="El ícono y el color que salen del usuario (como antes de elegir)">Volver al automático</button>' +
+                    '<span class="prof-msg" data-p="msg" aria-live="polite"></span></div>' +
+            '</div>';
+        var $ = function (k) { return host.querySelector('[data-p="' + k + '"]'); };
+        function draw() {
+            var ov = isAuto ? null : sel;
+            $('me').innerHTML = EB.avatarHtml(user, ov);
+            $('agent').innerHTML = EB.avatarHtml(user + '/agente', ov);
+            $('label').textContent = (host.querySelector('[name=display]').value.trim() || user);
+            $('sub').textContent = isAuto ? 'Automático (sale del usuario)' : 'Elegido: ' + sel.icon + ', color ' + (sel.color + 1) + ' · a la derecha, un agente tuyo';
+            $('picker').innerHTML = EB.avatarPickerHtml(sel);
+        }
+        host.addEventListener('input', function (e) { if (e.target.name === 'display') draw(); });
+        host.addEventListener('click', function (e) {
+            var b = e.target.closest('[data-icon],[data-color],[data-act]');
+            if (!b) return;
+            if (b.dataset.icon) { sel.icon = b.dataset.icon; isAuto = false; draw(); return; }
+            if (b.dataset.color) { sel.color = +b.dataset.color; isAuto = false; draw(); return; }
+            if (b.dataset.act === 'auto') { sel = {icon: auto.icon, color: auto.color}; isAuto = true; draw(); return; }
+            if (b.dataset.act === 'save') {
+                var msg = $('msg');
+                b.disabled = true;
+                msg.textContent = 'Guardando…';
+                opts.save({name: host.querySelector('[name=display]').value.trim(), avatar: isAuto ? null : {icon: sel.icon, color: sel.color}})
+                    .then(function (d) {
+                        var pushed = (d && d.pushed) || {}, names = Object.keys(pushed);
+                        var ok = names.filter(function (n) { return pushed[n].ok; }).length;
+                        msg.textContent = d && d.changed === false ? 'Sin cambios' : 'Guardado' +
+                            (!names.length ? '' : ok === names.length ? ' · repartido a los benches'
+                                                  : ' · ' + ok + ' de ' + names.length + ' benches al día (el reparto, en Ajustes → Usuarios)');
+                        reloadUsers();
+                    }, function (err) { msg.textContent = err.message || 'No se pudo guardar'; })
+                    .then(function () { b.disabled = false; });
+            }
+        });
+        draw();
+    }
+
+    // users.json nuevo (avatar o nombre cambiados): los muñequitos de la página se re-dibujan con el nuevo.
+    function reloadUsers() {
+        return fetch('/api/users').then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+            if (d && d.users) EB.setKnownUsers(d.users);
+            if (window.EBAuth && EBAuth.mountWho) EBAuth.mountWho();
+            emit();
+        }, function () {});
+    }
+
     // ── arranque de cada página ──
 
     var started = false;
@@ -535,6 +717,8 @@
         if (started) return;
         started = true;
         if (!opts.tv) checkAccess();
+        loadMe();
+        window.addEventListener('eb-auth', loadMe);
         refresh().then(loadExtra);
         setInterval(refresh, 5000);
         setInterval(loadExtra, 30000);
@@ -545,6 +729,9 @@
         reloadBench: reloadBench, bench: bench, extra: extra, benchUrl: benchUrl, benchFetch: benchFetch, benchSend: benchSend,
         tokenKey: tokenKey, metaFor: metaFor, alerts: alerts, alertRowHtml: alertRowHtml, problemCount: problemCount,
         notifyOn: notifyOn, notifyMode: notifyMode, setNotify: setNotify, notify: notify, boardsView: boardsView, getJson: getJson,
-        hours: function () { return hours; }, setHours: setHours, sessions: sessions, checkAccess: checkAccess
+        hours: function () { return hours; }, setHours: setHours, sessions: sessions, checkAccess: checkAccess,
+        prefs: function () { return prefs; }, savePrefs: savePrefs, onPrefs: function (fn) { prefsListeners.push(fn); },
+        me: function () { return me; }, loadMe: loadMe, sendMe: sendMe, applyTheme: applyTheme,
+        showKey: showKey, profileEditor: profileEditor, reloadUsers: reloadUsers
     };
 })();

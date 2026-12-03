@@ -745,7 +745,7 @@ def test_version_lists_the_features_the_ui_checks():
     espbench.js (EB.hasFeature): renombrar uno apaga esa parte de la UI en los benches."""
     feats = run(api.get_version())["features"]
     for f in ("props", "ack", "location", "health", "activity", "update", "cleanup", "wifi", "wifi-degrade",
-              "test", "logcat", "reserve"):
+              "test", "logcat", "reserve", "tailscale"):
         assert f in feats
     assert len(feats) == len(set(feats))
 

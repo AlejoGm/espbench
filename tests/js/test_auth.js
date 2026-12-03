@@ -166,3 +166,56 @@ test('D15: sin login, la persona que reconoce el master por Tailscale es el usua
     b2.setIdentity({principal: 'alejo', via: 'tailscale'});
     assert.equal(b2.user(), 'facu');
 });
+
+test('setLogin: la clave nueva del mismo usuario (el perfil) reemplaza la guardada; otro usuario o sin login, nada', async () => {
+    const store = storage({'eb.auth': JSON.stringify({user: 'alejo', key: 'vieja'})});
+    const {a} = auth(bench({users: {mode: 'optional', version: 1}}), store, []);
+    assert.equal(a.setLogin('facu', 'k'), false);
+    assert.equal(a.setLogin('alejo', ''), false);
+    assert.equal(a.setLogin('alejo', 'k3y'), true);
+    assert.deepEqual(JSON.parse(store.getItem('eb.auth')), {user: 'alejo', key: 'k3y'});
+    assert.equal(a.header(), 'Bearer alejo:k3y');
+    const empty = storage();
+    assert.equal(auth(bench({users: {mode: 'optional', version: 1}}), empty, []).a.setLogin('alejo', 'k'), false);   // por Tailscale
+    assert.equal(empty.getItem('eb.auth'), null);
+});
+
+test('whoami: una clave guardada que ya no vale y Tailscale que sí me reconoce → se descarta sola y sigo por Tailscale', async () => {
+    const tsWho = {ok: true, principal: 'alejo', user: 'alejo', role: 'admin', via: 'tailscale', tailscale: {login: 'alejo@sensify.com'}};
+    const mk = (noAuth, init) => {
+        const s = storage({'eb.auth': JSON.stringify(init || {user: 'alejo', key: 'vieja-de-antes-de-d15'})});
+        const notices = [], changes = [], calls = [];
+        const fetch = (url, o) => {
+            const auth = ((o && o.headers) || {}).Authorization || null;
+            calls.push(auth);
+            if (auth) return Promise.resolve({status: 401, ok: false, json: () => Promise.resolve({detail: {error: 'bad_key', message: 'no'}})});
+            return Promise.resolve(resp(200, noAuth));
+        };
+        const a = makeAuth({EB, base: '/', fetch, storage: s, version: () => Promise.resolve({users: {mode: 'optional'}}),
+                            ask: () => Promise.resolve(null), notice: (t) => notices.push(t), onChange: () => changes.push(1)});
+        return {a, s, notices, changes, calls};
+    };
+    let x = mk(tsWho);
+    let w = await x.a.whoami();
+    assert.equal(w.dropped_key, 'alejo');
+    assert.equal(w.role, 'admin');
+    assert.equal(x.s.getItem('eb.auth'), null);                         // la clave vieja, afuera
+    assert.equal(x.a.user(), 'alejo');                                  // sigo siendo alejo, por Tailscale
+    assert.equal(x.a.header(), null);                                   // sin Bearer
+    assert.match(x.notices[0], /Tu clave guardada \(alejo\) ya no vale: seguís por Tailscale como alejo/);
+    assert.equal(x.changes.length, 1);
+    // sin Tailscale que me reconozca: la clave queda y el error se ve (el chip en rojo)
+    x = mk({ok: true, principal: null, user: null, via: null});
+    w = await x.a.whoami();
+    assert.equal(w.error, 401);
+    assert.equal(w.detail.error, 'bad_key');
+    assert.ok(x.s.getItem('eb.auth'));
+    assert.deepEqual(x.notices, []);
+    // la clave vale: ni se pregunta sin ella
+    const ok = storage({'eb.auth': JSON.stringify({user: 'alejo', key: 'k3y'})});
+    const calls = [];
+    const a = makeAuth({EB, base: '/', storage: ok, version: () => Promise.resolve({}), ask: () => Promise.resolve(null),
+                        fetch: (u, o) => { calls.push(o.headers.Authorization); return Promise.resolve(resp(200, {ok: true, user: 'alejo', role: 'admin', via: 'key'})); }});
+    assert.equal((await a.whoami()).role, 'admin');
+    assert.deepEqual(calls, ['Bearer alejo:k3y']);
+});
