@@ -251,3 +251,145 @@ def test_serve_header_name_with_accents_is_decoded(ts):
     assert tsid.header_text("Facu") == "Facu"
     assert tsid.header_text("=?utf-8?b?SmVzw7pz?=") == "Jesús"
     assert tsid.header_text("=?bad") == "=?bad" and tsid.header_text("") is None
+
+
+# ---------- adopción de users.json por bench-master (tag:benchmaster) ----------
+
+MASTER_IP = "100.101.7.7"      # la sensibox vista desde otro bench: tag:bench + tag:benchmaster
+MASTER_KEY = "clave-del-master-0123456789abcdef"
+MASTER_AUTH = f"Bearer benchmaster:{MASTER_KEY}"
+
+
+@pytest.fixture
+def adopt(ts):
+    ts.whois.table[MASTER_IP] = whois_data("tagged-devices", tags=["tag:bench", "tag:benchmaster"], node="sensibox")
+    ts.whois.table[ME] = whois_data("tagged-devices", tags=["tag:bench", "tag:benchmaster"], node="sensibox")
+    return ts
+
+
+def old_bench_doc(version=12) -> dict:
+    """El users.json de Europa antes de D15: usuarios con clave, ninguno de rol master."""
+    doc = common.empty_users_doc()
+    doc, _ = common.users_change(doc, "add", "alejo", "admin")
+    doc, _ = common.users_change(doc, "add", "facu", "user")
+    doc = dict(doc, version=version)
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    return doc
+
+
+def master_users_doc(version=24) -> dict:
+    """El users.json del master: su usuario `benchmaster` (rol master) y la gente por Tailscale."""
+    doc, _ = common.users_change(common.empty_users_doc(), "add", "benchmaster", "master")
+    doc["users"]["benchmaster"]["key_sha256"] = common.hash_user_key(MASTER_KEY)
+    doc, _ = common.users_change(doc, "add", "alejo", "admin", tailscale=["alejo@sensify.com"], with_key=False)
+    return dict(doc, version=version)
+
+
+def bench_version():
+    return json.loads(paths.users_file().read_text())["version"]
+
+
+def test_node_has_the_tags_of_another_tailnet_ip_but_never_of_this_node(adopt):
+    n = adopt.ident.node(MASTER_IP)
+    assert (n.name, n.tags) == ("sensibox", ("tag:bench", "tag:benchmaster"))
+    assert adopt.ident.node(ALEJO_IP).tags == ()
+    assert adopt.ident.node(ME) is None and adopt.ident.node("127.0.0.1") is None     # un proceso del propio bench
+    assert adopt.ident.node("192.168.1.10") is None and adopt.ident.node(None) is None
+    adopt.ident.whois(MASTER_IP)                                    # la persona y el nodo comparten el cache
+    assert adopt.whois.calls.count(MASTER_IP) == 1
+    assert tsid.DISABLED.node(MASTER_IP) is None
+
+
+def test_old_bench_adopts_the_users_json_of_the_master(adopt):
+    """Europa con su v12 (sin usuario master) acepta el primer push del master (v24) sin import a mano; después el
+    master ya es un usuario del bench: lee y empuja por la vía normal."""
+    old_bench_doc(12)
+    new = master_users_doc(24)
+    r = run(api.put_users(new, authorization=MASTER_AUTH, request=req(MASTER_IP)))
+    assert r["ok"] and r["version"] == 24 and bench_version() == 24
+    master = auth.identify_request({"authorization": MASTER_AUTH}, MASTER_IP)
+    assert master.role == "master" and master.via == "key"
+    assert set(run(api.get_users(authorization=MASTER_AUTH, request=req(MASTER_IP)))["users"]) == \
+        {"benchmaster", "alejo"}
+    newer, _ = common.users_change(new, "add", "facu", tailscale=["facu@sensify.com"], with_key=False)
+    assert run(api.put_users(newer, authorization=MASTER_AUTH, request=req(BENCH_IP)))["version"] == 25
+
+
+def test_adoption_also_when_the_bench_has_an_api_token_and_no_users_json(adopt):
+    set_token = paths.api_token_file()
+    set_token.parent.mkdir(parents=True, exist_ok=True)
+    set_token.write_text("s3cret")
+    with pytest.raises(HTTPException) as e:                       # desde otro lado: el token, como siempre
+        run(api.put_users(master_users_doc(), authorization=MASTER_AUTH, request=req(BENCH_IP)))
+    assert e.value.status_code == 401
+    assert run(api.put_users(master_users_doc(), authorization=MASTER_AUTH, request=req(MASTER_IP)))["ok"]
+
+
+@pytest.mark.parametrize("peer", [ALEJO_IP, BENCH_IP, ME, "127.0.0.1", "192.168.1.10"])
+def test_a_peer_that_is_not_the_master_can_not_adopt(adopt, peer):
+    """Una persona de la tailnet, otro bench (tag:bench sin benchmaster), el propio bench (aunque tenga el tag:
+    cualquier proceso local llegaría por loopback o su IP) y algo fuera de la tailnet: 401, users.json intacto."""
+    old_bench_doc(12)
+    with pytest.raises(HTTPException) as e:
+        run(api.put_users(master_users_doc(24), authorization=MASTER_AUTH, request=req(peer)))
+    assert e.value.status_code == 401 and bench_version() == 12
+
+
+def test_adoption_needs_the_master_user_of_the_new_file_with_its_key(adopt):
+    old_bench_doc(12)
+    new = master_users_doc(24)
+    new, admin_key = common.users_change(new, "add", "intruso", "admin")
+    new = dict(new, version=24)
+    for authz in (f"Bearer benchmaster:{'x' * 32}", f"Bearer intruso:{admin_key}", "Bearer benchmaster", None):
+        with pytest.raises(HTTPException) as e:
+            run(api.put_users(new, authorization=authz, request=req(MASTER_IP)))
+        assert e.value.status_code in (401, 403), authz
+    assert bench_version() == 12
+
+
+def test_adoption_does_not_let_an_older_version_overwrite_a_newer_one(adopt):
+    """Un bench con una versión mayor (v30): 409 stale_version (el master sube la suya por encima y vuelve)."""
+    old_bench_doc(30)
+    with pytest.raises(HTTPException) as e:
+        run(api.put_users(master_users_doc(24), authorization=MASTER_AUTH, request=req(MASTER_IP)))
+    assert (e.value.status_code, e.value.detail["error"]) == (409, "stale_version") and bench_version() == 30
+    assert run(api.put_users(master_users_doc(31), authorization=MASTER_AUTH, request=req(MASTER_IP)))["ok"]
+
+
+def test_a_bench_that_already_knows_a_master_is_not_adopted_again(adopt):
+    """Con un usuario master (aunque deshabilitado: así se desata un bench del master), el tag no alcanza: manda
+    la clave del master que el bench conoce."""
+    doc = master_users_doc(24)
+    doc["users"]["benchmaster"]["key_sha256"] = common.hash_user_key("otra-clave")
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    for disabled in (False, True):
+        cur = dict(doc, users=dict(doc["users"], benchmaster=dict(doc["users"]["benchmaster"], disabled=disabled)))
+        paths.users_file().write_text(json.dumps(cur))
+        with pytest.raises(HTTPException) as e:
+            run(api.put_users(master_users_doc(40), authorization=MASTER_AUTH, request=req(MASTER_IP)))
+        assert e.value.status_code == 401 and bench_version() == 24
+
+
+def test_adoption_off_or_with_another_tag(adopt, monkeypatch):
+    old_bench_doc(12)
+    monkeypatch.setenv("ESPBENCH_MASTER_TAG", "off")
+    with pytest.raises(HTTPException):
+        run(api.put_users(master_users_doc(24), authorization=MASTER_AUTH, request=req(MASTER_IP)))
+    monkeypatch.setenv("ESPBENCH_MASTER_TAG", "tag:otro-master")
+    with pytest.raises(HTTPException):
+        run(api.put_users(master_users_doc(24), authorization=MASTER_AUTH, request=req(MASTER_IP)))
+    adopt.whois.table["100.101.7.8"] = whois_data("tagged-devices", tags=["tag:otro-master"], node="otra")
+    assert run(api.put_users(master_users_doc(24), authorization=MASTER_AUTH, request=req("100.101.7.8")))["ok"]
+
+
+def test_whois_down_means_no_adoption(adopt):
+    old_bench_doc(12)
+    adopt.whois.table[MASTER_IP] = OSError("sin tailscaled")
+    with pytest.raises(HTTPException):
+        run(api.put_users(master_users_doc(24), authorization=MASTER_AUTH, request=req(MASTER_IP)))
+    assert bench_version() == 12
+
+
+def test_version_lists_master_adopt():
+    assert "master-adopt" in run(api.get_version())["features"]
