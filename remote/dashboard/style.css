@@ -477,7 +477,9 @@ body.hide-ts .terminal .ln-ts { display: none; }
 .enter-opt { color: var(--ink2); font-size: 13px; display: flex; align-items: center; gap: 4px; cursor: pointer; }
 .serial-input .action-btn { background: var(--ink); color: var(--page); border: none; height: 32px; }
 
-.viewer { position: fixed; inset: 0; background: rgba(10,12,20,.55); display: flex; align-items: center; justify-content: center; z-index: 20; padding: 4vh 4vw; }
+/* Modal: arriba del menú lateral de bench-master (.app-nav, 30) y de la barra del token (40); abajo de .ui-modal
+   (50, el fallback de copiar) y los toasts. Con 20 el menú le tapaba el borde izquierdo a las líneas. */
+.viewer { position: fixed; inset: 0; background: rgba(10,12,20,.55); display: flex; align-items: center; justify-content: center; z-index: 45; padding: 4vh 4vw; }
 .viewer-box { width: 100%; height: 100%; background: var(--card); border-radius: var(--r-lg); display: flex; flex-direction: column; overflow: hidden; }
 .viewer-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 12px 20px; }
 .viewer-title { flex: 1; font-weight: 700; }
