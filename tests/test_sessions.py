@@ -43,13 +43,10 @@ def board_events(mac=MAC):
 
 
 def users_file(**roles):
-    doc = common.empty_users_doc()
-    keys = {}
-    for name, role in roles.items():
-        doc, keys[name] = common.users_change(doc, "add", name, role)
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
-    return {n: f"Bearer {n}:{k}" for n, k in keys.items()}
+    """Las personas por Tailscale (tests/tailnet.py: `b["alejo"]` es un pedido suyo, `b.req("alejo", "ota", sesión)` de
+    su agente); las cuentas de sistema (scheduler) con su Bearer."""
+    from tests.tailnet import Tailnet
+    return Tailnet().write_users(**roles)
 
 
 def req(agent=None, session=None, purpose=None):
@@ -143,41 +140,40 @@ def test_lock_format_with_session_and_kind():
 def test_reserve_with_session_and_heartbeat():
     b = users_file(alejo="user")
     board()
-    r = run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, authorization=b["alejo"],
-                               request=req("ota", "sess-0001", "OTA del PR 123")))
+    r = run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, request=b.req("alejo", "ota", "sess-0001", "OTA del PR 123")))
     assert r["session"] == "sess-0001" and locks.read("ttyUSB0").session == "sess-0001"
     s = sessions.get("sess-0001")
     assert s["principal"] == "alejo/ota" and s["purpose"] == "OTA del PR 123"
     ev = [e for e in board_events() if e["type"] == "reserve"][-1]["detail"]
     assert ev["session"] == "sess-0001"
-    hb = run(api.session_heartbeat("sess-0001", {}, authorization=b["alejo"], request=req("ota")))
+    hb = run(api.session_heartbeat("sess-0001", {}, request=b.req("alejo", "ota")))
     assert hb["session"]["status"] == "alive" and hb["session"]["boards"][0]["tty"] == "ttyUSB0"
     with pytest.raises(HTTPException) as e:                                 # de otro principal
-        run(api.session_heartbeat("sess-0001", {}, authorization=b["alejo"], request=req("otro")))
+        run(api.session_heartbeat("sess-0001", {}, request=b.req("alejo", "otro")))
     assert err(e) == (409, "session_mismatch")
 
 
 def test_list_keep_and_end_sessions():
     b = users_file(alejo="user", facu="user", jefa="admin")
     board()
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"], request=req("ota", "sess-0001")))
-    run(api.session_heartbeat("sess-0002", {}, authorization=b["facu"], request=req("ci")))
-    lst = run(api.list_sessions(authorization=b["alejo"]))["sessions"]
+    run(api.device_reserve("ttyUSB0", {}, request=b.req("alejo", "ota", "sess-0001")))
+    run(api.session_heartbeat("sess-0002", {}, request=b.req("facu", "ci")))
+    lst = run(api.list_sessions(request=b["alejo"]))["sessions"]
     assert {x["principal"] for x in lst} == {"alejo/ota", "facu/ci"}
-    assert [x["principal"] for x in run(api.list_sessions(user="alejo", authorization=b["alejo"]))["sessions"]] == \
+    assert [x["principal"] for x in run(api.list_sessions(user="alejo", request=b["alejo"]))["sessions"]] == \
         ["alejo/ota"]
     with pytest.raises(HTTPException) as e:                                 # facu no mantiene lo de alejo
-        run(api.session_keep("sess-0001", authorization=b["facu"]))
+        run(api.session_keep("sess-0001", request=b["facu"]))
     assert err(e) == (403, "forbidden")
-    assert run(api.session_keep("sess-0001", authorization=b["alejo"]))["session"]["kept_by"] == "alejo"
+    assert run(api.session_keep("sess-0001", request=b["alejo"]))["session"]["kept_by"] == "alejo"
     with pytest.raises(HTTPException) as e:
-        run(api.session_end("sess-0001", authorization=b["facu"]))
+        run(api.session_end("sess-0001", request=b["facu"]))
     assert err(e) == (403, "forbidden")
-    r = run(api.session_end("sess-0001", authorization=b["alejo"]))         # el dueño suelta lo de su agente
+    r = run(api.session_end("sess-0001", request=b["alejo"]))         # el dueño suelta lo de su agente
     assert r["released"] == ["ttyUSB0"] and locks.read("ttyUSB0") is None and sessions.get("sess-0001") is None
     rel = [e for e in board_events() if e["type"] == "release"][-1]["detail"]
     assert rel["reason"] == "session_end" and rel["by_user"] == "alejo"
-    assert run(api.session_end("sess-0002", authorization=b["jefa"]))["ok"]  # un admin también
+    assert run(api.session_end("sess-0002", request=b["jefa"]))["ok"]  # un admin también
 
 
 def test_release_hands_off_the_note():
@@ -186,16 +182,16 @@ def test_release_hands_off_the_note():
     board()
     DevicesFile().update_device_key(MAC, "placa-1")
     DevicesFile().set_meta(MAC, "alejo", note="OTA a medias")
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
-    r = run(api.device_release("ttyUSB0", {"handoff_note": "queda con fw 1.2"}, authorization=b["alejo"]))
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
+    r = run(api.device_release("ttyUSB0", {"handoff_note": "queda con fw 1.2"}, request=b["alejo"]))
     assert r["note"] == "queda con fw 1.2"
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
-    assert run(api.device_release("ttyUSB0", {"handoff_note": None}, authorization=b["alejo"]))["note"] is None
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
+    assert run(api.device_release("ttyUSB0", {"handoff_note": None}, request=b["alejo"]))["note"] is None
     notes = [e["detail"] for e in board_events() if e["type"] == "note"]
     assert notes[-1]["handoff"] is True and notes[-1]["text"] is None
     DevicesFile().set_meta(MAC, "alejo", note="sigue")
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
-    r = run(api.device_release("ttyUSB0", {}, authorization=b["alejo"]))      # sin handoff_note: la nota queda
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
+    r = run(api.device_release("ttyUSB0", {}, request=b["alejo"]))      # sin handoff_note: la nota queda
     assert "note" not in r and DevicesFile().get_all()[MAC]["note"] == "sigue"
 
 
@@ -205,7 +201,7 @@ def test_hold_by_the_scheduler_and_claim():
     b = users_file(alejo="user", facu="user", master="scheduler")
     board()
     with pytest.raises(HTTPException) as e:                                 # un user no pone holds
-        run(api.device_hold("ttyUSB0", {"principal": "alejo"}, authorization=b["alejo"]))
+        run(api.device_hold("ttyUSB0", {"principal": "alejo"}, request=b["alejo"]))
     assert err(e) == (403, "forbidden")
     with pytest.raises(HTTPException) as e:                                 # el scheduler no reserva
         run(api.device_reserve("ttyUSB0", {}, authorization=b["master"]))
@@ -216,15 +212,15 @@ def test_hold_by_the_scheduler_and_claim():
     ev = [e for e in board_events() if e["type"] == "hold"][-1]["detail"]
     assert ev["user"] == "alejo/ci" and ev["by"] == "master" and ev["queue"] == "q1"
     with pytest.raises(HTTPException) as e:
-        run(api.device_reserve("ttyUSB0", {}, authorization=b["facu"]))
+        run(api.device_reserve("ttyUSB0", {}, request=b["facu"]))
     assert err(e) == (409, "locked") and "espera" in e.value.detail["message"]
     with pytest.raises(HTTPException) as e:
-        run(api.device_send("ttyUSB0", {"text": "x"}, authorization=b["facu"]))
+        run(api.device_send("ttyUSB0", {"text": "x"}, request=b["facu"]))
     assert err(e) == (423, "locked")
     with pytest.raises(HTTPException) as e:                                 # ya tiene lock
         run(api.device_hold("ttyUSB0", {"principal": "facu"}, authorization=b["master"]))
     assert err(e) == (409, "locked")
-    r = run(api.device_reserve("ttyUSB0", {"ttl_s": 900}, authorization=b["alejo"], request=req("ci")))
+    r = run(api.device_reserve("ttyUSB0", {"ttl_s": 900}, request=b.req("alejo", "ci")))
     lock = locks.read("ttyUSB0")
     assert r["user"] == "alejo/ci" and lock.kind is None and lock.expires > time.time() + 800
     assert [e for e in board_events() if e["type"] == "reserve"][-1]["detail"]["claimed_hold"] is True
@@ -246,7 +242,7 @@ def test_hold_validation_and_drop():
 def test_devices_show_kind_and_session():
     b = users_file(alejo="user")
     board()
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"], request=req("ota", "sess-0001")))
+    run(api.device_reserve("ttyUSB0", {}, request=b.req("alejo", "ota", "sess-0001")))
     import dataclasses
     d = dataclasses.asdict(api.registry._build_device_info("ttyUSB0"))
     assert d["lock_kind"] == "reservation" and d["lock_session"] == "sess-0001" and d["lock_user"] == "alejo/ota"
@@ -260,8 +256,8 @@ def test_read_middleware_touches_the_session():
         inner_calls.append(scope["path"])
     mw = api._RequireLogin(inner)
     scope = {"type": "http", "method": "GET", "path": "/api/devices", "query_string": b"",
-             "headers": [(b"authorization", b["alejo"].encode()), (b"x-espbench-agent", b"ota"),
-                         (b"x-espbench-session", b"sess-0009")]}
+             "client": (b["alejo"].client.host, 5000),
+             "headers": [(b"x-espbench-agent", b"ota"), (b"x-espbench-session", b"sess-0009")]}
 
     async def nop(*a):
         return {"type": "http.request"}

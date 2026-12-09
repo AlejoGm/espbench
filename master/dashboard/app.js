@@ -24,8 +24,8 @@
     function emit() { listeners.forEach(function (fn) { try { fn(state); } catch (e) { console.error(e); } }); }
 
     // ── escrituras a un bench (por el proxy) ──
-    // Con usuario (F1, auth.js): el mismo `Bearer usuario:clave` sirve en todos los benches (users.json es uno solo):
-    // va solo (window.fetch lo agrega). Un bench que todavía no tiene users.json y sí token de la API contesta 401:
+    // Con usuario (la persona por Tailscale): el master le habla a cada bench por ella (On-Behalf); no hay nada que
+    // agregar. Un bench que todavía no tiene users.json y sí token de la API contesta 401:
     // ahí va su token, si está guardado. Sin usuario, el token de la API de cada bench con la clave que usa auth.js
     // en su página (eb.apiToken:/bench/<n>/); en una página del master que no es de un bench, auth.js guarda el que
     // pide con la clave de la página: se pasa a la del bench, para que cada bench tenga el suyo.
@@ -613,29 +613,6 @@
         requestsTimer = setInterval(poll, 30000);
     }
 
-    // ── clave nueva (Ajustes → Usuarios y el perfil): se muestra una vez, con cómo guardarla ──
-    function showKey(user, key) {
-        var i = EB.keySaveInstructions(user, key);
-        var tabs = [['mac', 'Mac'], ['windows', 'Windows'], ['linux', 'Linux']];
-        var m = EBUi.modal({title: 'Clave nueva de ' + user,
-            html: '<div>Se muestra <b>una sola vez</b>. Para el CLI y los agentes (en el navegador y en los benches nuevos, Tailscale alcanza).</div>' +
-                  '<div class="key-cmd">' + esc(key) + '</div>' +
-                  '<div>En la máquina de ' + esc(user) + ', guardala en el almacén seguro del sistema:</div>' +
-                  '<div class="key-cmd">' + esc(i.cli) + '</div>' +
-                  '<div class="dim">(pide la clave sin mostrarla). O a mano:</div>' +
-                  '<div class="key-tabs">' + tabs.map(function (t, n) { return '<button class="pill sm' + (n ? '' : ' on') + '" data-tab="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>' +
-                  '<div class="key-cmd" data-cmd>' + esc(i.mac) + '</div>' +
-                  '<div class="dim">Pide la clave: pegala ahí. En un CI o un contenedor, como variables: <code>' + esc(i.env.replace(key, '<clave>')) + '</code></div>',
-            actions: [{id: 'copy', label: 'Copiar la clave', icon: 'copy'}, {id: 'cancel', label: 'Listo', primary: true}],
-            onAction: function (id) { if (id === 'copy') { EBUi.copy(key); return false; } }});
-        m.body.addEventListener('click', function (e) {
-            var b = e.target.closest('[data-tab]');
-            if (!b) return;
-            m.body.querySelectorAll('[data-tab]').forEach(function (x) { x.classList.toggle('on', x === b); });
-            m.body.querySelector('[data-cmd]').textContent = i[b.dataset.tab];
-        });
-    }
-
     /*
      * Editor del nombre para mostrar y el avatar (el perfil propio y, para un admin, el de otro en Ajustes → Usuarios).
      * opts: {user, name, avatar ({icon, color} guardado, o null = el automático), save(body) → Promise (body: {name,
@@ -732,6 +709,6 @@
         hours: function () { return hours; }, setHours: setHours, sessions: sessions, checkAccess: checkAccess,
         prefs: function () { return prefs; }, savePrefs: savePrefs, onPrefs: function (fn) { prefsListeners.push(fn); },
         me: function () { return me; }, loadMe: loadMe, sendMe: sendMe, applyTheme: applyTheme,
-        showKey: showKey, profileEditor: profileEditor, reloadUsers: reloadUsers
+        profileEditor: profileEditor, reloadUsers: reloadUsers
     };
 })();

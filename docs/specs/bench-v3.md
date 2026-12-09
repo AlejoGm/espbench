@@ -4,7 +4,12 @@ Estado: **propuesta, decisiones tomadas** · sin implementar · 2026-12-02
 
 Sale de una charla con Alejo (2026-12-01) y de una revisión de UX del código (dashboard del bench, monitor, bench-master,
 CLI e infra). Las decisiones (D1–D12) se tomaron con Alejo el 2026-12-02: la lista está en §8 y cada una se cita donde
-aplica. D13 y D14 se sumaron el 2026-12-02, en la misma charla.
+aplica. D13 y D14 se sumaron el 2026-12-02, en la misma charla. D15 (identidad por Tailscale) el 2026-12-03 y D16 (solo
+Tailscale: las personas sin claves) el 2026-12-09.
+
+> **Vigente desde D16 (§10.6):** las personas se identifican solo por Tailscale. Lo que §4 dice de claves de usuario
+> (`Bearer <usuario>:<clave>`, `user`/`key` en el flash, `ESPBENCH_KEY`, el login del dashboard) y §10.5 (keyring) es
+> histórico: la clave quedó solo para las cuentas de sistema de bench-master.
 
 Base: `main` en 0.58.0, con bench-master corriendo como servicio en la sensibox
 ([#21 — "feat(master): run bench-master on a bench for the whole team"](https://github.com/AlejoGm/espbench/pull/21)).
@@ -193,6 +198,8 @@ Cada bench valida solo (no le pregunta al master): si el master se cae, los benc
 
 ### 4.2 Credenciales en el pedido
 
+> Para las personas, reemplazado por §10.6 (D16): `usuario:clave` solo vale para las cuentas de sistema.
+
 HTTP:
 
 ```text
@@ -279,6 +286,8 @@ lecturas siguen abiertas para no cortar a nadie durante la migración.
 `lock_user`/`lock_token`.
 
 ### 4.8 Cliente
+
+> Reemplazado por §10.6 (D16): el CLI no usa clave; con `ESPBENCH_USER` + `ESPBENCH_AGENT` va por Tailscale.
 
 - `~/.config/espbench.json` (perfil): `user`, `key`. Env: `ESPBENCH_USER`, `ESPBENCH_KEY`, `ESPBENCH_AGENT`
   (`ESPBENCH_LOCK_TOKEN` queda deprecado; `ESPBENCH_USER` cambia de significado: antes era el `lock_user`).
@@ -648,6 +657,7 @@ la UI: pasa a ser **una sola app con navegación propia** y nadie necesita entra
 | D13 | Quién sirve la UI | **el master** (sensibox), para todos los benches; la Pi solo provee datos y hace cumplir las reglas, y guarda su dashboard como respaldo | §7.7 |
 | D14 | Cómo se navega | **el master es una app única** con menú lateral (placas, benches con su configuración, reservas, alertas, ajustes); el monitor abre adentro; nota/props/ACK/reservas se editan desde el master | §7.8 |
 | D15 | Identidad de las personas | **por Tailscale**, no por claves: la persona sale del whois de la IP (o de los headers de `tailscale serve` en el propio nodo); "Pedir acceso" con aprobación de un admin en el master; **el master es el dueño de users.json** y lo reparte; la clave queda para el CLI y los agentes, guardada con keyring (2026-12-03, "mandale mecha") | §10 |
+| D16 | Claves de personas | **solo Tailscale**: las personas no tienen clave (ni el CLI, ni los agentes, ni el dashboard); la clave queda solo para las cuentas de sistema de bench-master (2026-12-09, "eliminar autenticacion con pass, solo debe ser con tailscale") | §10.6 |
 
 ---
 
@@ -731,7 +741,7 @@ sensipi04 y sensipi05 quedaron con claves que nadie tiene, y el dueño no quiere
   sin users.json (y sin api_token) lo acepta solo (bootstrap con el usuario master del archivo que llega). Después no
   hace falta más. Los benches viejos (anteriores a F1) contestan 404 y quedan como "actualizalo".
 
-### 10.5 La clave en el CLI: keyring
+### 10.5 La clave en el CLI: keyring (reemplazado por §10.6: ya no hay claves de personas)
 
 - `espbench login <usuario>` pide la clave sin eco y la guarda en el almacén seguro del sistema con la librería
   `keyring` (Llavero en Mac, Administrador de credenciales en Windows, Secret Service en Linux); sin keyring, en
@@ -740,6 +750,63 @@ sensipi04 y sensipi05 quedaron con claves que nadie tiene, y el dueño no quiere
 - `keyring` es opcional (`client/install.sh` la instala si puede). Con un bench o un master que te reconoce por
   Tailscale, el CLI no necesita clave: con `ESPBENCH_USER` (o `user` en el perfil) y sin clave ni `lock_token`,
   manda el agente y la sesión y el bench sabe quién es.
+
+### 10.6 Solo Tailscale: las personas sin claves (D16, 2026-12-09)
+
+Pedido de Alejo: "eliminar autenticacion con pass, solo debe ser con tailscale". Sale de un incidente: una clave
+inválida en `~/.config/espbench.json` hacía que el CLI la mandara en vez de dejar que el bench reconociera a la persona
+por Tailscale, y todos los benches contestaban `auth`. Con solo Tailscale no puede pasar.
+
+```mermaid
+flowchart LR
+    P[persona o su agente<br/>ESPBENCH_USER + ESPBENCH_AGENT] -- sin Authorization --> B[bench]
+    B -- whois de la IP --> T[(tailscaled)]
+    M[bench-master<br/>nodo con tag] -- "Bearer benchmaster:clave<br/>+ X-Espbench-On-Behalf" --> B
+    X[persona con<br/>Bearer usuario:clave] -. 401: es por Tailscale .-> B
+```
+
+- **Quién tiene clave**: solo las **cuentas de sistema** (`common.SYSTEM_ROLES`: `master`, `archiver`, `scheduler`).
+  Son bench-master y sus partes: corren en nodos con tag, que Tailscale no identifica como persona, así que sin clave
+  no tendrían cómo autenticarse. Una persona (`user`, `admin`) nunca tiene clave.
+- **Bench** (`auth.py`, `protocol.py`): un `Authorization: Bearer <usuario>:<clave>` de una persona es 401 `auth` con un
+  mensaje que dice que es por Tailscale (`auth.TAILSCALE_ONLY`), aunque la clave haya sido la suya y aunque Tailscale
+  la reconozca. En el flash TCP, `user`/`key` en el header se rechazan (`unauthorized`). `mode: required` pide la
+  persona de Tailscale (o una cuenta de sistema, o el `api_token`). El bootstrap del `PUT /api/users` sin users.json
+  lo hace bench-master con su clave o un admin del archivo que llega, por Tailscale. `/api/version` suma la feature
+  `tailscale-only`. Un agente con nombre inválido por Tailscale es 400 (antes la persona quedaba anónima).
+- **users.json**: las personas no llevan `key_sha256`. Un archivo de antes con hashes de personas se lee igual:
+  `common.validate_users_doc` los descarta (la próxima escritura sale sin ellos). Una persona sin login de Tailscale
+  queda en el archivo pero nadie puede ser ella. `reset` solo para cuentas de sistema; pasar una a rol de persona le
+  saca la clave.
+- **Master**: `MasterUsers.verify` acepta solo cuentas de sistema; sin `reset-key` (ni de admin ni del perfil); el
+  perfil y Ajustes → Usuarios no crean ni muestran claves; el bootstrap de su `PUT /api/users` sin copia lo hace un
+  admin del archivo que llega, por Tailscale. `GET /api/whoami` con una clave de persona sigue dando 401 `bad_key`
+  con quién sos por Tailscale.
+- **Dashboard** (`auth.js`): no hay login de usuario y clave. Quién soy lo dice `api/whoami` sin Authorization. Una
+  clave guardada de antes (`eb.auth`) se borra al cargar, con un aviso. Si nadie te reconoce, la barra explica que se
+  entra desde la tailnet (o pidiendo acceso). El token de la API de un bench sin usuarios sigue igual.
+- **CLI** (`espbench_lib.Config`): con `ESPBENCH_USER` (o `user` en la config) todo va por Tailscale —lecturas,
+  reserva, send, flash TCP, release— sin Authorization, con `X-Espbench-Agent`/`X-Espbench-Session`. Una `key`
+  (`ESPBENCH_KEY`, la config, un perfil, el `.flashcfg.json`) se ignora con un aviso por stderr, una vez, sin mostrarla.
+  Se fueron `espbench login`, el llavero (`keyring`) y el par derivado de la clave. `register` sigue (pide acceso en el
+  master por Tailscale). `users add` de una persona pide `--tailscale <login>`.
+- **Lo que queda igual**: la identidad por Tailscale (§10.1), el rol `master` y `X-Espbench-On-Behalf`, el `api_token`
+  (admin heredado) y el par `lock_user`/`lock_token` de los `.flashcfg.json` viejos y `deploy.py` (para un bench sin
+  users.json; con usuarios, el bench reconoce a la persona por la IP y el par no cuenta).
+
+**Decisiones de la implementación** (las tomó el agente; Alejo las puede revertir):
+
+- Las cuentas de sistema conservan la clave. Alternativa descartada: identificar a bench-master por su nodo de
+  Tailscale (tag), que cambia cómo se aprovisiona el master y la ACL, y no era el pedido.
+- Con usuario, el CLI **no** manda el token de la API (`ESPBENCH_TOKEN`): un token viejo hacía pasar a la persona por
+  `admin-token` o daba `auth` en todos los benches, el mismo incidente que la clave. Un bench sin users.json y con
+  token queda sin escrituras para quien tiene `ESPBENCH_USER` (hoy no hay ninguno así; `ESPBENCH_USER` vacío lo
+  resuelve).
+- `ESPBENCH_USER` prende el modo Tailscale aunque haya un par (`lock_token`, típico del `.flashcfg.json` de un
+  proyecto). Antes el par lo apagaba y el pedido salía sin agente ni sesión.
+- `espbench whoami` avisa cuando `ESPBENCH_USER` no es el usuario que Tailscale reconoce.
+- El archivo del bench (`/api/archive/*`) sigue siendo de cuentas de sistema y del `api_token`: un admin persona ya no
+  lo lee con su clave (no la tiene) y no se agregó la vía por Tailscale, porque solo lo usa el master.
 
 ---
 
@@ -751,7 +818,7 @@ en `master/profile.py` y `master/dashboard/perfil.html` (0.63.0).
 - **Página `/perfil`** en el master (desde el chip de usuario del pie del menú → "Mi perfil", o Ajustes): avatar (grilla
   de íconos y 8 colores, vista previa grande y la de un agente suyo con el robot, "Volver al automático"), nombre para
   mostrar, la cuenta en solo lectura (usuario, rol, logins de Tailscale, cómo entró), mis placas y mis agentes con
-  sesión, **Generar clave** self-service para el CLI o agentes fuera de Tailscale (se muestra una vez con las
+  sesión, **Generar clave** self-service (se sacó con D16, §10.6) para el CLI o agentes fuera de Tailscale (se muestra una vez con las
   instrucciones de `espbench login` y Mac / Windows / Linux) y las preferencias.
 - **Avatar y nombre** van a users.json (`name`, `avatar: {icon, color}`): version+1 y se reparten a los benches como
   cualquier cambio (§10.4). El ícono se valida contra una lista (los 22 del automático —que no cambian: el hash de

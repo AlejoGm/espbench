@@ -8,9 +8,11 @@ Dos fuentes, las dos opcionales y releídas en cada pedido (crearlas o cambiarla
 - `/opt/esp/api_token` (paths.api_token_file()): un token por bench. Sin users.json es lo de siempre: si existe,
   las escrituras piden `Authorization: Bearer <token>`. Con users.json vale como **admin heredado** (principal
   `admin-token`, §4.7). remote_esp32.py lo usa como token del flash cuando no viene --token.
-- `meta/users.json` (users.py): usuarios fijos con clave y rol. `Authorization: Bearer <usuario>:<clave>` y,
-  opcional, `X-Espbench-Agent: <agente>` (el pedido lo hace un agente de ese usuario). El **principal** es
-  `usuario` o `usuario/agente`; el dueño, siempre `usuario` (§4.3).
+- `meta/users.json` (users.py): usuarios con rol. Las **personas** (user, admin) se identifican solo por Tailscale
+  (abajo); `Authorization: Bearer <usuario>:<clave>` vale solo para las **cuentas de sistema** (master, archiver,
+  scheduler: bench-master, que corre en un nodo con tag). Un Bearer `usuario:clave` de una persona es 401 con un
+  mensaje que dice que es por Tailscale (2026-12-09). `X-Espbench-Agent: <agente>`, opcional: el pedido lo hace un
+  agente de ese usuario. El **principal** es `usuario` o `usuario/agente`; el dueño, siempre `usuario` (§4.3).
 
 `identify(authorization, agent)` → Identity (o Denied si la credencial vino y está mal). `require(source, need)`
 decide por rol y modo (tabla de §4.4):
@@ -25,13 +27,14 @@ decide por rol y modo (tabla de §4.4):
     archive    admin, archiver, master    no
     hold       admin, scheduler           no   (lock de espera de la cola, F4/D11)
 
-`mode: required` → toda credencial ausente es 401, también para leer (D3). Sin users.json, todo como antes.
+`mode: required` → sin persona de Tailscale (ni cuenta de sistema, ni api_token) es 401, también para leer (D3).
+Sin users.json, todo como antes.
 
 Tailscale (D15, tsid.py): sin Bearer, la persona detrás del pedido sale de Tailscale (whois de la IP del que llama,
 o los headers de `tailscale serve` si el pedido viene del propio nodo) y se busca en el `tailscale: [logins]` de
 users.json. Un nodo con tag no es una persona. bench-master (rol `master`) habla por una persona con
 `X-Espbench-On-Behalf: <usuario>` (+ `X-Espbench-Agent`): solo se acepta de ese rol. `identify_request(headers,
-peer)` junta todo; `Identity.via` dice cómo se identificó: key | tailscale | master.
+peer)` junta todo; `Identity.via` dice cómo se identificó: key (cuenta de sistema) | tailscale | master | token.
 """
 import dataclasses
 import hmac
@@ -48,6 +51,10 @@ import common  # noqa: E402  (en el path: lo pone users.py, como protocol.py)
 tailscale = tsid.DISABLED
 
 ADMIN_TOKEN_PRINCIPAL = "admin-token"
+# Lo que se le dice a quien manda usuario + clave, o no se identificó en un bench que lo pide.
+TAILSCALE_ONLY = ("las personas se identifican por Tailscale, sin clave: entrá desde un equipo de la tailnet con "
+                  "tu login de Tailscale (sin Authorization; para un agente, ESPBENCH_USER + ESPBENCH_AGENT). Si no "
+                  "tenés usuario: `espbench register` o \"Pedir acceso\" en bench-master")
 TICKET_TTL_S = 30.0
 
 _ROLES = {
@@ -82,14 +89,14 @@ class Denied(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Identity:
-    method: str                      # "user" (usuario:clave) | "token" (api_token) | "none"
+    method: str                      # "user" (persona o cuenta de sistema) | "token" (api_token) | "none"
     user: Optional[str] = None       # dueño: el usuario, o "admin-token"
     agent: Optional[str] = None
     role: Optional[str] = None       # rol de users.json; "admin" para el api_token
     mode: Optional[str] = None       # mode de users.json al identificar (None = sin archivo)
     has_token: bool = False          # el bench tiene api_token
     session: Optional[str] = None    # sesión de agente (X-Espbench-Session, F2): la pone api._who
-    via: Optional[str] = None        # cómo: key (usuario:clave) | tailscale | master (On-Behalf) — D15
+    via: Optional[str] = None        # cómo: key (cuenta de sistema) | tailscale | master (On-Behalf) — D15
     person: Optional[tsid.Person] = None   # la persona de Tailscale (aunque no tenga usuario: pedir acceso)
 
     @property
@@ -171,10 +178,14 @@ def bearer_ok(authorization: Optional[str], token: Optional[str] = None) -> bool
 
 
 def check_user(doc: dict, name, key, agent=None, mode: Optional[str] = None, has_token: bool = False) -> Identity:
-    """usuario + clave (+ agente) contra users.json → Identity, o Denied (401 auth, 400 agente inválido)."""
+    """Cuenta de sistema + clave (+ agente) contra users.json → Identity, o Denied (401 auth, 400 agente inválido).
+    Una persona con clave es 401 aunque la clave haya sido la suya: entra por Tailscale."""
     entry = users.verify(doc, name, key) if isinstance(name, str) and isinstance(key, str) else None
+    person = (doc["users"].get(name) or {}).get("role") not in common.SYSTEM_ROLES if isinstance(name, str) else True
+    if entry is None and person:
+        raise Denied(401, "auth", f"usuario + clave ya no vale: {TAILSCALE_ONLY}")
     if entry is None:
-        raise Denied(401, "auth", "usuario o clave incorrectos")
+        raise Denied(401, "auth", "clave incorrecta para la cuenta de sistema " + str(name))
     if entry.get("disabled"):
         raise Denied(401, "auth", f"el usuario {name} está deshabilitado")
     return Identity("user", user=name, agent=_clean_agent(agent), role=entry["role"], mode=mode, has_token=has_token,
@@ -210,11 +221,8 @@ def identify(authorization=None, agent=None, person=None, on_behalf=None) -> Ide
             raise Denied(401, "auth", "X-Espbench-On-Behalf sin credencial: solo bench-master (rol master) lo manda")
         p = person() if callable(person) else person
         name = common.user_by_tailscale(doc, p.login) if (p is not None and doc) else None
-        if name is not None:
-            try:
-                return _as_user(doc, name, agent, mode, bool(token), "tailscale", p)
-            except Denied:
-                pass                                # deshabilitado: como si no tuviera usuario
+        if name is not None and not doc["users"][name].get("disabled"):     # deshabilitado: como si no tuviera usuario
+            return _as_user(doc, name, agent, mode, bool(token), "tailscale", p)     # un agente inválido: 400
         return Identity("none", mode=mode, has_token=bool(token), person=p)
     if token and same_secret(value, token):
         if on_behalf:
@@ -234,8 +242,8 @@ def identify(authorization=None, agent=None, person=None, on_behalf=None) -> Ide
         return Identity("none", mode=mode)          # como siempre: sin token configurado el Bearer no se mira
     if not token and mode == "optional":
         return Identity("none", mode=mode)          # un token viejo que el bench ya no tiene: como si no viniera
-    raise Denied(401, "auth", "credencial incorrecta: `Authorization: Bearer <usuario>:<clave>`"
-                              + (" o el token de la API" if token else ""))
+    raise Denied(401, "auth", "credencial incorrecta" + (" (ni el token de la API)" if token else "")
+                              + f": {TAILSCALE_ONLY}")
 
 
 def allowed(ident: Identity, need: str) -> Optional[Denied]:
@@ -248,16 +256,15 @@ def allowed(ident: Identity, need: str) -> Optional[Denied]:
         return Denied(403, "forbidden", f"{ident.principal} ({ident.role}) no puede hacer esto: hace falta rol "
                                         f"{' o '.join(_ROLES[need])}")
     if ident.mode == "required":
-        return Denied(401, "auth", "este bench pide usuario (users.json en mode required): "
-                                   "`Authorization: Bearer <usuario>:<clave>`")
+        seen = f" (te vemos como {ident.person.login}, sin usuario en este bench)" if ident.person else ""
+        return Denied(401, "auth", f"este bench pide usuario (users.json en mode required){seen}: {TAILSCALE_ONLY}")
     anon = _ANON[need]
     if anon is True or (anon == "token" and not ident.has_token):
         return None
     if anon == "token":
         return Denied(401, "auth", "falta el token de la API (Authorization: Bearer <token>) o es incorrecto, "
-                                   "o un usuario (Bearer <usuario>:<clave>)")
-    return Denied(401, "auth", f"hace falta un usuario con rol {' o '.join(_ROLES[need])} "
-                               "(Authorization: Bearer <usuario>:<clave>)")
+                                   f"o un usuario: {TAILSCALE_ONLY}")
+    return Denied(401, "auth", f"hace falta un usuario con rol {' o '.join(_ROLES[need])}: {TAILSCALE_ONLY}")
 
 
 def identify_request(headers, peer: Optional[str] = None, authorization=None) -> Identity:

@@ -133,33 +133,32 @@ def test_template_does_not_mutate_the_constant(tmp_path):
     assert deploy._TEMPLATE_CFG["encrypt"] is True
 
 
-def test_deploy_user_key_from_env_or_remote(tmp_path, monkeypatch, capsys):
-    """remote.user/remote.key, o ESPBENCH_USER/ESPBENCH_KEY: el flash va con usuario (lock a nombre del principal);
-    sin ellos, el par de siempre."""
-    import common
-    from server import locks, paths
+def test_deploy_user_from_env_or_remote_goes_by_tailscale(tmp_path, monkeypatch, capsys):
+    """remote.user, o ESPBENCH_USER (+ ESPBENCH_AGENT): el flash va como la persona de Tailscale (el bench la
+    reconoce por la IP del socket), aunque no haya par; una `key` se descarta. Sin usuario, el par de siempre."""
+    from server import locks
+    from tests.tailnet import Tailnet, as_loopback
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ESPBENCH_CONFIG", str(tmp_path / "no-config.json"))
     monkeypatch.delenv("ESPBENCH_USER", raising=False)
     monkeypatch.delenv("ESPBENCH_KEY", raising=False)
-    assert deploy._normalize_remotes({"remote": {"name": "a", "lock_user": "u", "lock_token": "t"}}) == \
+    assert deploy._normalize_remotes({"remote": {"name": "a", "lock_user": "u", "lock_token": "t", "key": "x"}}) == \
         [{"name": "a", "lock_user": "u", "lock_token": "t"}]
     monkeypatch.setenv("ESPBENCH_USER", "alejo")
     monkeypatch.setenv("ESPBENCH_KEY", "k")
     monkeypatch.setenv("ESPBENCH_AGENT", "deploy")
     (r,) = deploy._normalize_remotes({"remote": [{"name": "a"}]})
-    assert (r["user"], r["key"], r["agent"]) == ("alejo", "k", "deploy")
+    assert (r["user"], r["tailscale"], r["agent"]) == ("alejo", True, "deploy") and "key" not in r
     (r,) = deploy._normalize_remotes({"remote": [{"name": "a", "user": "facu", "key": "f"}]})
-    assert (r["user"], r["key"]) == ("facu", "f")
+    assert (r["user"], r["tailscale"]) == ("facu", True) and "key" not in r
 
-    doc, key = common.users_change(common.empty_users_doc(), "add", "facu")
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
+    Tailnet().write_users(facu="user")
+    as_loopback(monkeypatch, "facu")
     with Bench() as bench:
         board = bench.add_board(key="sim-board")
         art = espbench_lib.collect_artifact(make_build(tmp_path))
-        remote = {"name": "sim-board", "host": "127.0.0.1", "port": board.port, "token": "", "user": "facu",
-                  "key": key, "agent": "deploy"}
+        (remote,) = deploy._normalize_remotes({"remote": [{"name": "sim-board", "host": "127.0.0.1",
+                                                          "port": board.port, "token": "", "user": "facu"}]})
         r = deploy.flash_one(remote, art, espbench_lib.sha256_file(art), art.stat().st_size, "job_20261202_120000",
                              "auto", 921600, False, False)
     assert r["ok"], r

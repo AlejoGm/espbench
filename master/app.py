@@ -13,12 +13,12 @@ pollea los benches que encuentra client/benches.py (Tailscale + config) y arma
 - /, /benches, /benches/<n>, /benches/<n>/<tty>, /reservas, /alertas, /ajustes, /perfil
                             la app (D14): una sola UI para todos los benches, con
                             menú lateral; el monitor de una placa abre adentro
-- GET/PATCH /api/me, POST /api/me/reset-key   el perfil del propio usuario (profile.py)
+- GET/PATCH /api/me          el perfil del propio usuario (profile.py)
 - GET/PUT /api/users, GET /api/whoami   usuarios (docs/specs/bench-v3.md §7.4): el master
                             recibe el mismo users.json que los benches y, si algún bench
                             está en mode required (o el suyo lo está), pide login también
-                            para leer su API propia. El proxy reenvía Authorization y el
-                            ?ticket= del WebSocket: cada bench valida solo.
+                            para leer su API propia. Las personas, por Tailscale (sin clave);
+                            el proxy le habla al bench por ellas con On-Behalf.
 
 Un bench que deja de contestar queda en la lista como offline, con el último
 snapshot de sus devices (en memoria, se pierde al reiniciar el master).
@@ -152,7 +152,8 @@ class MasterUsers:
         return doc
 
     def verify(self, authorization) -> Optional[dict]:
-        """{user, agent?, role} si el Bearer usuario:clave vale contra esta copia; None si no."""
+        """{user, role} si el Bearer usuario:clave es de una cuenta de sistema (master, archiver, scheduler) de esta
+        copia; None si no. Una persona nunca: entra por Tailscale."""
         doc = self.load()
         if not doc or not isinstance(authorization, str):
             return None
@@ -165,14 +166,9 @@ class MasterUsers:
         ok = hmac.compare_digest(common.hash_user_key(key).encode(), expected.encode())
         if not ok or entry is None or entry.get("disabled") or not entry.get("key_sha256"):
             return None
+        if entry.get("role") not in common.SYSTEM_ROLES:
+            return None
         return {"user": name, "role": entry["role"]}
-
-    @staticmethod
-    def verify_doc(doc: dict, authorization) -> Optional[dict]:
-        """verify contra un documento suelto (el que llega en el primer PUT)."""
-        tmp = MasterUsers(None)
-        tmp.load = lambda: doc
-        return tmp.verify(authorization)
 
     def replace(self, doc: dict) -> dict:
         """PUT /api/users: solo una versión mayor (ValueError con el motivo si no)."""
@@ -223,7 +219,8 @@ class _MasterLogin:
             who = (await asyncio.to_thread(self.people.who, headers, peer) if self.people is not None
                    else self.users.verify(headers.get("authorization")))
             if who is None:
-                msg = ("este master pide usuario (Authorization: Bearer <usuario>:<clave>)" if self.users.load()
+                msg = ("este master pide usuario: entrá desde la tailnet con tu login de Tailscale (o pedí acceso)"
+                       if self.users.load()
                        else "algún bench pide usuario y este master no tiene users.json: `espbench users push`")
                 body = json.dumps({"detail": {"error": "auth", "message": msg}}).encode()
                 await send({"type": "http.response.start", "status": 401,
@@ -451,18 +448,19 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
 
     @app.get("/api/whoami")
     async def whoami(request: Request):
-        """Quién soy para el master: el usuario (por clave o por Tailscale), el rol, y la persona de Tailscale aunque
-        no tenga usuario (con su pedido de acceso, si hizo uno)."""
+        """Quién soy para el master: el usuario (por Tailscale; una cuenta de sistema, por su clave), el rol, y la
+        persona de Tailscale aunque no tenga usuario (con su pedido de acceso, si hizo uno)."""
         authz = request.headers.get("authorization")
         who = await master_who(request)
         if authz and who is None and users.load() is not None:
-            # La clave no vale (p. ej. una guardada en el navegador de antes de D15, y el usuario ya entra solo por
-            # Tailscale). `bad_key` (no `auth`) y quién es por Tailscale: el navegador descarta la clave y sigue así.
+            # Una clave de persona ya no vale (las personas entran solo por Tailscale): p. ej. la guardada en el
+            # navegador o en el CLI de antes. `bad_key` (no `auth`) y quién es por Tailscale: el navegador la
+            # descarta y sigue así.
             person = await asyncio.to_thread(people.person, _hdrs(request), _peer(request))
             ts_user = common.user_by_tailscale(users.load(), person.login) if person is not None else None
             raise HTTPException(status_code=401, detail={
-                "error": "bad_key", "message": "usuario o clave incorrectos (contra el users.json del master)" +
-                (f": por Tailscale sos {ts_user}, sin clave" if ts_user else ""),
+                "error": "bad_key", "message": "las claves de usuario ya no valen: las personas entran por Tailscale" +
+                (f" (sos {ts_user})" if ts_user else ""),
                 "tailscale": person.public() if person is not None else None, "tailscale_user": ts_user})
         person = (who or {}).get("person") or (None if authz else
                                                 await asyncio.to_thread(people.person, _hdrs(request), _peer(request)))
@@ -479,7 +477,7 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
     async def _admin(request) -> dict:
         who = await master_who(request)
         if who is None:
-            _auth_fail(401, "auth", "hace falta un admin (Tailscale o Authorization: Bearer <usuario>:<clave>)")
+            _auth_fail(401, "auth", "hace falta un admin, reconocido por Tailscale")
         if who["role"] != "admin":
             _auth_fail(403, "forbidden", f"{who['user']} no es admin")
         return who
@@ -508,15 +506,21 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
     @app.put("/api/users")
     async def put_users(request: Request):
         """Reemplaza el users.json del master (el canónico, D15) y lo reparte a los benches. Con archivo: un admin de
-        esa copia; sin archivo (bootstrap): un admin del archivo que llega. Solo una versión mayor."""
+        esa copia; sin archivo (bootstrap): un admin del archivo que llega, reconocido por Tailscale. Solo una versión
+        mayor."""
         try:
             new = common.validate_users_doc(await request.json())
         except (ValueError, common.UsersError) as e:
             _auth_fail(400, "bad_request", str(e))
-        authz = request.headers.get("authorization")
-        who = await master_who(request) if users.load() is not None else MasterUsers.verify_doc(new, authz)
+        if users.load() is not None:
+            who = await master_who(request)
+        else:
+            person = await asyncio.to_thread(people.person, _hdrs(request), _peer(request))
+            name = common.user_by_tailscale(new, person.login) if person is not None else None
+            entry = new["users"].get(name) if name else None
+            who = {"user": name, "role": entry["role"]} if entry and not entry.get("disabled") else None
         if who is None:
-            _auth_fail(401, "auth", "hace falta un admin (Authorization: Bearer <usuario>:<clave>)")
+            _auth_fail(401, "auth", "hace falta un admin, reconocido por Tailscale")
         if who["role"] != "admin":
             _auth_fail(403, "forbidden", f"{who['user']} no es admin")
         try:
@@ -577,11 +581,6 @@ def create_app(cache: Optional[BenchCache] = None, poll_s: float = 5.0,
     @app.delete("/api/users/{name}")
     async def user_delete(name: str, request: Request):
         return await _user_change(request, "rm", name)
-
-    @app.post("/api/users/{name}/reset-key")
-    async def user_reset_key(name: str, request: Request):
-        """Clave nueva (se muestra una sola vez): para el CLI y los agentes de esa persona (`espbench login`)."""
-        return await _user_change(request, "reset", name)
 
     @app.post("/api/users/{name}/tailscale")
     async def user_tailscale(name: str, request: Request):

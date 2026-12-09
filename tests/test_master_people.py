@@ -145,7 +145,7 @@ def test_admin_manages_users(world):
             r = (await facu.post("/api/access/request", json={})).json()["request"]
             await alejo.post(f"/api/access/requests/{r['id']}/approve", json={})
             role = await alejo.post("/api/users/facu/role", json={"role": "admin"})
-            key = await alejo.post("/api/users/facu/reset-key")
+            key = await alejo.post("/api/users/facu/reset-key")           # ya no existe: las personas no tienen
             mode = await alejo.post("/api/users/mode", json={"mode": "required"})
             master_role = await alejo.post("/api/users/facu/role", json={"role": "master"})
             self_demote = await alejo.post("/api/users/alejo/role", json={"role": "user"})
@@ -153,14 +153,14 @@ def test_admin_manages_users(world):
             gone = await facu.delete("/api/users/alejo")          # facu ya es admin: puede
             return role, key, mode, master_role, self_demote, users, gone
     role, key, mode, master_role, self_demote, users, gone = run(go())
-    assert role.status_code == 200 and key.json()["key"] and mode.status_code == 200
+    assert role.status_code == 200 and key.status_code in (404, 405) and mode.status_code == 200
     assert master_role.status_code == 400 and self_demote.status_code == 409
     assert users["users"]["facu"]["role"] == "admin" and users["mode"] == "required" and "key_sha256" not in json.dumps(users)
     assert users["sync"][0]["bench"] == "pi1"
     assert gone.status_code == 200
     bench = json.loads(paths.users_file().read_text())
     assert "alejo" not in bench["users"] and bench["mode"] == "required"
-    assert bench["users"]["facu"]["key_sha256"] == common.hash_user_key(key.json()["key"])
+    assert "key_sha256" not in bench["users"]["facu"]
 
 
 def test_proxy_speaks_on_behalf_of_the_person(world):
@@ -239,8 +239,8 @@ def test_master_login_with_tailscale_person(world):
 
 
 def test_whoami_with_a_key_that_no_longer_works_says_bad_key_and_who_you_are_by_tailscale(world):
-    """Un navegador con una clave guardada de antes de D15 (alejo ya no tiene clave, solo Tailscale): whoami no la
-    confunde con "sin usuario": 401 `bad_key` con quién es por Tailscale, para que auth.js la descarte y siga así."""
+    """Un navegador o un CLI con una clave guardada de antes (las personas ya no tienen clave, solo Tailscale): whoami
+    no la confunde con "sin usuario": 401 `bad_key` con quién es por Tailscale."""
     async def go():
         async with client(world["app"], ALEJO_IP) as alejo, client(world["app"], "192.168.1.9") as lan:
             bad = await alejo.get("/api/whoami", headers={"Authorization": "Bearer alejo:clave-vieja"})
@@ -250,7 +250,7 @@ def test_whoami_with_a_key_that_no_longer_works_says_bad_key_and_who_you_are_by_
     bad, clean, nobody = run(go())
     d = bad.json()["detail"]
     assert bad.status_code == 401 and d["error"] == "bad_key" and d["tailscale_user"] == "alejo"
-    assert d["tailscale"]["login"] == "alejo@sensify.com" and "sin clave" in d["message"]
+    assert d["tailscale"]["login"] == "alejo@sensify.com" and "Tailscale" in d["message"]
     assert (clean["user"], clean["role"], clean["via"]) == ("alejo", "admin", "tailscale")
     nd = nobody.json()["detail"]
     assert nobody.status_code == 401 and nd["error"] == "bad_key" and nd["tailscale"] is None and nd["tailscale_user"] is None

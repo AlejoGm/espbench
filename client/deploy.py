@@ -459,8 +459,6 @@ _TEMPLATE_CFG = {
             "name": "mi-board",
             "host": "sensipi01",
             "token": "",
-            "user": "tu-usuario",
-            "key": "",
             "lock_user": "tu-nombre",
             "lock_token": "token-secreto"
         }
@@ -506,27 +504,25 @@ def _normalize_remotes(cfg) -> list:
 
 
 def _with_user(r: dict) -> dict:
-    """Usuario del bench (spec bench-v3 §4.7): `remote.user`/`remote.key` del .flashcfg.json o, si no están, los de
-    ESPBENCH_USER/ESPBENCH_KEY o ~/.config/espbench.json. Sin usuario, sigue con lock_user/lock_token."""
-    if r.get("user") and r.get("key"):
-        return r
+    """Usuario del bench (spec bench-v3 §10, D15): `remote.user` del .flashcfg.json o, si no está, ESPBENCH_USER o
+    ~/.config/espbench.json. Con usuario el bench reconoce a la persona por Tailscale (la IP del socket): el flash y
+    el unlock van aunque no haya par, y con el agente (ESPBENCH_AGENT). Sin usuario, lock_user/lock_token como
+    siempre. Una `key` (remote.key, ESPBENCH_KEY) se ignora: ya no hay claves (Config.load avisa una vez)."""
+    r = {k: v for k, v in r.items() if k != "key"}
     try:
         c = _lib.Config.load()
     except Exception:
+        c = None
+    user = str(r.get("user") or "").strip() or (c.user if c else "")
+    if not user:
         return r
-    if not c.authenticated:
-        return r
-    out = dict(r, user=c.user, key=c.key)
-    if c.agent and not r.get("agent"):
+    out = dict(r, user=user, tailscale=True)
+    if c and c.agent and not r.get("agent"):
         out["agent"] = c.agent
+    if c and c.session and not r.get("session"):
+        out["session"] = c.session
     return out
 
-
-def _auth_headers(r: dict) -> dict:
-    """Para leer del bench (un bench en mode required no contesta sin usuario)."""
-    if r.get("user") and r.get("key"):
-        return {"Authorization": f"Bearer {r['user']}:{r['key']}"}
-    return {}
 
 def _remote_name(r: dict) -> str:
     return r.get("name") or r.get("device_key") or r.get("host", "?")
@@ -549,8 +545,7 @@ def _resolve_device_port(r: dict) -> tuple:
         global _benches_cache
         if _benches_cache is None:
             print("[REMOTE] Buscando benches (Tailscale + ~/.config/espbench-benches.json)...")
-            hdrs = _auth_headers(r)
-            _benches_cache = benches.scan(get_json=benches.authed_get_json(hdrs)) if hdrs else benches.scan()
+            _benches_cache = benches.scan()
         bench, info = benches.resolve(device_key, _benches_cache)
         r["host"] = bench.address
         print(f"[REMOTE] '{device_key}' está en el bench {bench.name} ({bench.address}), {info.get('tty_name')}")
@@ -559,7 +554,7 @@ def _resolve_device_port(r: dict) -> tuple:
     import urllib.request as _urllib
     url = f"http://{host}:{DASHBOARD_PORT}/api/device/by-key/{device_key}"
     try:
-        with _urllib.urlopen(_urllib.Request(url, headers=_auth_headers(r)), timeout=10) as resp:
+        with _urllib.urlopen(_urllib.Request(url), timeout=10) as resp:
             info = json.loads(resp.read())
         return int(info["port_tcp"]), info
     except Exception as e:
@@ -755,10 +750,12 @@ def unlock_remote(cfg):
         name       = _remote_name(r)
         lock_user  = str(r.get("lock_user") or "").strip()
         lock_token = str(r.get("lock_token") or "").strip()
-        user, key = str(r.get("user") or "").strip(), str(r.get("key") or "").strip()
-        if not (user and key) and (not lock_user or not lock_token):
+        tailscale = bool(r.get("tailscale"))
+        if not tailscale and (not lock_user or not lock_token):
             with results_lock:
-                results[name] = {"ok": False, "name": name, "error": "falta user/key (o lock_user/lock_token)"}
+                results[name] = {"ok": False, "name": name,
+                                 "error": "falta tu usuario (ESPBENCH_USER: el bench te reconoce por Tailscale) "
+                                          "o lock_user/lock_token"}
             return
         if "port" not in r or r.get("host", "auto") == "auto":
             try:
@@ -775,8 +772,8 @@ def unlock_remote(cfg):
             s = socket.create_connection((host, port), timeout=30)
             try:
                 msg = {"token": token, "action": "unlock", "lock_user": lock_user, "lock_token": lock_token}
-                if user and key:
-                    msg.update(user=user, key=key, **({"agent": r["agent"]} if r.get("agent") else {}))
+                if tailscale and r.get("agent"):
+                    msg["agent"] = r["agent"]
                 send_msg(s, msg)
                 resp = recv_msg(s)
                 resp.setdefault("name", name)

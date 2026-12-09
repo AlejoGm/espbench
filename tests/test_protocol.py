@@ -90,13 +90,28 @@ def make_device(mac=MAC):
     return manager.device
 
 
-def request(header, payload=b"", tools=None, mon=None, cfg=CFG, device=None):
+class _PeerSock:
+    """El socket del server con la IP de quien se conecta (un socketpair no tiene): la persona de Tailscale."""
+
+    def __init__(self, sock, peer):
+        self._sock, self._peer = sock, peer
+
+    def getpeername(self):
+        return (self._peer, 50000)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def request(header, payload=b"", tools=None, mon=None, cfg=CFG, device=None, peer=None):
     """Corre un pedido completo contra serve_connection y devuelve todos los
-    mensajes que recibió el cliente."""
+    mensajes que recibió el cliente. `peer`: la IP del que se conecta (D15: la persona de Tailscale)."""
     tools = tools or FakeTools()
     mon = mon or FakeMonitor()
     device = device or make_device()
     client, server = socket.socketpair()
+    if peer:
+        server = _PeerSock(server, peer)
     t = threading.Thread(target=protocol.serve_connection, args=(server, cfg, mon, device, tools))
     t.start()
     send_msg(client, header)
@@ -559,21 +574,20 @@ def test_failed_flash_also_answers_after_resume_with_cursor():
     assert mon.calls == ["stop", "start"] and device.state == DeviceState.MONITORING
 
 
-# ---------- usuarios (users.json, spec bench-v3 §4.2): user/key/agent en el header ----------
+# ---------- usuarios (users.json, spec bench-v3 §4.2 y §10): la persona por Tailscale, agente y sesión ----------
 
 def _users(esp_base, mode="optional", **roles):
-    import common
-    doc = common.empty_users_doc(mode)
-    keys = {}
-    for name, role in (roles or {"alejo": "user"}).items():
-        doc, keys[name] = common.users_change(doc, "add", name, role)
-    (esp_base / "meta").mkdir(exist_ok=True)
-    (esp_base / "meta" / "users.json").write_text(json.dumps(doc))
-    return keys
+    """users.json con las personas por Tailscale (tests/tailnet.py) y las cuentas de sistema con clave. Devuelve la
+    Tailnet: `net.ip("alejo")` es la IP con la que alejo se conecta."""
+    from tests.tailnet import Tailnet
+    net = Tailnet()
+    net.write_users(mode, **(roles or {"alejo": "user"}))
+    return net
 
 
-def _user_header(payload, user, key, agent=None, session=None, **extra):
-    h = flash_header(payload, user=user, key=key, **extra)
+def _person_header(payload, agent=None, session=None, **extra):
+    """El header del cliente de ahora: sin user/key ni par (el bench reconoce a la persona por la IP)."""
+    h = flash_header(payload, **extra)
     del h["lock_user"], h["lock_token"]
     if agent:
         h["agent"] = agent
@@ -582,41 +596,44 @@ def _user_header(payload, user, key, agent=None, session=None, **extra):
     return h
 
 
-def test_flash_with_user_takes_lock_as_principal(esp_base):
-    """user/key reemplazan al token y al par: el lock queda a nombre de alejo/ota con ~auth y el evento lleva el
-    principal y auth=user. El api_token no hace falta."""
-    keys = _users(esp_base)
+def test_flash_as_a_person_takes_lock_as_principal(esp_base):
+    """La persona de Tailscale reemplaza al token y al par: el lock queda a nombre de alejo/ota con ~auth y el evento
+    lleva el principal y auth=tailscale. El api_token no hace falta."""
+    net = _users(esp_base)
     (esp_base / "api_token").write_text("s3cret")
     payload = make_artifact()
-    done = final(request(_user_header(payload, "alejo", keys["alejo"], agent="ota"), payload))
+    done = final(request(_person_header(payload, agent="ota"), payload, peer=net.ip("alejo")))
     assert done["ok"], done
     assert _flash_lock(esp_base) == ("alejo/ota", "~auth")
     (ev,) = _flash_events(esp_base)
-    assert ev["detail"]["user"] == "alejo/ota" and ev["detail"]["auth"] == "user"
+    assert ev["detail"]["user"] == "alejo/ota" and ev["detail"]["auth"] == "tailscale"
 
 
-def test_flash_with_wrong_key_or_role_is_rejected(esp_base):
-    keys = _users(esp_base, alejo="user", benchmaster="archiver")
-    assert request(_user_header(b"x", "alejo", "mal"))[0]["error"] == "unauthorized"
-    assert request(_user_header(b"x", "nadie", "mal"))[0]["error"] == "unauthorized"
-    assert request(_user_header(b"x", "benchmaster", keys["benchmaster"]))[0]["error"] == "forbidden"
-    assert request(_user_header(b"x", "alejo", keys["alejo"], agent="Mal Nombre"))[0]["error"] == "bad_request"
+def test_flash_with_user_key_or_bad_role_is_rejected(esp_base):
+    """user/key en el header (el cliente de antes) se rechazan siempre, con el motivo; una cuenta de sistema no
+    flashea; un agente con nombre inválido, bad_request."""
+    net = _users(esp_base, alejo="user", benchmaster="archiver")
+    for h in (flash_header(b"x", user="alejo", key="lo-que-sea"), flash_header(b"x", user="nadie", key="mal"),
+              flash_header(b"x", key="sola")):
+        msgs = request(h, peer=net.ip("alejo"))
+        assert msgs[0]["error"] == "unauthorized" and "Tailscale" in msgs[0]["message"], msgs
+    assert request(_person_header(b"x", agent="Mal Nombre"), peer=net.ip("alejo"))[0]["error"] == "bad_request"
     assert not (esp_base / "locks" / "ttyUSB0").exists()
 
 
 def test_flash_owner_rules(esp_base):
     """El usuario flashea la placa que tiene su agente (y el lock sigue siendo del agente); un hermano no; otro
     usuario no."""
-    keys = _users(esp_base, alejo="user", facu="user")
+    net = _users(esp_base, alejo="user", facu="user")
     (esp_base / "locks").mkdir()
     lock = esp_base / "locks" / "ttyUSB0"
     lock.write_text("alejo/a:~auth")
     payload = make_artifact()
-    assert final(request(_user_header(payload, "alejo", keys["alejo"]), payload))["ok"]
+    assert final(request(_person_header(payload), payload, peer=net.ip("alejo")))["ok"]
     assert _flash_lock(esp_base) == ("alejo/a", "~auth")
-    msgs = request(_user_header(payload, "alejo", keys["alejo"], agent="b"), payload)
+    msgs = request(_person_header(payload, agent="b"), payload, peer=net.ip("alejo"))
     assert msgs[0]["error"] == "device_locked" and "agente" in msgs[0]["message"]
-    msgs = request(_user_header(payload, "facu", keys["facu"]), payload)
+    msgs = request(_person_header(payload), payload, peer=net.ip("facu"))
     assert msgs[0]["error"] == "device_locked"
 
 
@@ -638,10 +655,10 @@ def test_flash_pair_can_not_fake_an_auth_lock(esp_base):
 
 
 def test_unlock_by_owner_of_the_agent(esp_base):
-    keys = _users(esp_base, alejo="user")
+    net = _users(esp_base, alejo="user")
     (esp_base / "locks").mkdir()
     (esp_base / "locks" / "ttyUSB0").write_text("alejo/ota:~auth")
-    assert request({"action": "unlock", "user": "alejo", "key": keys["alejo"]})[0]["ok"]
+    assert request({"action": "unlock"}, peer=net.ip("alejo"))[0]["ok"]
     assert not (esp_base / "locks" / "ttyUSB0").exists()
 
 
@@ -650,9 +667,9 @@ def test_unlock_by_owner_of_the_agent(esp_base):
 def test_flash_with_session_dies_with_the_session(esp_base):
     import time
     from server import locks, sessions
-    keys = _users(esp_base)
+    net = _users(esp_base)
     payload = make_artifact()
-    done = final(request(_user_header(payload, "alejo", keys["alejo"], agent="ota", session="sess-0001"), payload))
+    done = final(request(_person_header(payload, agent="ota", session="sess-0001"), payload, peer=net.ip("alejo")))
     assert done["ok"], done
     assert _flash_lock(esp_base, session="sess-0001", ttl=24 * 3600) == ("alejo/ota", "~auth")
     assert sessions.get("sess-0001")["principal"] == "alejo/ota"
@@ -664,9 +681,9 @@ def test_flash_with_session_dies_with_the_session(esp_base):
 
 def test_flash_session_of_another_principal_is_rejected(esp_base):
     from server import sessions
-    keys = _users(esp_base, alejo="user", facu="user")
+    net = _users(esp_base, alejo="user", facu="user")
     sessions.touch("sess-0001", "facu")
-    msgs = request(_user_header(b"x", "alejo", keys["alejo"], session="sess-0001"))
+    msgs = request(_person_header(b"x", session="sess-0001"), peer=net.ip("alejo"))
     assert msgs[0]["error"] == "session_mismatch"
 
 
@@ -685,13 +702,13 @@ def test_flash_lock_is_renewed_by_flashing_again_and_does_not_block_the_console(
 
 def test_flash_claims_a_hold_of_the_waiting_principal(esp_base):
     import time
-    keys = _users(esp_base, alejo="user", facu="user")
+    net = _users(esp_base, alejo="user", facu="user")
     (esp_base / "locks").mkdir()
     (esp_base / "locks" / "ttyUSB0").write_text(f"alejo:~auth:{int(time.time()) + 300}:AABBCCDDEEFF::hold")
     payload = make_artifact()
-    msgs = request(_user_header(payload, "facu", keys["facu"]), payload)
+    msgs = request(_person_header(payload), payload, peer=net.ip("facu"))
     assert msgs[0]["error"] == "device_locked" and "espera" in msgs[0]["message"]
-    assert final(request(_user_header(payload, "alejo", keys["alejo"]), payload))["ok"]
+    assert final(request(_person_header(payload), payload, peer=net.ip("alejo")))["ok"]
     assert _flash_lock(esp_base) == ("alejo", "~auth")
 
 

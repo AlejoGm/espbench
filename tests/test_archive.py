@@ -379,20 +379,16 @@ def test_all_archive_endpoints_require_the_token(bench, runner):
 
 
 def test_archive_roles_with_users(bench, runner):
-    """Con users.json (spec bench-v3 §4.4): archiver y admin sí (benchmaster lee el archivo), user no (403), sin
-    credencial no (ni en optional), el api_token como admin heredado."""
-    import common
-    doc = common.empty_users_doc("optional")
-    keys = {}
-    for name, role in (("bm", "archiver"), ("jefa", "admin"), ("alejo", "user")):
-        doc, keys[name] = common.users_change(doc, "add", name, role)
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
+    """Con users.json (spec bench-v3 §4.4): el archiver (benchmaster lee el archivo, con la clave de su cuenta de
+    sistema) y el api_token como admin heredado sí; sin credencial no (ni en optional), ni una persona con clave (las
+    personas entran por Tailscale, y el archivo es del master)."""
+    from tests.tailnet import Tailnet
+    b = Tailnet().write_users(bm="archiver", jefa="admin", alejo="user")
     paths.api_token_file().write_text("s3cret\n")
     call = lambda a: archive.archive_manifest(authorization=a)
-    for ok in (f"Bearer bm:{keys['bm']}", f"Bearer jefa:{keys['jefa']}", "Bearer s3cret"):
+    for ok in (b["bm"], "Bearer s3cret"):
         assert "seq" in call(ok)
-    for bad, code in ((f"Bearer alejo:{keys['alejo']}", 403), (None, 401), ("Bearer bm:mal", 401)):
+    for bad, code in ((None, 401), ("Bearer bm:mal", 401), ("Bearer jefa:lo-que-sea", 401)):
         with pytest.raises(HTTPException) as e:
             call(bad)
         assert e.value.status_code == code

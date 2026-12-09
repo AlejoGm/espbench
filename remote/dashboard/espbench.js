@@ -333,8 +333,8 @@
     // ── Personas por Tailscale (D15) ──────────────────────────────────────
 
     // De /api/whoami del master: en qué está esta persona. user: ya tiene usuario (entra solo); anon: no la vemos por
-    // Tailscale (login con clave); request: la vemos y no tiene usuario (puede pedir acceso); pending / rejected: ya
-    // pidió.
+    // Tailscale (no puede entrar: tiene que venir desde la tailnet); request: la vemos y no tiene usuario (puede pedir
+    // acceso); pending / rejected: ya pidió.
     function accessView(w) {
         w = w || {};
         var ts = w.tailscale || null;
@@ -364,20 +364,6 @@
                '" pattern="[a-z][a-z0-9-]{1,31}" autocomplete="off" autocapitalize="off" required></label>' +
                '<button type="submit" class="pill"><i class="ti ti-send" aria-hidden="true"></i>Pedir acceso</button></div>' +
                '<div class="access-err"></div></div></form>';
-    }
-
-    // Instrucciones para guardar una clave recién generada (se muestra una sola vez): `espbench login`, o a mano en el
-    // almacén de cada sistema (Llavero, Administrador de credenciales, Secret Service: donde la busca keyring).
-    function keySaveInstructions(user, key) {
-        var u = String(user), k = String(key);
-        return {
-            cli: 'espbench login ' + u,
-            // Lo mismo que hace `espbench login` con keyring; cada uno pide la clave (no queda en el historial).
-            mac: 'security add-generic-password -U -s espbench -a ' + u + ' -w',
-            windows: 'cmdkey /generic:espbench /user:' + u + ' /pass',
-            linux: "secret-tool store --label='espbench " + u + "' service espbench username " + u,
-            env: 'export ESPBENCH_USER=' + u + ' ESPBENCH_KEY=' + k
-        };
     }
 
     // Ajustes → Usuarios (admin): filas de usuarios (con sus logins y si tienen clave) y de pedidos pendientes.
@@ -1956,9 +1942,8 @@
 
     // ── Usuarios (F1, spec bench-v3 §4.9) ─────────────────────────────────
 
-    // Authorization de un pedido: con login (eb.auth), `Bearer usuario:clave`; si no, el token de la API (legado).
-    function authHeader(auth, token) {
-        if (auth && auth.user && auth.key) return 'Bearer ' + auth.user + ':' + auth.key;
+    // El Authorization del dashboard: solo el token de la API (un bench sin usuarios). Las personas, por Tailscale.
+    function authHeader(token) {
         return token ? 'Bearer ' + token : null;
     }
 
@@ -1970,6 +1955,7 @@
         return {users: users, required: !!((v.users && v.users.mode === 'required') || v.login)};
     }
 
+    // Una clave de usuario guardada de antes (localStorage eb.auth, F1): auth.js la lee solo para borrarla.
     function parseStoredAuth(text) {
         try {
             var a = JSON.parse(text || 'null');
@@ -2857,7 +2843,7 @@
         flashInfo: flashInfo, copyOptions: copyOptions, busyBoards: busyBoards, resetConfirmText: resetConfirmText,
         reserveAction: reserveAction, eventHref: eventHref, principalRelation: principalRelation,
         sessionView: sessionView, handoffDefault: handoffDefault, expiringMine: expiringMine,
-        accessView: accessView, accessPanelHtml: accessPanelHtml, keySaveInstructions: keySaveInstructions,
+        accessView: accessView, accessPanelHtml: accessPanelHtml,
         usersAdminRows: usersAdminRows,
         setKnownUsers: setKnownUsers, AVATAR_CHOICES: AVATAR_CHOICES, AVATAR_ICONS: AVATAR_ICONS, avatarPickerHtml: avatarPickerHtml,
         userDisplayName: userDisplayName, PREF_DEFAULTS: PREF_DEFAULTS, NOTIFY_PREFS: NOTIFY_PREFS, prefsMerge: prefsMerge,

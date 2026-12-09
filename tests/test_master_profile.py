@@ -40,13 +40,15 @@ def run(coro):
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     """Un bench real (server.api por ASGI) y el master con alejo (admin, Tailscale), facu (user, Tailscale) y ana
-    (user, con clave)."""
+    (user, que en el users.json de antes tenía clave: ya no le sirve)."""
     monkeypatch.setattr(bench_auth, "tailscale", tsid.DISABLED)
     doc, _ = common.users_change(common.empty_users_doc(), "add", "benchmaster", "master")
     doc["users"]["benchmaster"]["key_sha256"] = common.hash_user_key(MASTER_KEY)
     doc, _ = common.users_change(doc, "add", "alejo", "admin", tailscale=["alejo@sensify.com"], with_key=False)
     doc, _ = common.users_change(doc, "add", "facu", "user", tailscale=["facu@sensify.com"], with_key=False)
-    doc, ana_key = common.users_change(doc, "add", "ana", "user")
+    doc, _ = common.users_change(doc, "add", "ana", "user")
+    ana_key = "la-clave-de-antes"
+    doc["users"]["ana"]["key_sha256"] = common.hash_user_key(ana_key)        # un users.json de antes
     paths.users_file().parent.mkdir(parents=True, exist_ok=True)
     paths.users_file().write_text(json.dumps(doc))
     users_file = tmp_path / "master-users.json"
@@ -72,18 +74,18 @@ def bench_doc():
     return json.loads(paths.users_file().read_text())
 
 
-def test_get_me_by_tailscale_and_by_key(world):
+def test_get_me_by_tailscale_and_not_by_key(world):
     async def go():
         async with client(world["app"]) as alejo, client(world["app"], "192.168.1.5",
                                                          headers={"Authorization": world["ana"]}) as ana, \
                 client(world["app"], "192.168.1.5") as nobody:
-            return (await alejo.get("/api/me")).json(), (await ana.get("/api/me")).json(), await nobody.get("/api/me")
+            return (await alejo.get("/api/me")).json(), await ana.get("/api/me"), await nobody.get("/api/me")
     a, b, anon = run(go())
-    assert (a["user"], a["role"], a["via"], a["tailscale"], a["has_key"]) == \
-        ("alejo", "admin", "tailscale", ["alejo@sensify.com"], False)
+    assert (a["user"], a["role"], a["via"], a["tailscale"]) == ("alejo", "admin", "tailscale", ["alejo@sensify.com"])
+    assert "has_key" not in a
     assert a["tailscale_now"]["login"] == "alejo@sensify.com"
     assert a["avatar"] is None and a["name"] is None and a["prefs"] == profile.DEFAULTS and a["prefs_saved"] is False
-    assert (b["user"], b["via"], b["has_key"], b["tailscale"], b["tailscale_now"]) == ("ana", "key", True, [], None)
+    assert b.status_code == 401                                     # la clave de antes de ana ya no entra
     assert anon.status_code == 401
 
 
@@ -172,33 +174,21 @@ def test_prefs_file_tolerates_junk(world):
     assert p["view"] == "cards" and p["range"] == 168 and p["notify"]["panic"] is False and "x" not in p
 
 
-def test_reset_my_key(world):
+def test_there_is_no_key_to_reset(world):
+    """Solo Tailscale (2026-12-09): el perfil ya no genera claves."""
     async def go():
-        async with client(world["app"], FACU_IP) as facu, \
-                client(world["app"], "192.168.1.5", headers={"Authorization": world["ana"], "X-Espbench-Agent": "ota"}) as agent:
-            r = await facu.post("/api/me/reset-key")
-            by_agent = await agent.post("/api/me/reset-key")
-            return r, by_agent
-    r, by_agent = run(go())
-    key = r.json()["key"]
-    assert r.status_code == 200 and r.json()["user"] == "facu" and r.json()["pushed"]["pi1"]["ok"]
-    assert master_doc(world)["users"]["facu"]["key_sha256"] == common.hash_user_key(key)
-    assert bench_doc()["users"]["facu"]["key_sha256"] == common.hash_user_key(key)
-    assert by_agent.status_code == 409
-
-    async def with_key():
-        async with client(world["app"], "192.168.1.5", headers={"Authorization": f"Bearer facu:{key}"}) as c:
-            return (await c.get("/api/me")).json()
-    me = run(with_key())
-    assert (me["user"], me["via"], me["has_key"]) == ("facu", "key", True)
+        async with client(world["app"], FACU_IP) as facu:
+            return await facu.post("/api/me/reset-key")
+    r = run(go())
+    assert r.status_code in (404, 405)
+    assert "key_sha256" not in master_doc(world)["users"]["facu"]
 
 
 def test_system_users_have_no_profile(world):
     async def go():
         async with client(world["app"], "192.168.1.5", headers={"Authorization": MASTER_AUTH}) as m:
-            return await m.get("/api/me"), await m.post("/api/me/reset-key")
-    a, b = run(go())
-    assert a.status_code == 403 and b.status_code == 403
+            return await m.get("/api/me")
+    assert run(go()).status_code == 403
 
 
 def test_admin_edits_name_and_avatar_of_others_only(world):
@@ -235,4 +225,4 @@ def test_profile_page_is_served(world):
         async with client(world["app"]) as c:
             return await c.get("/perfil")
     r = run(go())
-    assert r.status_code == 200 and "EBApp.profileEditor" in r.text and "/api/me/reset-key" in r.text
+    assert r.status_code == 200 and "EBApp.profileEditor" in r.text and "/api/me/reset-key" not in r.text

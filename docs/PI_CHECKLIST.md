@@ -146,18 +146,20 @@ disco lleno de verdad.
 - [ ] Medir el disco de la sensibox (`du -sh /opt/esp/archive`, `/api/bench/health`) a la semana, para confirmar los
       180 días de `--archive-days` (D10).
 
-## P6 — usuarios (spec bench-v3 F1)
+## P6 — usuarios (spec bench-v3 F1; personas solo por Tailscale desde P10)
 
-- [ ] `sudo espbench-admin users add <vos> --role admin` imprime la clave una vez; `meta/users.json` queda 644 y del
-      dueño de `meta/` (el api lo puede reemplazar con `PUT /api/users`). `espbench-admin users list` sin claves.
-- [ ] `mode: optional`: el dashboard muestra "Entrar"; con login, reservar desde el monitor deja
+- [ ] `sudo espbench-admin users add <vos> --role admin --tailscale <tu login>` no imprime clave; `meta/users.json`
+      queda 644 y del dueño de `meta/` (el api lo puede reemplazar con `PUT /api/users`). `espbench-admin users
+      list` sin claves.
+- [ ] `mode: optional`: desde la tailnet el dashboard te muestra como tu usuario; reservar desde el monitor deja
       `🔒 <usuario>` y el evento `reserve` con `auth: user`. Un `.flashcfg.json` viejo (par) sigue flasheando.
-- [ ] `ESPBENCH_USER`/`ESPBENCH_KEY`/`ESPBENCH_AGENT=prueba` en la Mac: `espbench whoami --json` válido en el bench,
-      `espbench flash <dev> --verify` deja el lock `<usuario>/prueba:~auth` (`cat /opt/esp/locks/<tty>`).
-- [ ] `sudo espbench-admin users mode required`: sin login el dashboard pide entrar (también para leer), el log en
-      vivo conecta con ticket (`?ticket=` en la pestaña Network) y `curl :8080/api/devices` da 401.
-- [ ] bench-master en la sensibox con `$ESP_BASE/master.key` (clave de `benchmaster`, rol archiver): con un bench en
-      `required` sigue viendo sus placas; su página pide login; el monitor de una placa por el proxy anda (log en
+- [ ] `ESPBENCH_USER`/`ESPBENCH_AGENT=prueba` en la Mac: `espbench whoami --json` válido en el bench (`via:
+      tailscale`), `espbench flash <dev> --verify` deja el lock `<usuario>/prueba:~auth` (`cat /opt/esp/locks/<tty>`).
+- [ ] `sudo espbench-admin users mode required`: desde fuera de la tailnet (o un nodo con tag) el dashboard dice
+      que se entra por Tailscale (también para leer), el log en vivo conecta con ticket (`?ticket=` en la pestaña
+      Network) y `curl :8080/api/devices` desde la Pi misma da 401.
+- [ ] bench-master en la sensibox con `$ESP_BASE/master.key` (clave de `benchmaster`, la única que queda: cuenta de
+      sistema): con un bench en `required` sigue viendo sus placas; su página te reconoce por Tailscale; el monitor de una placa por el proxy anda (log en
       vivo con ticket). `espbench users push` (con `ESPBENCH_MASTER`) llega a los benches y al master.
 
 ## P7 — sesiones de agente y cola (spec bench-v3 F2 y D11)
@@ -209,13 +211,34 @@ Antes de esto, actualizar **todos** los benches a la versión con D15: uno anter
       online `espbench-admin users list` la muestra con su login (versión nueva). Rechazar → "rechazado".
 - [ ] `espbench register --wait` desde la Mac de alguien sin usuario: queda esperando, el admin aprueba, el CLI guarda
       `user` en `~/.config/espbench.json`; `espbench whoami` muestra `tailscale` y `via: tailscale` en cada bench.
-- [ ] Sin clave (solo Tailscale): `ESPBENCH_AGENT=prueba espbench reserve <dev>` deja el lock
+- [ ] Por Tailscale: `ESPBENCH_AGENT=prueba espbench reserve <dev>` deja el lock
       `<usuario>/prueba:~auth`; un flash con `espbench flash` también (el TCP de flasheo reconoce la IP por whois).
 - [ ] Desde el master, reservar una placa de un bench en `required`: el bench la deja a nombre de la persona (no de
       `benchmaster`), con `X-Espbench-On-Behalf` (evento `reserve` con el principal de la persona).
-- [ ] Ajustes → Usuarios (admin): regenerar la clave de alguien muestra el modal con la clave una vez y las
-      pestañas Mac/Windows/Linux; en la Mac, `espbench login <usuario>` (pega la clave sin eco) la guarda en el
-      llavero (`security find-generic-password -s espbench -a <usuario>`) y `espbench whoami` entra por clave.
 - [ ] Reconciliación: con un bench apagado durante un cambio de usuarios, al volver se actualiza solo en ≤ 10 min
       (estado del reparto en Ajustes: `ok` con la versión del master).
 
+## P10 — solo Tailscale: sin claves de personas (2026-12-09, spec bench-v3 §10.6)
+
+Cada bench y el master con la versión 0.64.0 o posterior. Los pasos de despliegue están en el PR.
+
+- [ ] `curl -s http://<bench>:8080/api/version | jq .features` incluye `tailscale-only`.
+- [ ] **Una clave de persona ya no entra**: desde la Mac, `curl -s -H 'Authorization: Bearer <tu usuario>:<la clave
+      de antes>' http://<bench>:8080/api/whoami` da 401 `auth` con un mensaje que dice "por Tailscale"; sin el header,
+      `curl -s http://<bench>:8080/api/whoami` te muestra como tu usuario (`via: tailscale`).
+- [ ] **El master sigue andando con su cuenta de sistema**: Ajustes → Usuarios muestra el reparto en `ok` en cada
+      bench; reservar una placa desde el master la deja a tu nombre (On-Behalf); el archivo sigue bajando
+      (`curl localhost:8090/api/archive/status` en la sensibox, `last_pull` reciente); `pick --wait` sigue
+      reteniendo (rol `scheduler`).
+- [ ] **El CLI con una clave vieja**: con `"key"` en `~/.config/espbench.json` o `ESPBENCH_KEY` exportada, `espbench
+      whoami` avisa una vez por stderr que la ignora y te muestra como tu usuario en todos los benches (antes daba
+      `auth` en todos).
+- [ ] **El navegador con una clave guardada**: abrir el dashboard de un bench en un navegador que tenía `eb.auth`
+      guardado: aparece el aviso "Se borró la clave guardada…" y te reconoce por Tailscale; no hay barra de usuario y
+      clave, ni "Generar clave" en el perfil, ni "Clave" en Ajustes → Usuarios.
+- [ ] **users.json de antes**: `sudo espbench-admin users list` en un bench que tenía personas con clave las muestra
+      igual; la próxima versión que reparta el master ya no trae sus `key_sha256` (`sudo jq '.users' /opt/esp/meta/
+      users.json`: solo `benchmaster` y las otras cuentas de sistema tienen).
+- [ ] **deploy.py y el `.flashcfg.json` viejo**: `sfy deploy` con un `.flashcfg.json` de par (`lock_user`/
+      `lock_token`) flashea y el lock queda a nombre de tu usuario de Tailscale (el bench reconoce la IP); con
+      `"key"` en el remote, se ignora con el aviso.

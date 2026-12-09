@@ -837,63 +837,69 @@ def test_help_groups_commands_by_flow(capsys):
 # ---------- usuarios: whoami, users add/list/push (spec bench-v3 §4.6, §4.8) ----------
 
 def _bench_users(**roles):
-    import common
-    from server import paths
-    doc = common.empty_users_doc()
-    keys = {}
-    for name, role in roles.items():
-        doc, keys[name] = common.users_change(doc, "add", name, role)
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
-    return keys
+    """users.json del bench simulado: personas por Tailscale y cuentas de sistema con clave (tests/tailnet.py).
+    Devuelve el Bearer de cada cuenta de sistema."""
+    from tests.tailnet import Tailnet
+    return Tailnet().write_users(**roles).bearers
+
+
+def _as(monkeypatch, name):
+    """Quien está del otro lado del 127.0.0.1 del bench simulado, por Tailscale."""
+    from tests.tailnet import as_loopback
+    as_loopback(monkeypatch, name)
 
 
 def test_whoami(cli, monkeypatch):
-    keys = _bench_users(alejo="admin")
-    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    _bench_users(alejo="admin", facu="user")
+    _as(monkeypatch, "alejo")
     monkeypatch.setenv("ESPBENCH_AGENT", "ota")
     code, r = cli("whoami", user="alejo")
     assert code == 0 and r["principal"] == "alejo/ota"
     (b,) = r["benches"]
-    assert b["ok"] and (b["principal"], b["role"], b["mode"]) == ("alejo/ota", "admin", "optional")
-    monkeypatch.setenv("ESPBENCH_KEY", "mal")
+    assert b["ok"] and (b["principal"], b["role"], b["mode"], b["via"]) == ("alejo/ota", "admin", "optional",
+                                                                            "tailscale")
+    monkeypatch.setenv("ESPBENCH_KEY", "mal")                       # una clave vieja se ignora
     code, r = cli("whoami", user="alejo")
-    assert code == 0 and r["benches"][0]["error"] == "auth"
+    assert code == 0 and r["benches"][0]["principal"] == "alejo/ota"
+    code, r = cli("whoami", user="facu")                            # ESPBENCH_USER que no es el de Tailscale
+    assert r["principal"] == "alejo/ota" and "ESPBENCH_USER" in r["message"]
 
 
 def test_users_add_list_push(cli, monkeypatch, tmp_path):
     from server import users
     monkeypatch.setenv("ESPBENCH_USERS_FILE", str(tmp_path / "users.json"))
-    code, r = cli("users", "add", "alejo", "--role", "admin")
-    assert code == 0 and r["key"] and r["version"] == 1
-    key = r["key"]
-    code, r = cli("users", "add", "facu")
+    code, r = cli("users", "add", "alejo", "--role", "admin")          # una persona sin login: no hay cómo entrar
+    assert (code, r["error"]) == (1, "bad_request") and "--tailscale" in r["message"]
+    code, r = cli("users", "add", "alejo", "--role", "admin", "--tailscale", "alejo@sensify.com")
+    assert code == 0 and "key" not in r and r["version"] == 1
+    code, r = cli("users", "add", "facu", "--tailscale", "facu@sensify.com")
     assert code == 0
     assert oct((tmp_path / "users.json").stat().st_mode & 0o777) == "0o600"
     code, r = cli("users", "list")
-    assert set(r["doc"]["users"]) == {"alejo", "facu"} and key not in json.dumps(r)
+    assert set(r["doc"]["users"]) == {"alejo", "facu"} and "key_sha256" not in json.dumps(r)
+    assert cli("users", "reset", "alejo")[1]["error"] == "bad_request"         # una persona no tiene clave
     code, r = cli("users", "add", "Mal")
     assert (code, r["error"]) == (1, "bad_request")
-    # push: bench sin users.json y sin token → bootstrap con un admin del archivo
-    monkeypatch.setenv("ESPBENCH_KEY", key)
+    # push: bench sin users.json y sin token → bootstrap con un admin del archivo, reconocido por Tailscale
+    _as(monkeypatch, "alejo")
     code, r = cli("users", "push", user="alejo")
     assert code == 0 and r["pushed"] == [{"bench": r["pushed"][0]["bench"], "ok": True, "version": 2}]
     assert set(users.load()["users"]) == {"alejo", "facu"}
     code, r = cli("users", "push", user="alejo")                   # misma versión: el bench no la pisa
     assert code == 1 and r["pushed"][0]["error"] == "stale_version"
-    code, r = cli("users", "role", "facu", "archiver", user="alejo")
+    code, r = cli("users", "role", "facu", "admin", user="alejo")
     assert code == 0 and cli("users", "push", user="alejo")[0] == 0
-    assert users.load()["users"]["facu"]["role"] == "archiver"
+    assert users.load()["users"]["facu"]["role"] == "admin"
 
 
 def test_users_push_bootstrap_with_api_token(cli, monkeypatch, tmp_path):
-    """Un bench sin users.json y con api_token: el primer push va con el token (el Bearer usuario:clave da 401)."""
+    """Un bench sin users.json y con api_token: el primer push va con el token (como persona, 401)."""
     from server import paths, users
     paths.api_token_file().parent.mkdir(parents=True, exist_ok=True)
     paths.api_token_file().write_text("s3cret")
     monkeypatch.setenv("ESPBENCH_USERS_FILE", str(tmp_path / "users.json"))
-    key = cli("users", "add", "alejo", "--role", "admin")[1]["key"]
-    monkeypatch.setenv("ESPBENCH_KEY", key)
+    assert cli("users", "add", "alejo", "--role", "admin", "--tailscale", "alejo@sensify.com")[0] == 0
+    _as(monkeypatch, "alejo")
     monkeypatch.setenv("ESPBENCH_TOKEN", "s3cret")
     code, r = cli("users", "push", user="alejo")
     assert code == 0, r
@@ -901,8 +907,8 @@ def test_users_push_bootstrap_with_api_token(cli, monkeypatch, tmp_path):
 
 
 def test_mine_with_user_and_agents(cli, monkeypatch):
-    keys = _bench_users(alejo="user")
-    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    _bench_users(alejo="user")
+    _as(monkeypatch, "alejo")
     monkeypatch.setenv("ESPBENCH_AGENT", "ota")
     assert cli("reserve", "sim-board", user="alejo")[0] == 0
     monkeypatch.delenv("ESPBENCH_AGENT")
@@ -916,8 +922,8 @@ def test_mine_with_user_and_agents(cli, monkeypatch):
 
 def test_agent_lifecycle(cli, monkeypatch):
     from server import sessions
-    keys = _bench_users(alejo="user")
-    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    _bench_users(alejo="user")
+    _as(monkeypatch, "alejo")
     code, r = cli("agent", "start", "ota", "--purpose", "OTA del PR 123", user="alejo")
     assert code == 0 and r["principal"] == "alejo/ota" and "ESPBENCH_SESSION=" + r["session"] in r["export"]
     sid = r["session"]
@@ -936,19 +942,19 @@ def test_agent_lifecycle(cli, monkeypatch):
 
 
 def test_agent_needs_user_and_session(cli, monkeypatch):
-    code, r = cli("agent", "start", "ota")
+    code, r = cli("agent", "start", "ota", user="")
     assert (code, r["error"]) == (1, "bad_request")
-    keys = _bench_users(alejo="user")
-    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    _bench_users(alejo="user")
+    _as(monkeypatch, "alejo")
     monkeypatch.delenv("ESPBENCH_SESSION", raising=False)
     assert cli("agent", "ping", user="alejo")[1]["error"] == "bad_request"
     assert cli("agent", "start", "Mal Nombre", user="alejo")[1]["error"] == "bad_request"
 
 
 def test_release_agent_and_all(cli, monkeypatch, bench):
-    keys = _bench_users(alejo="user")
+    _bench_users(alejo="user")
     bench.add_board(tty="ttyUSB1", mac="AA:BB:CC:DD:EE:02", key="otra")
-    monkeypatch.setenv("ESPBENCH_KEY", keys["alejo"])
+    _as(monkeypatch, "alejo")
     monkeypatch.setenv("ESPBENCH_AGENT", "a")
     assert cli("reserve", "sim-board", user="alejo")[0] == 0
     monkeypatch.setenv("ESPBENCH_AGENT", "b")
@@ -1016,39 +1022,30 @@ class _FakeMaster:
 
 
 def test_pick_wait_end_to_end(cli, monkeypatch, bench):
-    """Sin placa libre: a la cola; el master la retiene (hold de verdad en el bench) y el CLI la reclama con su clave."""
-    import common
-    from server import paths
-    doc = common.empty_users_doc()
-    doc, key = common.users_change(doc, "add", "alejo")
-    doc, skey = common.users_change(doc, "add", "scheduler", "scheduler")
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
-    master = _FakeMaster(bench, hold=True, scheduler_auth=f"Bearer scheduler:{skey}")
+    """Sin placa libre: a la cola; el master la retiene (hold de verdad en el bench) y el CLI la reclama como la
+    persona, por Tailscale."""
+    b = _bench_users(alejo="user", scheduler="scheduler")
+    _as(monkeypatch, "alejo")
+    master = _FakeMaster(bench, hold=True, scheduler_auth=b["scheduler"])
     try:
         monkeypatch.setenv("ESPBENCH_MASTER", master.url)
-        monkeypatch.setenv("ESPBENCH_KEY", key)
         code, r = cli("pick", "--wait", "30s", "--where", "chip=esp32-c3", "--ttl", "10m", user="alejo")
         assert code == 0, r
         assert r["queued"] and r["reserved"] and r["lock_user"] == "alejo" and r["tty"] == "ttyUSB0"
         lock = locks.read("ttyUSB0")
         assert lock.kind is None and lock.user == "alejo"
         assert master.calls[0][0] == "POST" and master.calls[0][2]["filter"] == "chip:esp32-c3"
-        assert master.calls[0][3] == f"Bearer alejo:{key}"
+        assert master.calls[0][3] is None                       # sin clave: el master la ve por Tailscale
     finally:
         master.close()
 
 
 def test_pick_wait_timeout_leaves_the_queue(cli, monkeypatch, bench):
-    import common
-    from server import paths
-    doc, key = common.users_change(common.empty_users_doc(), "add", "alejo")
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
+    _bench_users(alejo="user")
+    _as(monkeypatch, "alejo")
     master = _FakeMaster(bench, hold=False, scheduler_auth=None)
     try:
         monkeypatch.setenv("ESPBENCH_MASTER", master.url)
-        monkeypatch.setenv("ESPBENCH_KEY", key)
         code, r = cli("pick", "--wait", "1s", "--where", "chip=esp32-c3", user="alejo")
         assert (code, r["error"]) == (4, "queue_timeout")
         assert master.calls[-1][0] == "DELETE"
@@ -1062,9 +1059,9 @@ def test_pick_wait_timeout_leaves_the_queue(cli, monkeypatch, bench):
 
 class _TsMaster:
     """bench-master de mentira por HTTP que "ve" al CLI por Tailscale como alejo@sensify.com: whoami (sin usuario
-    hasta que se aprueba), pedir acceso, PUT /api/users (reparte), y valida una clave."""
+    hasta que se aprueba), pedir acceso, PUT /api/users (reparte). Un Authorization es 401 (no hay claves)."""
 
-    def __init__(self, approve_after=1, key=None):
+    def __init__(self, approve_after=1):
         import http.server
         import threading
         fake = self
@@ -1090,8 +1087,6 @@ class _TsMaster:
                 fake.calls.append(("GET", self.path, self.headers.get("Authorization")))
                 authz = self.headers.get("Authorization")
                 if authz:
-                    if key and authz == f"Bearer alejo:{key}":
-                        return self._send({"user": "alejo", "role": "user", "principal": "alejo"})
                     return self._send({"detail": {"error": "auth", "message": "no"}}, 401)
                 fake.polls += 1
                 if fake.polls > approve_after:
@@ -1147,37 +1142,10 @@ def test_register_without_wait_is_pending(cli, monkeypatch):
         m.close()
 
 
-def test_login_saves_the_key_in_the_keyring_or_the_file(cli, monkeypatch, tmp_path):
-    import io
-    import types
-    m = _TsMaster(key="k3y-buena")
-    store = {}
-    fake = types.SimpleNamespace(set_password=lambda s, u, k: store.__setitem__((s, u), k),
-                                 get_password=lambda s, u: store.get((s, u)))
-    try:
-        monkeypatch.setenv("ESPBENCH_MASTER", m.url)
-        monkeypatch.setitem(sys.modules, "keyring", fake)
-        monkeypatch.setenv("ESPBENCH_KEYRING", "on")
-        monkeypatch.setattr(sys, "stdin", io.StringIO("mala\n"))
-        code, r = cli("login", "alejo", "--key-stdin")
-        assert (code, r["error"]) == (10, "auth") and not store
-        monkeypatch.setattr(sys, "stdin", io.StringIO("k3y-buena\n"))
-        code, r = cli("login", "alejo", "--key-stdin")
-        assert code == 0 and r["stored"] == "keyring" and r["checked"] is True
-        assert store[("espbench", "alejo")] == "k3y-buena"
-        cfgfile = tmp_path / "no-config.json"
-        assert json.loads(cfgfile.read_text()) == {"user": "alejo"}      # la clave no va al archivo
-        # la config la lee del keyring
-        c = lib.Config.load(host="pi", env={"ESPBENCH_KEYRING": "on"}, cwd=tmp_path, user_config=cfgfile)
-        assert (c.user, c.key, c.sources["key"]) == ("alejo", "k3y-buena", "keyring")
-        # sin keyring: al archivo, 600
-        monkeypatch.setenv("ESPBENCH_KEYRING", "off")
-        monkeypatch.setattr(sys, "stdin", io.StringIO("k3y-buena\n"))
-        code, r = cli("login", "alejo", "--key-stdin")
-        assert r["stored"] == "file" and json.loads(cfgfile.read_text())["key"] == "k3y-buena"
-        assert oct(cfgfile.stat().st_mode & 0o777) == "0o600"
-    finally:
-        m.close()
+def test_there_is_no_login(cli):
+    """Solo Tailscale (2026-12-09): `espbench login` y el llavero se fueron."""
+    code, r = cli("login", "alejo")
+    assert (code, r["error"]) == (1, "bad_request")
 
 
 def test_whoami_shows_tailscale_and_push_goes_to_the_master(cli, monkeypatch, tmp_path):
@@ -1188,10 +1156,11 @@ def test_whoami_shows_tailscale_and_push_goes_to_the_master(cli, monkeypatch, tm
         assert code == 0 and r["tailscale"]["login"] == "alejo@sensify.com"
         assert any(b["bench"] == "bench-master" and b["principal"] == "alejo" for b in r["benches"])
         monkeypatch.setenv("ESPBENCH_USERS_FILE", str(tmp_path / "users.json"))
-        cli("users", "add", "facu")
+        cli("users", "add", "facu", "--tailscale", "facu@sensify.com")
         code, r = cli("users", "push")
         assert code == 0 and r["via"] == "bench-master" and r["pushed"][0]["bench"] == "pi1"
         assert [c[0] for c in m.calls].count("PUT") == 1
+        assert all(c[2] is None for c in m.calls if c[0] == "GET")       # nunca un Authorization
     finally:
         m.close()
 
