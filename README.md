@@ -2,7 +2,7 @@
 
 Remote ESP32 firmware deployment system. Build on your dev machine, flash to an ESP32 connected to a Raspberry Pi (or an Ubuntu PC) over TCP. Includes a persistent serial monitor and web dashboard.
 
-**Version:** 0.67.0
+**Version:** 0.67.1
 
 ---
 
@@ -480,7 +480,7 @@ espbench/
 4. TCP connect to Pi → send header (token, chip, job metadata, lock user/token)
 5. Pi checks token, device state (rejects with `device_busy` during an erase) and lock, then ACKs
 6. Upload artifact, Pi verifies SHA256
-7. Pi: device → FLASHING, stops monitor → `esptool write_flash` (retries without `--encrypt` on rc=2) → restarts monitor → back to MONITORING
+7. Pi: device → FLASHING, stops monitor → `esptool write_flash` (on rc=2 retries without `--encrypt` only if esptool says the chip has no flash encryption key) → restarts monitor → back to MONITORING
 8. Client receives result JSON (esptool output is streamed live while flashing), sent once the monitor is back up; it carries the `cursor` of the `flash` event in the device log
 
 ---

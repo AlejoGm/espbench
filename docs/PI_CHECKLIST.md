@@ -68,6 +68,11 @@ bench-master y el bench nuevo (identidad, URLs relativas, proxy, `host: auto`): 
       respuesta, no el eco.
 - [ ] `espbench flash <dev> --verify` en un ESP32 (UART) y en un S3/C3 (USB-Serial-JTAG): en la
       S3/C3 la placa re-enumera, la respuesta trae `new_session` y el `boot` de la sesión nueva.
+- [ ] **Encryption sin reintento en plano**: en una placa **sin** flash encryption, `espbench flash <dev> --encrypt`
+      termina bien (el `job.log` muestra "Flash encryption key is not programmed" y el reintento en plano). En una
+      placa **con** flash encryption en development, `--encrypt` flashea cifrado; con la placa trabada en el
+      download mode (o el puerto ocupado) el flash falla con `write_rc` 2 y el hint "no se reintenta en plano", y la
+      placa no queda en loop con `invalid header`.
 
 ## P2 — API, concurrencia y seguridad
 

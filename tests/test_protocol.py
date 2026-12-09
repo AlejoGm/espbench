@@ -55,9 +55,10 @@ class FakeMonitor:
 
 
 class FakeTools(protocol.FlashTools):
-    def __init__(self, rcs=(0,), mac=MAC, esptool_error=None, run_error=None):
+    def __init__(self, rcs=(0,), mac=MAC, esptool_error=None, run_error=None, outputs=()):
         self.cmds = []
         self._rcs = list(rcs)
+        self._outputs = list(outputs)       # líneas que imprime cada corrida (después de "Writing at...")
         self._mac = mac
         self._esptool_error = esptool_error
         self._run_error = run_error
@@ -73,8 +74,11 @@ class FakeTools(protocol.FlashTools):
         self.cmds.append(cmd)
         if self._run_error:
             raise self._run_error
+        extra = self._outputs.pop(0) if self._outputs else []
         if on_line:
             on_line("Writing at 0x00010000...")
+            for line in extra:
+                on_line(line)
         return self._rcs.pop(0) if self._rcs else 0
 
 
@@ -335,12 +339,36 @@ def test_rejects_flash_while_erasing():
     assert mon.calls == [] and device.state == DeviceState.ERASING
 
 
-def test_retries_without_encrypt_on_rc2():
+# Lo que imprime esptool (4.8 y 5.1) con --encrypt en un chip sin key de flash encryption.
+NO_KEY = ["Unexpected FLASH_CRYPT_CONFIG value: 0x0", "Flash encryption key is not programmed.",
+          "A fatal error occurred: Can't perform encrypted flash write, consult Flash Encryption documentation "
+          "for more information"]
+
+
+def test_retries_without_encrypt_when_the_chip_has_no_key():
     payload = make_artifact()
-    tools = FakeTools(rcs=[2, 0])
+    tools = FakeTools(rcs=[2, 0], outputs=[NO_KEY])
     done = final(request(flash_header(payload), payload, tools))
     assert done["ok"] and len(tools.cmds) == 2
     assert "--encrypt" in tools.cmds[0] and "--encrypt" not in tools.cmds[1]
+
+
+@pytest.mark.parametrize("out", [
+    [],                                                                           # nada que diga por qué
+    ["A fatal error occurred: Failed to connect to ESP32: No serial data received."],
+    ["File app.bin address 0x10001 is not 16 byte aligned, can't flash encrypted",   # sin alinear, con key
+     "A fatal error occurred: Can't perform encrypted flash write, consult Flash Encryption documentation"],
+])
+def test_no_plain_retry_on_other_rc2(out):
+    """Un rc=2 con --encrypt que no es "el chip no tiene key" puede ser una placa con flash encryption en modo
+    development: esptool la deja escribir en plano y queda en loop en el ROM. Falla sin reintentar."""
+    payload = make_artifact()
+    tools = FakeTools(rcs=[2, 0], outputs=[out])
+    msgs = request(flash_header(payload), payload, tools)
+    done = final(msgs)
+    assert not done["ok"] and len(tools.cmds) == 1 and "--encrypt" in tools.cmds[0]
+    assert done["write_rc"] == 2 and "no se reintenta en plano" in done["error_hint"]
+    assert any("no se reintenta en plano" in str(m.get("line", "")) for m in msgs)
 
 
 def test_no_retry_when_encrypt_disabled():
