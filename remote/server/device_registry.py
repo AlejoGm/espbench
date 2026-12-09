@@ -13,7 +13,10 @@ from typing import Optional
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from common import mac_to_sn_sfy, hw_model_from_project_name
-from server import board_meta, history, locks, paths, runstate, testrun
+from server import board_meta, history, locks, notes, paths, runstate, testrun
+
+# Vida de la nota (notes.py): atada a un lock o con vencimiento. Sin ninguna, para siempre.
+NOTE_LIFE_KEYS = ("note_lock", "note_expires")
 
 
 class DevicesFileCorrupt(ValueError):
@@ -108,11 +111,13 @@ class DevicesFile:
 
     def set_meta(self, mac: str, user: Optional[str], note: Optional[str] = None, props: Optional[dict] = None,
                  props_add: Optional[dict] = None, props_remove: Optional[dict] = None,
-                 ack: bool = False, now: Optional[dt.datetime] = None) -> dict:
+                 ack: bool = False, now: Optional[dt.datetime] = None, note_life: Optional[dict] = None) -> dict:
         """Nota, propiedades y/o ACK de una placa, en un solo leer-modificar-escribir con el
         flock. ack: da por vistos los problemas hasta ahora (ack_at, ack_by; ver acked()). Las propiedades se validan contra el catálogo **con el lock tomado**
         (board_meta.plan_props): un valor que otro borra en el medio no se cuela (la baja
-        también chequea "en uso" con este lock). note: None = no tocarla, "" = borrarla.
+        también chequea "en uso" con este lock). note: None = no tocarla, "" = borrarla. note_life: cuánto vive
+        una nota con texto (notes.life: note_lock / note_expires; None o {} = para siempre); se aplica aunque el
+        texto sea el mismo.
         Devuelve {"entry", "note_changed", "props_changes"}. KeyError si la MAC no está;
         board_meta.MetaError si un valor no es válido; DevicesFileCorrupt."""
         out = {}
@@ -127,9 +132,12 @@ class DevicesFile:
             out["note_changed"] = False
             if note is not None:
                 out["note_changed"] = note != (entry.get("note") or "")
+                for k in NOTE_LIFE_KEYS:
+                    entry.pop(k, None)
                 if note:
                     if out["note_changed"]:
                         entry.update(note=note, note_by=user, note_at=stamp)
+                    entry.update(note_life or {})
                 else:
                     for k in ("note", "note_by", "note_at"):
                         entry.pop(k, None)
@@ -142,6 +150,23 @@ class DevicesFile:
             if ack:
                 entry.update(ack_at=stamp, ack_by=user)
             out["entry"] = dict(entry)
+        self._update(_do, silent=False)
+        return out
+
+    def clear_notes(self, reason_of) -> list:
+        """Borra las notas para las que reason_of(entry) da un motivo (notes.ended); lo vuelve a preguntar con el
+        flock tomado. Sin candidatas no escribe. Devuelve [(MAC, nota, motivo)]."""
+        if not any(reason_of(e) for e in self.get_all().values() if isinstance(e, dict)):
+            return []
+        out = []
+
+        def _do(data):
+            for mac, entry in data.items():
+                reason = reason_of(entry) if isinstance(entry, dict) else None
+                if reason:
+                    out.append((mac, entry.get("note"), reason))
+                    for k in ("note", "note_by", "note_at") + NOTE_LIFE_KEYS:
+                        entry.pop(k, None)
         self._update(_do, silent=False)
         return out
 
@@ -245,6 +270,10 @@ class DeviceInfo:
     note: Optional[str] = None
     note_by: Optional[str] = None
     note_at: Optional[str] = None
+    # Cuánto vive la nota (notes.py): note_expires (ISO con la zona de la Pi) y/o note_on_release (se borra al
+    # soltarse la reserva con la que se escribió). Sin ninguno, para siempre.
+    note_expires: Optional[str] = None
+    note_on_release: bool = False
     props: dict = dataclasses.field(default_factory=dict)
     # Última escritura del log de la sesión (epoch): el dashboard marca "sin log"
     # una placa que monitorea pero no imprime nada hace rato.
@@ -366,6 +395,7 @@ class DeviceRegistry:
         latest = history.list_jobs(tty_name, mac, limit=1)
         last_flash_ok = latest[0]["ok"] if latest and latest[0]["ts"] == last_flash_ts else None
         lock = locks.read(tty_name)
+        note_on = entry.get("note") and not notes.ended(entry, now)    # la que venció y el reaper no barrió no va
         return DeviceInfo(
             tty=str(self._dev_dir / tty_name),
             tty_name=tty_name,
@@ -388,9 +418,11 @@ class DeviceRegistry:
             lock_expires_epoch=lock.expires if lock else None,
             lock_kind=lock.kind_name if lock else None,
             lock_session=lock.session if lock else None,
-            note=entry.get("note"),
-            note_by=entry.get("note_by"),
-            note_at=entry.get("note_at"),
+            note=entry.get("note") if note_on else None,
+            note_by=entry.get("note_by") if note_on else None,
+            note_at=entry.get("note_at") if note_on else None,
+            note_expires=entry.get("note_expires") if note_on else None,
+            note_on_release=bool(note_on and entry.get("note_lock")),
             props={k: v for k, v in (entry.get("props") or {}).items() if k in board_meta.CATEGORY_IDS},
             last_log_epoch=self._log_mtime(state),
             ack_at=entry.get("ack_at"),

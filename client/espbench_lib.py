@@ -463,6 +463,7 @@ def summarize_device(d: dict, me: Optional[str] = None, exclude: Optional[dict] 
         "hw_model": d.get("hw_model"), "fw_project": d.get("fw_project"), "fw_version": d.get("fw_version"),
         "props": props, "avoid": avoid,
         "note": d.get("note"), "note_by": d.get("note_by"), "note_at": d.get("note_at"),
+        "note_expires": d.get("note_expires"), "note_on_release": bool(d.get("note_on_release")),
     }
     if health:
         out["health"] = {k: health.get(k) for k in ("boots", "panics", "boot_loop") if k in health}

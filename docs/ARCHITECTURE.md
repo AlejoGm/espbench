@@ -232,7 +232,7 @@ Una línea JSON por evento, con la hora y el cursor del log donde pasó:
 | `send` | api, en cada `POST /send` exitoso (cursor = antes del envío) | text, enter, user, forced? |
 | `command` | api, en cada `POST /command` exitoso | command (reset/bootloader), user, forced? |
 | `reserve` / `release` | api (`release` también `devremote --unlock`, forzado) | user, expires (con zona) |
-| `note` | api, al cambiar la nota (`PATCH /api/devices/{mac}`) | text (`""` = borrada), user |
+| `note` | api, al cambiar la nota (`PATCH /api/devices/{mac}`) o al barrerla (`notes.sweep`) | text (`""`/null = borrada), user; `until: release` o `expires` al escribirla; al barrerla `user: espbench`, `reason` (`released` = terminó la reserva con la que se escribió, `expired` = venció) y `was` |
 | `props` | api, al cambiar las propiedades | changes `{cat: {from, to}}`, user |
 | `test` | api, en cada aviso de `espbench test` (`POST /api/device/{tty}/test`; cursor = fin del log al recibirlo) | phase (`start`/`case`/`result`/`end`), run_id; start: total, project, user; case: case {index, number, name}; result: además result, duration_s, message, file, line, stage; end: status (`done`/`aborted`), totales y counts |
 | `cleanup` | `cleanup.py --archive` (root), al borrar algo sin respaldo con el disco > 90 % (cursor = fin del `output.log`) | path, kind, bytes, unarchived (`true`), reason (`disk`) |
@@ -442,7 +442,7 @@ boot ─────► devremote.service ────────────�
 | `GET /api/users`, `PUT /api/users` | users.json sin hashes (rol `user` o `admin`); reemplazarlo entero (`admin`; solo con `version` mayor: 409 `stale_version`). Bootstrap sin users.json: con el `api_token` si el bench lo tiene; si no, el Bearer tiene que ser un admin del archivo que llega |
 | `PATCH /api/bench` `{location}` | Override manual de la ubicación (texto hasta 60 caracteres, sin control ni formato Unicode Cf; `source: "manual"`); `""`/`null` lo borra y vuelve la automática. Devuelve la `location` resultante. Lo usa el header del dashboard |
 | `GET /api/devices`, `GET /api/device/{tty}`, `GET /api/device/by-key/{key}` | `DeviceRegistry` |
-| `PATCH /api/devices/{mac}` `{device_key?, note?, props?, props_add?, props_remove?, user?}` | Renombrar, nota y propiedades de la placa (`devices.json`, ver "Nota y propiedades") |
+| `PATCH /api/devices/{mac}` `{device_key?, note?, note_ttl_s?, note_keep?, props?, props_add?, props_remove?, user?}` | Renombrar, nota y propiedades de la placa (`devices.json`, ver "Nota y propiedades") |
 | `GET /api/properties` | Categorías de propiedades (fijas) con los valores de este bench |
 | `POST /api/properties/{cat}/values` `{id, label?, desc?, warn?, exclude_pick?}`, `DELETE /api/properties/{cat}/values/{valor}` | Agregar un valor a una categoría; borrarlo si ninguna placa lo usa (409 `in_use`) |
 | `POST /api/device/{tty}/unlock` `{lock_user, lock_token}` o `{force: true}` | Liberar lock con el par, como `release`; `force: true` (el dashboard, después de confirmar) lo suelta sin el par y **exige** token de la API (sin `/opt/esp/api_token` → 403 `force_disabled`). Evento `release` con el dueño anterior y, si se forzó, `by_user`/`by_host` |
@@ -521,8 +521,10 @@ boot ─────► devremote.service ────────────�
   suelta todo con `reason: session_end`.
 - **Locks atados**: una reserva hecha con sesión lleva la sesión (vence en su `expires` o con la sesión); el flash
   de un agente con sesión también (D7, arriba). Renovar la de un agente desde su usuario conserva la sesión.
-- **Traspaso al liberar** (§5.5): `release {handoff_note}`: texto = la nota de la placa pasa a ser ese; `null`/`""` =
-  se borra; sin el campo, queda. Evento `note` con `handoff: true`.
+- **Traspaso al liberar** (§5.5): `release {handoff_note}`: texto = la nota de la placa pasa a ser ese (para
+  siempre); `null`/`""` = se borra; sin el campo, queda salvo que estuviera atada a esta reserva (se borra, ver
+  "Nota y propiedades"). Evento `note` con `handoff: true`. "Dejar la nota" del dashboard manda el texto si estaba
+  atada (`EB.handoffKeep`).
 
 ### Usuarios y autenticación (`remote/server/users.py`, `auth.py`; spec bench-v3 §4)
 
@@ -597,6 +599,14 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
 - **Nota**: texto libre ("testeando, no tocar"), hasta 200 caracteres, sin caracteres de control ni de formato
   Unicode (`Cf`: bidi override, espacios de ancho cero); `""`/`null` la borra. `note_by` = `user` del pedido (el CLI
   manda `ESPBENCH_USER`; el dashboard el `lock_user` recordado) o, sin él, `dashboard@<ip>` (`via`) o el host. `note_at`: ISO con la zona de la Pi. Misma nota = sin cambios (ni evento).
+- **Cuánto vive la nota** (`remote/server/notes.py`; antes quedaban para siempre y confundían): con una reserva o el
+  lock del flash vigente al escribirla (no un hold), queda **atada a ese lock** (`note_lock` = {tty, user, id}; `id` =
+  huella de user+token, el token del par no se guarda): se borra cuando el lock deja de estar —liberado, forzado,
+  vencido, sesión del agente muerta u otro dueño—; renovar no la toca. `note_ttl_s` (60 s a 30 días): vence a esa hora
+  (`note_expires`), haya reserva o no. `note_keep: true`, o una placa libre sin `note_ttl_s`: para siempre. Se aplica
+  aunque el texto sea el mismo. La borra `notes.sweep` (el reaper del api cada 30 s, y cada release/unlock/fin de
+  sesión/hold sacado) con un evento `note` (`reason`); mientras tanto `/api/devices` ya no la muestra. Se expone
+  `note_expires` y `note_on_release`. Feature `note-life`.
 - **ACK** (`PATCH /api/devices/{mac} {ack: true}`, evento `ack`): da por vistos los problemas hasta ahora. Guarda
   `ack_at`/`ack_by`; `DeviceRegistry` expone `acked` = {panic, reset}: si el último panic / reset de `health` es de
   antes del ACK (no cuenta como problema; un boot loop en curso sí). `/api/activity` cuenta en `totals` solo lo
@@ -707,7 +717,7 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
 ├── server/                código (copia de remote/server/)
 ├── dashboard/             frontend (copia de remote/dashboard/)
 ├── venv/                  Python + esptool + esp-idf-monitor + fastapi
-├── devices.json           MAC → {device_key, hw_model, note?, note_by?, note_at?, props?, ack_at?, ack_by?} (666: se escribe en el lugar)
+├── devices.json           MAC → {device_key, hw_model, note?, note_by?, note_at?, note_lock?, note_expires?, props?, ack_at?, ack_by?} (666: se escribe en el lugar)
 ├── meta/                  777: lo que crea el api (sfypi)
 │   ├── properties.json    valores de las propiedades de este bench (las categorías están en el código)
 │   ├── bench_geo.json     ubicación automática por IP (geo.py): ciudad, región, país, lat/lon, tz, ts, stale

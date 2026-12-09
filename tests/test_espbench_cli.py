@@ -610,6 +610,26 @@ def test_note_set_and_clear(cli, board):
     assert cli("note", "sim-board", "x\ny")[1]["error"] == "bad_request"
 
 
+def test_note_life(cli, board):
+    """Con la placa reservada la nota se va al liberarla; --ttl vence; --keep queda."""
+    cli("reserve", "sim-board")
+    code, r = cli("note", "sim-board", "probando")
+    assert code == 0 and r["note_on_release"] is True and r["note_expires"] is None
+    assert cli("ls")[1]["devices"][0]["note_on_release"] is True
+    cli("release", "sim-board")
+    assert cli("status", "sim-board")[1]["note"] is None
+    code, r = cli("note", "sim-board", "un rato", "--ttl", "2h")
+    assert code == 0 and r["note_expires"] and not r["note_on_release"]
+    cli("reserve", "sim-board")
+    code, r = cli("note", "sim-board", "fija", "--keep")
+    assert code == 0 and not r["note_on_release"] and r["note_expires"] is None
+    cli("release", "sim-board")
+    assert cli("status", "sim-board")[1]["note"] == "fija"
+    for args in (("x", "--ttl", "1h", "--keep"), ("--clear", "--ttl", "1h"), ("x", "--ttl", "5s"), ("x", "--ttl", "zz")):
+        code, r = cli("note", "sim-board", *args)
+        assert (code, r["error"]) == (1, "bad_request"), (args, r)
+
+
 def test_set_props_and_where(cli, board):
     code, r = cli("set", "sim-board", "chip=esp32-s3", "conectividad=wifi,lte", "uso+=agentes")
     assert code == 0 and r["props"] == {"chip": "esp32-s3", "conectividad": ["wifi", "lte"], "uso": ["agentes"]}

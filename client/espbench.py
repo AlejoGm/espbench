@@ -647,11 +647,23 @@ def cmd_note(c: lib.Client, a, out: Out) -> int:
         raise EspbenchError("bad_request", 'note: un texto o --clear (espbench note <dev> "testeando, no tocar")')
     if a.text is not None and not a.text.strip():
         raise EspbenchError("bad_request", "note: texto vacío (para borrarla: --clear)")
+    if a.clear and (a.ttl or a.keep):
+        raise EspbenchError("bad_request", "note: --ttl y --keep van con un texto, no con --clear")
+    if a.ttl and a.keep:
+        raise EspbenchError("bad_request", "note: --ttl o --keep, no los dos")
+    life = {}
+    if a.ttl:
+        life["note_ttl_s"] = int(lib.parse_duration(a.ttl, "--ttl"))
+    if a.keep:
+        life["note_keep"] = True
     c.require_meta("notas")
+    if life and "note-life" not in (c.version().get("features") or []):
+        raise EspbenchError("unsupported", "el bench no soporta --ttl/--keep en la nota: actualizalo")
     board = c.resolve(a.dev, need_mac=False)
-    r = c.set_meta(board, note="" if a.clear else a.text)
+    r = c.set_meta(board, note="" if a.clear else a.text, **life)
     return out.emit({"ok": True, "board": board.label, "note": r.get("note"), "note_by": r.get("note_by"),
-                     "note_at": r.get("note_at")}, _human_kv)
+                     "note_at": r.get("note_at"), "note_expires": r.get("note_expires"),
+                     "note_on_release": bool(r.get("note_on_release"))}, _human_kv)
 
 
 def cmd_set(c: lib.Client, a, out: Out) -> int:
@@ -1273,9 +1285,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--wait", metavar="D", help="sin placa libre: esperar hasta D en la cola de bench-master "
                                                 "(ESPBENCH_MASTER) y reservarla apenas se libere (implica --reserve)")
 
-    sp = add("note", cmd_note, "nota de la placa (aviso: \"testeando, no tocar\")")
+    sp = add("note", cmd_note, "nota de la placa (aviso: \"testeando, no tocar\"); con la placa reservada se borra "
+                               "al liberarla o vencer la reserva; libre, queda")
     sp.add_argument("text", nargs="?", help="texto (hasta 200 caracteres)")
     sp.add_argument("--clear", action="store_true", help="borra la nota")
+    sp.add_argument("--ttl", metavar="D", help="vence en D (1m a 30d), haya reserva o no")
+    sp.add_argument("--keep", action="store_true", help="para siempre, aunque la placa esté reservada")
 
     sp = add("set", cmd_set, "propiedades de la placa: cat=valor, cat+=valor, cat-=valor, cat= (quitar)")
     sp.add_argument("ops", nargs="*", metavar="CAT=VALOR")

@@ -169,7 +169,7 @@
                 if (id === 'cancel') return;
                 var text = m.body.querySelector('[name=note]').value.trim();
                 m.busy(true);
-                release(d, lock, me(), '', false, id === 'clear' ? null : (text !== d.note ? text : undefined))
+                release(d, lock, me(), '', false, id === 'clear' ? null : EB.handoffKeep(d, text))
                     .then(function() { m.close(); render(EBApp.state); }, function(e) { m.busy(false); m.error(e.message); });
                 return false;
             }});
