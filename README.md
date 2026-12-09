@@ -1,8 +1,8 @@
 # espbench
 
-Remote ESP32 firmware deployment system. Build on your dev machine, flash to an ESP32 connected to a Raspberry Pi over TCP. Includes a persistent serial monitor and web dashboard.
+Remote ESP32 firmware deployment system. Build on your dev machine, flash to an ESP32 connected to a Raspberry Pi (or an Ubuntu PC) over TCP. Includes a persistent serial monitor and web dashboard.
 
-**Version:** 0.48.0
+**Version:** 0.66.0
 
 ---
 
@@ -82,6 +82,10 @@ sudo bash remote/install.sh
 
 Installs server files to `/opt/esp/`, creates Python venv, registers udev rules and systemd services.
 
+On a Pi 4 it also adds `dtoverlay=gpio-fan,gpiopin=14,temp=70000` to `config.txt` (fan on above 70 °C, applied
+after a reboot) unless a `gpio-fan` line is already there. Only useful if the fan is wired to GPIO14 through a
+transistor; override with `ESPBENCH_FAN_GPIO` / `ESPBENCH_FAN_TEMP` (°C).
+
 ### 6. Start services
 
 ```bash
@@ -98,6 +102,57 @@ devremote --status
 ```
 
 Dashboard: `http://<pi-hostname>:8080`
+
+---
+
+## Fresh Ubuntu PC Setup
+
+A spare x86 PC works as a bench too: same server, same `remote/install.sh`. `pc/pc-setup.sh` takes the place
+of `rpi/pi-setup.sh`. Tried on Ubuntu 26.04 Desktop (i5-9400, MSI H310M).
+
+### 1. BIOS
+
+- **Restore on AC Power Loss → Power On** (also called "AC Recovery" / "After Power Failure"): it comes back by
+  itself after a power cut.
+- If it stops at boot without a keyboard ("Keyboard not detected, press F1"): **Halt On → No errors**.
+
+### 2. Install Ubuntu
+
+Server or Desktop, **entire disk**, wired network. It needs the SSH server: tick *Install OpenSSH server* in the
+Server installer; Desktop doesn't bring it (`sudo apt install -y openssh-server`).
+
+### 3. Clone repo
+
+```bash
+sudo apt update && sudo apt install -y git
+sudo git clone https://github.com/AlejoGm/espbench.git /opt/espbench
+cd /opt/espbench
+```
+
+### 4. System setup
+
+```bash
+sudo BENCH_HOSTNAME=sensibox bash pc/pc-setup.sh
+```
+
+Updates the system, installs what `install.sh` needs plus SSH and mDNS, **removes brltty and ModemManager** (on
+Ubuntu Desktop they grab the serial ports: brltty takes the CH340s, ModemManager sends AT commands to every new
+tty), disables suspend and installs Tailscale. Optional env: `BENCH_HOSTNAME`, `BENCH_TZ`, `TS_AUTHKEY` (joins as
+`tag:bench`, as on the Pi). Without `TS_AUTHKEY`: `sudo tailscale up --advertise-tags=tag:bench` and open the link
+(your user must be allowed to assign `tag:bench`). The desktop stays; without it:
+`sudo systemctl set-default multi-user.target`.
+
+### 5. Install server and reboot
+
+```bash
+sudo bash remote/install.sh
+sudo reboot
+```
+
+`install.sh` enables the services, so they start at boot. Its warning about `systemd-time-wait-sync` doesn't matter
+on a PC (it has an RTC), and the Pi 4 fan step is skipped. Verify as on a Pi: `devremote --status` and
+`http://<hostname>:8080`. The dashboard shows the CPU temperature (`x86_pkg_temp`, `coretemp` or `k10temp`) and the
+DMI model (the brand model, or the motherboard on a self-built PC).
 
 ---
 
@@ -187,6 +242,8 @@ idf.py build && espbench flash mi-board --verify --json        # flash + primer 
 espbench send mi-board "status" --until "OK" --json
 espbench events mi-board --type panic --json
 espbench logs mi-board --around panic --max-lines 80 --json
+espbench logs mi-board --since 30m --cat controlador,nube --level E,W --json   # solo errores y warnings de Modbus y MQTT
+espbench wifi on --for 1h --json          # WiFi del banco para las placas (si el bench tiene dongle); off para apagarla
 espbench release mi-board --json
 ```
 
@@ -246,9 +303,25 @@ placa que bootea, contesta `status` y crashea con `panic`); después `ESPBENCH_H
 
 ---
 
+## WiFi del banco (opcional)
+
+Un bench con un dongle USB que haga punto de acceso (probado: TP-Link TL-WN722N **v1**, Atheros AR9271) puede ser el WiFi de sus placas: un hotspot de NetworkManager que les da IP y las saca a internet por el cable del bench. Está **apagado** hasta que alguien lo prende (`espbench wifi on [--for 8h]`, vence sola a las 8 h; `espbench wifi off`), y `espbench wifi` muestra qué placas están conectadas. Cambiarlo con una placa reservada por otro da `locked`; cada cambio queda como evento `wifi` en el log de cada placa. Diseño y fases: [docs/specs/bench-wifi.md](docs/specs/bench-wifi.md).
+
+La red (nombre, clave y canal) se configura desde el dashboard del bench: con el dongle enchufado, el chip dice "WiFi · sin configurar" y abre el formulario. La clave queda solo en el bench y la API nunca la devuelve (sin `api_token` cualquiera en la red interna puede cambiarla: conviene activarlo). También se puede desde el bench, sin dashboard (pide la clave sin mostrarla; nunca usa la interfaz por la que sale el bench):
+
+```bash
+sudo espbench-wifi setup
+```
+
+Un bench sin dongle (las Pi) no tiene nada que hacer: sin `/opt/esp/wifi.conf` la función no existe y nada cambia.
+
 ## Dashboard
 
 Web UI at `http://<pi-ip>:8080`, light or dark theme: the bench (temperature, RAM, disk, load, uptime), each board with its status, uptime, last log and 24 h activity, and a live serial monitor with events, history and console.
+
+The monitor filters the log by **category** (cellular modem, controller/Modbus, cloud/MQTT, WiFi/BLE, system, OTA, memory, bench, other) and **level** (errors, warnings, info): chips with the line count of each, several at once. The category comes from the ESP-IDF tag (`I (123) BG95: ...`), a regex for untagged lines, or the line before (a backtrace belongs to its panic). The default catalog has the tags of Sensify's firmware; a bench can replace it with `/opt/esp/meta/log_categories.json` (`{"categories": [{"id", "label", "tags": ["BG95", "MB_*"], "lines": ["^Unregistered"]}]}`, see `remote/server/logcat.py`). Same filter in the CLI: `espbench logs --cat --level`.
+
+An `espbench test` run shows up live: the board reads **Testing** with a progress bar (passed, failed, the test running now), the monitor marks where each test starts and ends in the log and lists every case in its **Tests** tab (click one for its log). Restarts and panics during a run belong to the tests: they don't mark the board as broken.
 
 Escrituras, token de la API y cómo liberar una placa: ver [Despliegue y seguridad](#despliegue-y-seguridad).
 
@@ -331,6 +404,12 @@ master/bench-master --open      # first run creates master/.venv; http://localho
 
 Details: [master/CLAUDE.md](master/CLAUDE.md), [docs/ARCHITECTURE.md §12](docs/ARCHITECTURE.md), test guide: [docs/BENCH_MASTER_TESTING.md](docs/BENCH_MASTER_TESTING.md).
 
+
+**Running it on a bench for the whole team** (e.g. sensibox, next to its own dashboard): `sudo espbench-master enable` on that bench builds
+`/opt/esp/master-venv` and starts `bench-master.service`, listening **only on the bench's Tailscale IP** at `http://<bench>:8090` and accepting
+its name and MagicDNS name (`--allow-host`). `sudo espbench-master disable` undoes it; nothing runs unless enabled, so other benches don't change.
+It needs a Tailscale ACL exception: that bench gets an extra `tag:benchmaster`, which may reach `tag:bench:8080`, and members reach it on 8090: see
+[docs/security.md](docs/security.md) ("Excepción: el bench que corre bench-master").
 ---
 
 ## Configuration Reference (`.flashcfg.json`)
@@ -378,6 +457,7 @@ espbench/
 │   │   ├── api.py             # Dashboard backend: REST + WebSocket
 │   │   ├── device_registry.py # Dashboard's read model of the devices
 │   │   ├── log_streamer.py    # Log tail → WebSocket
+│   │   ├── testrun.py         # `espbench test` runs per board, for the dashboard
 │   │   ├── runstate.py        # run/<tty>.json (runtime state between processes)
 │   │   ├── paths.py           # Every path under ESP_BASE
 │   │   └── taglog.py          # taglog.info(TAG, msg) logging
@@ -386,6 +466,7 @@ espbench/
 ├── tests/                     # pytest suite (host, no hardware)
 ├── docs/                      # ARCHITECTURE.md; archive/ = old PRDs and code
 ├── rpi/                       # Pi bootstrap script
+├── pc/                        # Ubuntu x86 PC bootstrap script
 └── scripts/                   # Maintenance scripts
 ```
 

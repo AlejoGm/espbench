@@ -417,6 +417,39 @@ def test_src_grep_and_raw(b):
     assert e.value.error == "bad_request"
 
 
+def test_cat_and_level_filter():
+    """logcat: categoría por tag (o regex), herencia de la línea suelta, nivel; no toca el until."""
+    b = Board()
+    b.add("16:00:01.000", ">", "I (10) BG95 ./lib/QuectelBG95/QuectelBG95.cpp:1 f(): registrando")
+    b.add("16:00:01.100", ">", "Unregistered")
+    b.add("16:00:02.000", ">", "E (20) MB_CONTROLLER_MASTER: mbc_master_get_parameter(74): fallo")
+    b.add("16:00:02.100", ">", "trama 01 03 00 10")
+    b.add("16:00:03.000", ">", "W (30) MQTT ./m.cpp:3 Connect(): reintento")
+    b.add("16:00:04.000", "|", "WARN  | protocol       | algo del server")
+    mb = ["E (20) MB_CONTROLLER_MASTER: mbc_master_get_parameter(74): fallo", "trama 01 03 00 10"]
+    r = rr(cat="controlador")
+    assert bodies(r) == mb and r["filter"] == {"cat": ["controlador"], "level": None}
+    assert bodies(rr(level="E")) == mb
+    assert bodies(rr(level="w")) == ["W (30) MQTT ./m.cpp:3 Connect(): reintento", "WARN  | protocol       | algo del server"]
+    # Unregistered es de celular pero sin nivel: con --level no sale
+    assert bodies(rr(cat="celular")) == ["I (10) BG95 ./lib/QuectelBG95/QuectelBG95.cpp:1 f(): registrando",
+                                         "Unregistered"]
+    assert len(rr(cat="celular", level="I")["lines"]) == 1
+    assert bodies(rr(cat="celular,nube", grep="reintento")) == ["W (30) MQTT ./m.cpp:3 Connect(): reintento"]
+    assert bodies(rr(cat="banco", src="serial")) == []
+    assert "filter" not in rr()
+    # el until busca en todas las líneas, no solo en las que pasan el filtro
+    r = rr(cat="controlador", until="re:reintento")
+    assert r["until_found"] and r["match"].endswith("reintento") and bodies(r) == mb
+    for kw in ({"cat": "radio"}, {"level": "X"}):
+        with pytest.raises(RangeError) as e:
+            rr(**kw)
+        assert e.value.error == "bad_request"
+    with pytest.raises(RangeError) as e:
+        rr(cat="radio")
+    assert "celular" in e.value.message                    # dice cuáles hay
+
+
 def test_esptool_progress_is_collapsed():
     b = Board()
     b.add("16:00:01.000", "|", "INFO  | flash          | write_flash...")
@@ -671,3 +704,135 @@ def test_duration_anchors_accept_the_client_units():
     for text in ("500ms", "1.5s", "30s", "5m", "2h", "1d"):
         assert logrange.parse_time(text, now) == pytest.approx(now - espbench_lib.parse_duration(text)), text
     assert logrange.parse_time("5", now) is None          # sin unidad no es un anchor (el cliente: segundos)
+
+
+# ---------- segmentos (spec bench-v3 §6.2) ----------
+
+class SegLog:
+    """Una sesión partida en segmentos con el DeviceLog real (tope chico, reloj que avanza 1 s por línea). Guarda
+    el cursor de cada línea serial (el que le da a line_sink)."""
+
+    def __init__(self, n=24, segment_bytes=500):
+        from server.device_log import DeviceLog
+        self.clock = [epoch("16:00:00.000")]
+        self.log = DeviceLog("ttyUSB0", clock=lambda: self.clock[0], autoflush=False, segment_bytes=segment_bytes)
+        self.cur = {}
+        self.log.line_sink = lambda text, cursor, ts: self.cur.setdefault(text, cursor)
+        self.log.adopt(MAC)
+        for i in range(n):
+            self.line(f"l{i:02d} " + "z" * 30)
+
+    def line(self, text):
+        self.clock[0] += 1
+        self.log.write_serial(text.encode() + b"\n")
+
+    def event(self, type_, text, **detail):
+        self.log.event(type_, detail, cursor=self.cur[text])
+
+    def seg(self, text):
+        return events.parse_cursor(self.cur[text])[1]
+
+    def close(self):
+        self.log.close()
+
+
+def serial(resp):
+    return [l.split(" ", 2)[2].split(" ")[0] for l in resp["lines"] if " > " in l]
+
+
+def L(i):
+    return f"l{i:02d} " + "z" * 30
+
+
+def test_range_crosses_the_segments_of_the_session():
+    s = SegLog()
+    try:
+        assert s.log.segment >= 3 and s.seg(L(0)) == 0 and s.seg(L(23)) == s.log.segment
+        now = s.clock[0]
+        r = rr(src="serial", now=now)                                 # since=session: desde el segmento 0
+        assert serial(r) == [f"l{i:02d}" for i in range(24)]
+        assert r["start"] == f"c:{s.log.session_id}:0" and r["end"] == s.log.end_cursor()
+        assert not r["session_ended"]
+        k = next(i for i in range(24) if s.seg(L(i)) == 1)            # primera línea del segmento 1
+        r = rr(since=s.cur[L(k)], src="serial", now=now)
+        assert serial(r)[0] == f"l{k:02d}" and len(serial(r)) == 24 - k and r["start"] == s.cur[L(k)]
+        # un cursor sin segmento es del segmento 0, y el rango sigue por los demás
+        r = rr(since=s.cur[L(1)], src="serial", now=now)
+        assert ":" not in s.cur[L(1)][len("c:") + len(s.log.session_id) + 1:] and serial(r)[0] == "l01"
+        assert serial(r)[-1] == "l23"
+        # until en un segmento posterior: match_cursor y end (el inicio de la línea siguiente) con su segmento
+        m = next(i for i in range(23) if s.seg(L(i)) == s.seg(L(i + 1)) == 2)
+        r = rr(since=s.cur[L(1)], until=f"l{m:02d}", now=now)
+        assert r["until_found"] and r["match_cursor"] == s.cur[L(m)] and r["end"] == s.cur[L(m + 1)]
+        # todas las cabeceras de segmento están, como líneas del server
+        assert sum("segmento" in l for l in rr(src="taglog", now=now)["lines"]) == s.log.segment
+    finally:
+        s.close()
+
+
+def test_event_anchors_and_events_across_segments():
+    s = SegLog()
+    try:
+        s.event("boot", L(2), reason="POWERON_RESET")
+        s.event("boot", L(22), reason="SW_CPU_RESET")
+        s.event("panic", L(21), kind="guru")
+        now = s.clock[0]
+        assert rr(since="boot", src="serial", now=now)["start"] == s.cur[L(22)]
+        assert serial(rr(since="boot~1", until="re:^l21", src="serial", now=now))[-1] == "l21"
+        r = rr(since=s.cur[L(1)], now=now)
+        assert [e["type"] for e in r["events"]] == ["boot", "panic", "boot"]          # ordenados por (segmento, offset)
+        assert [e["cursor"] for e in r["events"]] == [s.cur[L(2)], s.cur[L(21)], s.cur[L(22)]]
+        r = rr(since=s.cur[L(1)], until="boot_loop", now=now)              # until por events.jsonl: no está
+        assert r["until_found"] is False and len(r["events"]) == 3
+        # /events desde un cursor de un segmento: solo los de ahí en adelante
+        assert [e["cursor"] for e in le(since=s.cur[L(20)])["events"]] == [s.cur[L(21)], s.cur[L(22)]]
+        assert [e["type"] for e in le(since=s.cur[L(20)], counts=True)["events"]] == ["panic", "boot"]
+        # around de un evento de otro segmento
+        assert "l21" in serial(rr(around=s.cur[L(21)], before=1, after=1, now=now))
+    finally:
+        s.close()
+
+
+def test_time_anchor_walks_back_across_segments():
+    s = SegLog()
+    try:
+        k = next(i for i in range(24) if s.seg(L(i)) == 1)
+        hms = dt.datetime.fromtimestamp(epoch("16:00:00.000") + 1 + k).strftime("%H:%M:%S")
+        r = rr(since=hms, src="serial", now=s.clock[0])
+        # la primera línea con esa hora es el header del segmento 1 (se escribió con la línea k)
+        assert serial(r)[0] == f"l{k:02d}" and r["start"] == f"c:{s.log.session_id}:1:0"
+        r = rr(since=dt.datetime.fromtimestamp(epoch("16:00:00.000") + k).strftime("%H:%M:%S"), now=s.clock[0])
+        assert serial(r)[0] == f"l{k - 1:02d}" and r["start"] == s.cur[L(k - 1)]
+    finally:
+        s.close()
+
+
+def test_deleted_segment_is_cursor_expired_and_the_chain_starts_after_it():
+    """Un segmento ya archivado y borrado: su cursor da cursor_expired; `session` arranca en el primero que queda."""
+    s = SegLog()
+    s.close()
+    (paths.device_home(MAC) / f"output_{s.log.session_id}_0.log").unlink()
+    with pytest.raises(RangeError) as e:
+        rr(since=s.cur[L(0)])
+    assert e.value.error == "cursor_expired"
+    r = rr(src="serial", now=s.clock[0])
+    first1 = next(i for i in range(24) if s.seg(L(i)) == 1)
+    assert serial(r)[0] == f"l{first1:02d}" and r["start"] == f"c:{s.log.session_id}:1:0"
+    assert rr(since=s.cur[L(23)], src="serial")["lines"][0].split(" ", 2)[2].startswith("l23")
+
+
+def test_ended_segmented_session_is_read_through_its_last_segment():
+    """Sesión anterior partida: el último segmento quedó como output_<sesión>.log y se lee después de los cerrados."""
+    from server.device_log import DeviceLog
+    s = SegLog()
+    s.close()
+    old = s.log.session_id
+    nxt = DeviceLog("ttyUSB0", clock=lambda: s.clock[0] + 60, autoflush=False)
+    nxt.session_id = OLD.replace("150000", "170000")
+    nxt.adopt(MAC)
+    nxt.close()
+    assert (paths.device_home(MAC) / f"output_{old}.log").exists()
+    r = rr(since=s.cur[L(0)], src="serial", now=s.clock[0])
+    assert serial(r) == [f"l{i:02d}" for i in range(24)] and r["session_ended"]
+    assert r["end"] == events.format_cursor(old, events.parse_cursor(s.log.end_cursor())[2], s.log.segment)
+    assert rr(since=s.cur[L(23)], src="serial")["lines"][0].split(" ", 2)[2].startswith("l23")

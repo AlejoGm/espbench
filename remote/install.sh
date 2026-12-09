@@ -174,6 +174,23 @@ info "Instalando espbench-procs en /usr/local/bin/..."
 cp "$REMOTE_DIR/infra/espbench-procs" /usr/local/bin/espbench-procs
 chmod +x /usr/local/bin/espbench-procs
 
+# espbench-wifi: el WiFi del banco en un dongle USB (docs/specs/bench-wifi.md). Sin /opt/esp/wifi.conf
+# no hace nada (una Pi sin dongle): se configura a mano con `sudo espbench-wifi setup`.
+info "Instalando espbench-wifi en /usr/local/bin/..."
+cp "$REMOTE_DIR/infra/espbench-wifi" /usr/local/bin/espbench-wifi
+chmod +x /usr/local/bin/espbench-wifi
+
+# espbench-admin: administración con subcomandos (status, restart, unlock, cleanup, update, master); llama a los de siempre.
+info "Instalando espbench-admin en /usr/local/bin/..."
+cp "$REMOTE_DIR/infra/espbench-admin" /usr/local/bin/espbench-admin
+chmod +x /usr/local/bin/espbench-admin
+
+# espbench-master: bench-master en este bench, para el equipo. Se instala siempre pero no corre: se
+# activa a mano (sudo espbench-master enable), y el servicio solo arranca si existe bench-master.conf.
+info "Instalando espbench-master en /usr/local/bin/..."
+cp "$REMOTE_DIR/infra/espbench-master" /usr/local/bin/espbench-master
+chmod +x /usr/local/bin/espbench-master
+
 # espbench-update: se instala con cp + mv (no cp encima): si este install lo
 # corre el propio espbench-update, no se le pisa el archivo mientras corre.
 info "Instalando espbench-update en /usr/local/bin/..."
@@ -203,6 +220,11 @@ if ! id sfypi &>/dev/null; then
     useradd -m -s /bin/bash sfypi
     usermod -aG dialout sfypi
 fi
+# video: `vcgencmd get_throttled` (undervoltage de la Pi en /api/bench/health). Un sfypi creado por el
+# Raspberry Pi Imager ya lo tiene; uno creado acá, no. El dashboard lo toma al reiniciarse (espbench-update lo reinicia).
+if getent group video >/dev/null; then
+    usermod -aG video sfypi
+fi
 echo "sfypi ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/sfypi
 chmod 440 /etc/sudoers.d/sfypi
 info "sfypi: sudo sin password configurado"
@@ -215,6 +237,9 @@ cp "$REMOTE_DIR/infra/devremote.service" /etc/systemd/system/devremote.service
 
 info "Instalando servicio systemd dashboard..."
 cp "$REMOTE_DIR/infra/dashboard.service" /etc/systemd/system/dashboard.service
+
+info "Instalando servicio bench-master (inactivo salvo espbench-master enable)..."
+cp "$REMOTE_DIR/infra/bench-master.service" /etc/systemd/system/bench-master.service
 
 info "Instalando servicio de hotplug espbench-attach@..."
 cp "$REMOTE_DIR/infra/espbench-attach@.service" /etc/systemd/system/espbench-attach@.service
@@ -258,7 +283,17 @@ if systemctl cat systemd-time-wait-sync.service &>/dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
-# 12. Summary
+# 12. Fan por temperatura (solo Pi 4; no pisa una config existente). Ver fan.sh.
+# ---------------------------------------------------------------------------
+BOOT_CONFIG=/boot/firmware/config.txt
+[ -f "$BOOT_CONFIG" ] || BOOT_CONFIG=/boot/config.txt
+if [ -f "$BOOT_CONFIG" ] && [ -f /proc/device-tree/model ]; then
+    bash "$REMOTE_DIR/infra/fan.sh" "$BOOT_CONFIG" /proc/device-tree/model \
+        || warn "no se pudo configurar el fan en $BOOT_CONFIG"
+fi
+
+# ---------------------------------------------------------------------------
+# 13. Summary
 # ---------------------------------------------------------------------------
 echo ""
 echo "========================================"
@@ -274,6 +309,7 @@ echo "    /usr/local/bin/devremote  <- CLI"
 echo "    /usr/local/bin/esp32_tmux.sh"
 echo "    /usr/local/bin/espbench-name"
 echo "    /usr/local/bin/espbench-procs"
+echo "    /usr/local/bin/espbench-wifi (WiFi del banco: sudo espbench-wifi setup)"
 echo "    /etc/udev/rules.d/99-esp32.rules"
 echo "    /etc/systemd/system/devremote.service"
 echo "    /etc/systemd/system/dashboard.service"

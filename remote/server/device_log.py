@@ -46,6 +46,15 @@ Ciclo de vida:
 Un archivo por sesión: al abrir, si ya hay un output.log con contenido de
 una sesión anterior, se rota a output_<session_id>.log (el id sale de su
 header; un log viejo sin header usa la hora actual).
+
+Segmentos (spec bench-v3 §6.2, D12): una sesión que dura semanas se parte al
+cambiar el día o al pasar segment_bytes (50 MB). El segmento cerrado n queda
+como output_<session_id>_<n>.log y output.log sigue siendo el que se escribe,
+con el header repetido (`sesión <id> tty=<tty> segmento <n+1>`). El último
+segmento de una sesión que termina rota a output_<session_id>.log, como
+siempre. El cursor lleva el segmento (events.format_cursor); el del segmento 0
+es el de siempre. No se parte en medio de una línea lógica (`>` + sus `↪`),
+salvo que el segmento ya tenga el doble del tope.
 """
 import codecs
 import contextlib
@@ -66,6 +75,7 @@ BUFFER_LIMIT = 256 * 1024   # bytes de líneas retenidas antes de saber dónde e
 PARTIAL_TIMEOUT = 0.150     # segundos sin bytes nuevos para escribir una línea serial sin \n
 MAX_HOLD = 1.0              # segundos como mucho que se retiene un segmento (acota el desorden de horas)
 MAX_LINE = 4096             # caracteres: una línea serial más larga se corta (sigue con ↪)
+SEGMENT_BYTES = 50 * 1024 * 1024   # tope de un segmento de la sesión (además, uno por día)
 
 ORIGIN_SERIAL = ">"
 ORIGIN_TAGLOG = "|"
@@ -82,6 +92,16 @@ def format_ts(epoch: float) -> str:
 
 def make_session_id(epoch: float, pid: int) -> str:
     return time.strftime("%Y%m%d_%H%M%S", time.localtime(epoch)) + f"_{pid}"
+
+
+def segment_name(session_id: str, segment: int) -> str:
+    """Nombre del segmento `segment` ya cerrado de una sesión que sigue."""
+    return f"output_{session_id}_{segment}.log"
+
+
+def _next_midnight(epoch: float) -> float:
+    day = dt.datetime.fromtimestamp(epoch).date() + dt.timedelta(days=1)
+    return dt.datetime.combine(day, dt.time()).timestamp()
 
 
 class _BufPos:
@@ -103,9 +123,11 @@ class DeviceLog:
                  monotonic: Callable[[], float] = time.monotonic,
                  partial_timeout: float = PARTIAL_TIMEOUT,
                  max_hold: float = MAX_HOLD,
-                 autoflush: bool = True):
+                 autoflush: bool = True,
+                 segment_bytes: int = SEGMENT_BYTES):
         """autoflush: un hilo escribe la línea parcial a los partial_timeout.
-        Con False hay que llamar a tick() (tests con reloj falso)."""
+        Con False hay que llamar a tick() (tests con reloj falso).
+        segment_bytes: tope de un segmento (los tests lo achican)."""
         self.tty_name = tty_name
         self.tcp_port = tcp_port
         self._clock = clock
@@ -127,6 +149,11 @@ class DeviceLog:
         self._fh = None
         self._path: Optional[pathlib.Path] = None
         self._offset = 0                     # bytes escritos en el archivo actual
+        self.segment = 0                     # segmento de la sesión que se escribe
+        self._segment_bytes = segment_bytes
+        self._seg_until = 0.0                # epoch de la medianoche que cierra el segmento
+        self._header_end = 0                 # offset del fin del header del segmento
+        self._split_at = segment_bytes       # offset desde el que se parte por tamaño
         # buffer pre-MAC: líneas ya codificadas
         self._buffer: list = []
         self._buffered = 0
@@ -165,7 +192,7 @@ class DeviceLog:
         with self._lock:
             if self._path is None:
                 return None
-            return format_cursor(self.session_id, self._offset)
+            return format_cursor(self.session_id, self._offset, self.segment)
 
     # ---------- escritura ----------
 
@@ -250,9 +277,9 @@ class DeviceLog:
                 if self._buf_base is None:          # todavía en el buffer pre-MAC
                     self._pending_events.append((type_, detail, pos, ts, by))
                     return None
-                pos = self._buf_to_offset(pos)
-            if isinstance(pos, int):
-                pos = format_cursor(self.session_id, pos)
+                pos = (0, self._buf_to_offset(pos))     # el buffer se volcó al segmento 0
+            if isinstance(pos, tuple):
+                pos = format_cursor(self.session_id, pos[1], pos[0])
             self._append_event(events.make(type_, pos, detail, by=by, ts=ts))
             return pos
 
@@ -294,14 +321,17 @@ class DeviceLog:
     # ---------- internos (con lock tomado) ----------
 
     def _pos(self):
-        """Dónde va a caer la próxima línea: offset de archivo o _BufPos."""
+        """Dónde va a caer la próxima línea: (segmento, offset) o _BufPos. Si toca
+        partir el segmento, lo parte antes: la línea cae después del header nuevo."""
         if self._path is not None:
-            return self._offset
+            self._maybe_split()
+            return (self.segment, self._offset)
         return _BufPos(self._buf_stream)
 
     def _emit(self, origin: str, ts: float, body: str) -> None:
         data = f"{format_ts(ts)} {origin} {body}\n".encode("utf-8", errors="replace")
         if self._fh is not None:
+            self._maybe_split()
             self._write_all(data)
             return
         if self._path is not None:     # cerrado (desconexión): no hay dónde escribir
@@ -358,7 +388,7 @@ class DeviceLog:
     def _cursor_of(self, pos):
         if isinstance(pos, _BufPos):
             return pos
-        return format_cursor(self.session_id, pos)
+        return format_cursor(self.session_id, pos[1], pos[0])
 
     def _start_flusher(self) -> None:
         if not self._autoflush or self._closed:
@@ -401,11 +431,44 @@ class DeviceLog:
         self._path = target
         self._offset = self._fh.seek(0, os.SEEK_END)
         if header:
-            self._emit(ORIGIN_TAGLOG, self.started_at, taglog.format_body(
-                "INFO", TAG, f"sesión {self.session_id} tty={self.tty_name}"))
-            self._append_event(events.make(
-                "session", format_cursor(self.session_id, 0),
-                {"tty": self.tty_name, "tcp_port": self.tcp_port, "pid": os.getpid()}, ts=self.started_at))
+            now = self._clock()
+            self._seg_until = _next_midnight(now)
+            if self.segment == 0:
+                self._emit(ORIGIN_TAGLOG, self.started_at, taglog.format_body(
+                    "INFO", TAG, f"sesión {self.session_id} tty={self.tty_name}"))
+                self._append_event(events.make(
+                    "session", format_cursor(self.session_id, 0),
+                    {"tty": self.tty_name, "tcp_port": self.tcp_port, "pid": os.getpid()}, ts=self.started_at))
+            else:
+                self._emit(ORIGIN_TAGLOG, now, taglog.format_body(
+                    "INFO", TAG, f"sesión {self.session_id} tty={self.tty_name} segmento {self.segment}"))
+            self._header_end = self._offset
+            self._split_at = self._segment_bytes
+
+    def _maybe_split(self) -> None:
+        """Parte el segmento si cambió el día o pasó el tope, entre líneas lógicas
+        (con una abierta, solo si ya tiene el doble del tope). Un segmento con solo
+        el header no se parte (un tope menor que el header no lo hace en cada línea)."""
+        if self._fh is None or self._offset <= self._header_end:
+            return
+        now = self._clock()
+        if self._offset < self._split_at and now < self._seg_until:
+            return
+        if self._cont and self._offset < self._split_at + self._segment_bytes:
+            return
+        self._fh.close()
+        try:
+            _rename_free(self._path, self._path.with_name(segment_name(self.session_id, self.segment)))
+        except OSError:
+            # Sin poder renombrar se sigue en el mismo archivo (sin taglog: estamos adentro del lock y
+            # taglog vuelve a entrar acá). Se reintenta al día siguiente o con otro tope más.
+            self._fh = open(self._path, "ab", buffering=0)
+            self._seg_until = _next_midnight(now)
+            self._split_at = self._offset + self._segment_bytes
+            return
+        self._fh = None
+        self.segment += 1
+        self._open(self._path)
 
     def _flush_buffer(self) -> None:
         """Vuelca el buffer pre-MAC después del header. Los marcadores van después
@@ -449,6 +512,11 @@ class DeviceLog:
         target.parent.mkdir(parents=True, exist_ok=True)
         with open(target, "wb") as f:
             f.write(content)
+        for closed in prev.parent.glob(f"output_{self.session_id}_*.log"):   # segmentos ya cerrados
+            try:
+                _rename_free(closed, target.with_name(closed.name))
+            except OSError:
+                pass
         self._open(target, header=False)
         try:
             events.migrate_session(prev_events, self.events_path, self.session_id)
@@ -470,9 +538,13 @@ def _rotate(target: pathlib.Path) -> None:
     except FileNotFoundError:
         return
     stamp = read_session_id(target) or time.strftime("%Y%m%d_%H%M%S")
-    dest = target.with_name(f"output_{stamp}.log")
-    n = 1
+    _rename_free(target, target.with_name(f"output_{stamp}.log"))
+
+
+def _rename_free(src: pathlib.Path, dest: pathlib.Path) -> None:
+    """src → dest; si dest ya existe, dest con _1, _2... (el header dice qué sesión y segmento es)."""
+    stem, n = dest.name[:-len(".log")], 1
     while dest.exists():
-        dest = target.with_name(f"output_{stamp}_{n}.log")
+        dest = dest.with_name(f"{stem}_{n}.log")
         n += 1
-    target.rename(dest)
+    src.rename(dest)

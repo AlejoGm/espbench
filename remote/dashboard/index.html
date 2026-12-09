@@ -12,8 +12,11 @@
     <script src="espbench.js"></script>
     <script src="auth.js"></script>
     <script src="meta.js"></script>
+    <script src="ui.js"></script>
+    <script src="bench.js"></script>
 </head>
 <body>
+<!-- ?tv=1: modo TV (KPIs + mapa de calor, letra grande, sin interacción) -->
 <div class="page">
     <header class="topbar">
         <h1>espbench</h1>
@@ -22,34 +25,43 @@
         <button class="pill icon" data-theme-toggle aria-label="Cambiar tema"><i class="ti ti-moon"></i></button>
     </header>
 
-    <section class="card bench-head">
-        <div class="bench-id">
-            <div class="av"><i class="ti ti-server-2" aria-hidden="true"></i></div>
-            <div><h2 id="bench-name">…</h2>
-                <div class="sub"><button class="bench-loc empty hidden" id="bench-loc"></button><span id="bench-sub"></span></div>
-                <div class="meta-editor" id="loc-editor"></div></div>
-        </div>
-        <div class="mchips" id="bench-chips"></div>
-        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
-            <button class="pill accent" id="btn-update"><i class="ti ti-download" aria-hidden="true"></i>Actualizar</button>
-            <span class="upd-state" id="upd-state"></span>
-        </div>
-    </section>
+    <!-- Cabecera del bench (bench.js: la misma que la página del bench en bench-master) -->
+    <section class="card bench-head" id="bench-head"></section>
 
+    <!-- KPIs que filtran (?kpi=): reemplazan las pestañas -->
+    <div class="kpis" id="kpis" role="group" aria-label="Filtrar por estado"></div>
     <div class="section-h">
         <h2>Placas</h2>
-        <div class="tabs" id="tabs"></div>
-        <label class="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar
+        <div class="seg" id="view" role="group" aria-label="Vista"></div>
+        <label class="group-sel" id="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar
             <select id="group" aria-label="Agrupar las placas"></select></label>
-        <div class="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span><span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--warn)"></i>Reservada</span></div>
+        <div class="seg" id="range" role="group" aria-label="Rango de las barras"><button data-h="24">24 h</button><button data-h="168">7 d</button></div>
+        <div class="legend" id="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span><span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--test)"></i>Tests</span><span><i style="background:var(--warn)"></i>Reservada</span></div>
     </div>
-    <section class="boards" id="boards"></section>
-    <div class="empty hidden" id="empty"><b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.</div>
+    <div id="boards"></div>
+    <div class="empty hidden" id="empty"></div>
 </div>
 
 <script>
     var esc = EB.escapeHtml;
-    var devices = [], activity = {}, filter = 'all', renaming = null, location_ = null;
+    var devices = [], activity = {}, renaming = null, heatOpen = false, benchName = '', features = null;   // features: /api/version (EB.hasFeature)
+
+    // Rango de las barras de las cards: 24 h o 7 d (/api/activity acepta hasta 168 h). Se recuerda.
+    var RANGE_KEY = 'eb.range';
+    var hours = 24;
+    try { hours = localStorage.getItem(RANGE_KEY) === '168' ? 168 : 24; } catch (e) {}
+    function syncRange() {
+        document.querySelectorAll('#range button').forEach(function(b) { b.classList.toggle('on', +b.dataset.h === hours); });
+    }
+    syncRange();
+    document.getElementById('range').addEventListener('click', function(e) {
+        var b = e.target.closest('button[data-h]');
+        if (!b || +b.dataset.h === hours) return;
+        hours = +b.dataset.h;
+        try { localStorage.setItem(RANGE_KEY, String(hours)); } catch (e2) {}
+        syncRange();
+        loadActivity();
+    });
 
     // Agrupar (EB.groupBoards): ?group= gana a la recordada (localStorage por página: a través de bench-master
     // todos los benches comparten origen con el master, que tiene sus propias opciones).
@@ -71,87 +83,33 @@
         render();
     });
 
-    var TABS = [
-        ['all', 'Todas', function() { return true; }],
-        ['problems', 'Con problemas', function(d) { var c = EB.boardStatus(d).cls; return c === 'bad' || c === 'warn' || c === 'off'; }],
-        ['reserved', 'Reservadas', function(d) { var l = EB.lockInfo(d); return !!(l && l.reservation); }],
-        // estado no-tocar / roto (EB.avoided): sana pero no se elige. La pestaña aparece si hay alguna.
-        ['avoid', 'No tocar / rotas', function(d) { return EB.boardStatus(d, undefined, EBMeta.catalog()).cls === 'avoid'; }]
-    ];
+    // Dashboard v3 (§7.2): KPIs que filtran (?kpi=), vistas Cards / Tabla / Calor (?view=, eb.view), orden de la
+    // tabla (eb.sort) y modo TV (?tv=1). La matriz chip × conectividad es solo de bench-master.
+    var params0 = new URLSearchParams(location.search);
+    var tv = params0.get('tv') === '1';
+    var kpi = EB.pickKpi(params0.get('kpi'));
+    var view = tv ? 'heat' : EB.pickView(params0.get('view'), lsGet('eb.view') || null);
+    var sort = (function() { var x = lsGet('eb.sort').split(':'); return EB.pickSort(x[0], x[1]); })();
+    function lsGet(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+    function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+    document.body.classList.toggle('tv', tv);
+    if (tv) document.querySelectorAll('.topbar .search, .section-h, #bench-head').forEach(function(el) { el.classList.add('hidden'); });
+    document.getElementById('view').innerHTML = EB.VIEWS.map(function(v) {
+        return '<button data-view="' + v[0] + '" title="' + esc(v[1]) + '"><i class="ti ti-' + v[2] + '" aria-hidden="true"></i> ' + esc(v[1]) + '</button>';
+    }).join('');
 
     function getJson(url) {
         return fetch(url).then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
     }
 
-    // ── cabecera del bench ──
-
-    function renderHealth(h) {
-        document.getElementById('bench-chips').innerHTML = EB.benchChips(h).map(function(c) {
-            return '<span class="mchip ' + c.level + '" title="' + esc(c.label) + '"><i class="ti ti-' + c.icon + '" aria-hidden="true"></i><b>' +
-                   esc(c.value) + '</b> ' + esc(c.label) + '</span>';
-        }).join('') + '<span id="pin-chip"></span>';
-        renderPin();
-    }
-
-    var update = null;
-    function renderPin() {
-        var el = document.getElementById('pin-chip');
-        if (el) el.outerHTML = update && update.pin ? '<span class="mchip pin" id="pin-chip" title="Fijo en esta rama: el update automático no lo toca"><i class="ti ti-pin" aria-hidden="true"></i>' + esc(update.pin) + '</span>'
-                                                  : '<span id="pin-chip"></span>';
-        var st = update && update.status, s = document.getElementById('upd-state');
-        s.className = 'upd-state';
-        if (!st) { s.textContent = ''; return; }
-        if (st.state === 'running') s.textContent = 'Actualizando…';
-        else if (st.state === 'rolled_back' || st.state === 'failed') { s.textContent = st.state === 'failed' ? 'El último update falló' : 'El último update volvió atrás'; s.className += ' bad'; s.title = st.message || ''; }
-        else if (st.warning) { s.textContent = 'Update con avisos'; s.className += ' bad'; s.title = st.warning; }
-        else s.textContent = '';
-    }
-
-    function loadBench() {
-        getJson('api/version').then(function(v) {
-            document.getElementById('bench-name').textContent = v.name || 'bench';
-            document.getElementById('bench-sub').textContent = 'Versión ' + v.version;
+    // ── cabecera del bench (bench.js): ubicación, salud, WiFi del banco, Mantenimiento ──
+    var bench = EBBench.mount(document.getElementById('bench-head'), {
+        devices: function() { return devices; },
+        onVersion: function(v) {
+            benchName = v.name || '';
             document.title = (v.name || 'espbench') + ' · espbench';
-            // Bench sin `location` en /api/version (anterior a 0.41): sin el botón.
-            if ('location' in v && !EBMeta.editing()) renderLocation(v.location);
-        }).catch(function() {});
-        getJson('api/bench/health').then(renderHealth).catch(function() {});
-        getJson('api/update').then(function(u) { update = u; renderPin(); }).catch(function() {});
-    }
-
-    // Ubicación del bench (automática por IP, o fijada a mano): el ícono dice cuál; click → override manual.
-    function renderLocation(loc) {
-        location_ = loc || null;
-        var v = EB.locationView(location_), b = document.getElementById('bench-loc');
-        b.classList.remove('hidden');
-        b.classList.toggle('empty', !v);
-        b.classList.toggle('stale', !!(v && v.stale));
-        b.title = v ? v.title + (v.source === 'manual' ? '\nClick: cambiarla o volver a la automática' : '\nClick: fijarla a mano') : 'Sin ubicación (geolocalización desactivada o sin red): agregar una';
-        b.innerHTML = v ? '<i class="ti ti-' + v.icon + '" aria-hidden="true"></i>' + esc(v.label) +
-                          '<span class="loc-src">' + (v.source === 'manual' ? 'manual' : 'auto') + '</span><i class="ti ti-pencil loc-ed" aria-hidden="true"></i>'
-                        : '<i class="ti ti-plus" aria-hidden="true"></i>ubicación';
-    }
-    document.getElementById('bench-loc').addEventListener('click', function() {
-        if (EBMeta.editing()) return;
-        var host = document.getElementById('loc-editor'), btn = this;
-        btn.classList.add('hidden');
-        EBMeta.locationEditor(host, location_, function(changed, loc) {
-            host.innerHTML = '';
-            renderLocation(changed ? loc : location_);
-        });
-    });
-
-    document.getElementById('btn-update').addEventListener('click', function() {
-        var btn = this;
-        var ref = prompt('Rama, tag o commit para probar (queda fijo ahí).\nVacío = último release, y vuelve a seguir los releases.', (update && update.pin) || '');
-        if (ref === null) return;
-        btn.disabled = true;
-        EBAuth.fetch('api/update', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                    body: JSON.stringify(ref.trim() ? {ref: ref.trim()} : {})})
-            .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(EB.errorText(d, r.status)); }); })
-            .then(function() { document.getElementById('upd-state').textContent = 'Actualizando…'; })
-            .catch(function(e) { alert('No se pudo actualizar: ' + e.message); })
-            .then(function() { btn.disabled = false; });
+            features = v;
+        }
     });
 
     // ── placas ──
@@ -163,49 +121,92 @@
             .filter(Boolean).join(' ').toLowerCase();
     }
 
+    function syncControls() {
+        document.querySelectorAll('#view button').forEach(function(b) { b.classList.toggle('on', b.dataset.view === view); });
+        document.getElementById('group-sel').classList.toggle('hidden', view !== 'cards');
+        document.getElementById('range').classList.toggle('hidden', view === 'table');
+        document.getElementById('legend').classList.toggle('hidden', view === 'table');
+    }
+
     // No se re-renderiza con un rename o un editor de nota/propiedades abierto (se perdería lo escrito).
     function render() {
         if (renaming || EBMeta.editing()) return;
-        var q = document.getElementById('search').value;
+        syncControls();
+        var q = tv ? '' : document.getElementById('search').value;
         var catalog = EBMeta.catalog();
-        var tab = TABS.filter(function(t) { return t[0] === filter; })[0];
-        document.getElementById('tabs').innerHTML = TABS.map(function(t) {
-            var n = devices.filter(t[2]).length;
-            if (t[0] === 'avoid' && !n && filter !== 'avoid') return '';
-            return '<button class="tab' + (t[0] === filter ? ' on' : '') + '" data-tab="' + t[0] + '">' + t[1] + '<b>' + n + '</b></button>';
-        }).join('');
-        var shown = devices.filter(function(d) {
+        var ctx = {catalog: catalog, act: function(d) { return activity[d.tty_name] || null; }, now: Date.now()};
+        var all = devices.filter(function(d) {
             var l = EB.lockInfo(d);
-            return tab[2](d) && EB.searchMatch(q, searchText(d), d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
+            return EB.searchMatch(q, searchText(d), d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
         });
+        EBUi.patch(document.getElementById('kpis'), EB.kpiStripHtml(EB.boardKpis(all, ctx), kpi, {tv: tv}));
+        var shown = all.filter(function(d) { return EB.kpiMatch(d, kpi, ctx); });
+        var empty = document.getElementById('empty');
+        empty.classList.toggle('hidden', shown.length > 0);
+        EBUi.patch(empty, devices.length ? '<b>Ninguna placa con este filtro</b>Probá con otro, o sacá la búsqueda.'
+                                         : '<b>No hay placas conectadas</b>Enchufá un ESP32 al bench: aparece solo.');
+        var boards = document.getElementById('boards');
+        var href = function(d) { return 'device.html?tty=' + encodeURIComponent(d.tty_name); };
+        if (view === 'table') {
+            EBUi.patch(boards, shown.length ? EB.boardTableHtml(EB.sortBoards(shown, sort.col, sort.dir, ctx), {sort: sort, href: href, ctx: ctx}) : '');
+            return;
+        }
+        if (view === 'heat') {
+            EBUi.patch(boards, shown.length ? EB.heatmapHtml(EB.heatRows(shown, ctx), {href: href, expanded: heatOpen, tv: tv}) : '');
+            return;
+        }
         // Agrupada: un encabezado por grupo (ocupa la fila de la grilla); una placa con WiFi y LTE va en los dos.
-        document.getElementById('boards').innerHTML = EB.groupBoards(shown, groupBy, catalog).map(function(g) {
+        EBUi.patch(boards, '<section class="boards">' + EB.groupBoards(shown, groupBy, catalog).map(function(g) {
             return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function(d) {
                 var a = activity[d.tty_name];
                 // bench viejo (sin /api/properties): sin botones de nota ni propiedades
-                var meta = EB.metaSupported(d, EBMeta.catalogStatus()) !== false;
+                var meta = EB.metaSupported(d, EBMeta.catalogStatus(), features) !== false;
                 return EB.boardCardHtml(d, {buckets: a && a.buckets, totals: a && a.totals, acked: a && a.acked,
                                             rename: true, meta: meta, catalog: catalog});
             }).join('');
-        }).join('');
-        document.getElementById('empty').classList.toggle('hidden', devices.length > 0);
+        }).join('') + '</section>');
     }
 
     function loadDevices() {
         return getJson('api/devices').then(function(list) { devices = list || []; render(); }).catch(function(e) { console.error(e); });
     }
     function loadActivity() {
-        return getJson('api/activity?hours=24').then(function(a) { activity = a.devices || {}; render(); }).catch(function() {});
+        var h = hours;
+        return getJson('api/activity?hours=' + h).then(function(a) { if (h === hours) { activity = a.devices || {}; render(); } }).catch(function() {});
     }
 
-    document.getElementById('tabs').addEventListener('click', function(e) {
-        var t = e.target.closest('[data-tab]');
-        if (t) { filter = t.dataset.tab; render(); }
+    // KPIs: click filtra; click en el activo vuelve a todas.
+    document.getElementById('kpis').addEventListener('click', function(e) {
+        var b = e.target.closest('[data-kpi]');
+        if (!b) return;
+        kpi = b.dataset.kpi === kpi ? '' : b.dataset.kpi;
+        syncQuery(); render();
     });
-    // La búsqueda va en ?q= (replaceState): "← Placas" del monitor vuelve a esta URL con el filtro puesto.
+    document.getElementById('view').addEventListener('click', function(e) {
+        var b = e.target.closest('button[data-view]');
+        if (!b || b.dataset.view === view) return;
+        view = b.dataset.view;
+        lsSet('eb.view', view);
+        syncQuery(); render();
+    });
+    // Orden de la tabla y las sanas del mapa de calor
+    document.getElementById('boards').addEventListener('click', function(e) {
+        if (EBUi.rowLink(e)) return;      // fila de la tabla: abre el monitor
+        var th = e.target.closest('[data-sort]');
+        if (th) {
+            sort = EB.sortToggle(sort, th.dataset.sort);
+            lsSet('eb.sort', sort.col + ':' + sort.dir);
+            render();
+            return;
+        }
+        var hx = e.target.closest('[data-act="heat-expand"], [data-act="heat-collapse"]');
+        if (hx) { heatOpen = hx.dataset.act === 'heat-expand'; render(); }
+    });
+    // La búsqueda, el KPI y la vista van en la URL (replaceState): "← Placas" del monitor vuelve a esta URL con el filtro puesto.
     function syncQuery() {
         var u = new URL(location.href), q = document.getElementById('search').value;
-        if (q) u.searchParams.set('q', q); else u.searchParams.delete('q');
+        var set = function(k, v) { if (v) u.searchParams.set(k, v); else u.searchParams.delete(k); };
+        set('q', q); set('kpi', kpi); set('view', view === 'cards' ? '' : view);
         history.replaceState(null, '', u.pathname + u.search + u.hash);
     }
     document.getElementById('search').addEventListener('input', function() { syncQuery(); render(); });
@@ -229,7 +230,7 @@
         if (chip) { if (!EBMeta.editing()) setSearch(chip.dataset.filter); return; }
         if (e.target.closest('.lock')) { setSearch('@' + d.lock_user); return; }
         if (!act) return;
-        if (act.dataset.act === 'copy') copyConfig(d, act);
+        if (act.dataset.act === 'copy') copyMenu(d, act);
         if (act.dataset.act === 'rename') startRename(card, d);
         if (act.dataset.act === 'ack') {
             act.disabled = true;
@@ -264,22 +265,19 @@
         inp.addEventListener('blur', function() { done(true); });
     }
 
-    function copyConfig(d, btn) {
-        var text = JSON.stringify({name: d.device_key || d.mac || d.tty_name,
-                                   host: EB.basePath(location.pathname) === '/' ? location.hostname : 'auto',
-                                   token: '', lock_user: '', lock_token: ''}, null, 2);
-        function ok() { btn.innerHTML = '<i class="ti ti-check"></i>'; setTimeout(function() { btn.innerHTML = '<i class="ti ti-copy"></i>'; }, 1500); }
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(ok, function() { prompt('Config para deploy.py:', text); });
-        else prompt('Config para deploy.py:', text);
+    function copyMenu(d, btn) {
+        var host = EB.basePath(location.pathname) === '/' ? location.hostname : 'auto';
+        var opts = EB.copyOptions(d, benchName, host);
+        EBUi.menu(btn, opts.map(function(o) { return {id: o.id, label: o.label, hint: o.id === 'flash' ? o.text : '', icon: o.id === 'deploy' ? 'file-code' : o.id === 'flash' ? 'terminal-2' : 'tag'}; }),
+                  function(id) { EBUi.copy(opts.filter(function(o) { return o.id === id; })[0].text, btn); });
     }
 
     // ?q=chip:esp32-s3 (los chips de device.html llevan acá con el filtro puesto)
     var q0 = new URLSearchParams(location.search).get('q');
     if (q0) document.getElementById('search').value = q0;
-    loadBench(); EBMeta.loadCatalog().then(loadDevices); loadActivity();
+    EBMeta.loadCatalog().then(loadDevices); loadActivity();
     setInterval(loadDevices, 5000);
     setInterval(loadActivity, 30000);
-    setInterval(loadBench, 15000);
 </script>
 </body>
 </html>

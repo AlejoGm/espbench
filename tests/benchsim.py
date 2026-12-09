@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "remote"))
 
 from common import mac_to_sn_sfy  # noqa: E402
-from server import api, device_log, protocol, taglog  # noqa: E402
+from server import api, archive, device_log, paths, protocol, taglog  # noqa: E402
 from server.device import DeviceManager  # noqa: E402
 from server.device_registry import DeviceRegistry, DevicesFile  # noqa: E402
 from server.flash import build_esptool_cmd  # noqa: E402
@@ -256,6 +256,9 @@ class _FakeRun:
             if board is not None:
                 board.later(0.05, board.replug)
             return ok
+        if cmd[:2] == ["sudo", "-n"] and "server.cleanup" in cmd:     # la limpieza de verdad, sin root
+            return subprocess.run(cmd[2:], capture_output=True, text=True,
+                                  cwd=str(pathlib.Path(__file__).parent.parent / "remote"))
         return types.SimpleNamespace(returncode=1, stdout="", stderr=f"comando no simulado: {cmd}")
 
 
@@ -295,14 +298,17 @@ class _Handler(BaseHTTPRequestHandler):
         query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query).items()}
         parts = [urllib.parse.unquote(p) for p in url.path.strip("/").split("/")]
         auth = self.headers.get("Authorization")
+        # Lo que los handlers leen del Request: X-Espbench-Agent (sin client: el host no se usa como usuario)
+        self.req = types.SimpleNamespace(headers={k.lower(): v for k, v in self.headers.items()}, client=None)
         body = None
-        if method in ("POST", "PATCH"):
+        if method in ("POST", "PATCH", "PUT"):
             n = int(self.headers.get("Content-Length") or 0)
             try:
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
             except ValueError:
                 return self._send(422, {"detail": "body JSON inválido"})
         try:
+            self._require_login(parts)
             result = self._route(method, parts, query, body, auth)
         except api.HTTPException as e:
             return self._send(e.status_code, {"detail": e.detail})
@@ -310,24 +316,67 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(404, {"detail": "Not Found"})
         self._send(200, result)
 
+    def _require_login(self, parts) -> None:
+        """Lo que hace el middleware de mode required (api._RequireLogin) en uvicorn."""
+        path = "/" + "/".join(parts)
+        if parts[:1] == ["api"] and path not in api._RequireLogin.OPEN and api._mode_required():
+            api.auth.require_http(self.req, "read")
+        if parts[:1] == ["api"] and self.command in ("GET", "HEAD"):       # heartbeat de la sesión en las lecturas
+            api._RequireLogin._heartbeat({"headers": [(k.lower().encode("latin-1"), v.encode("latin-1"))
+                                                      for k, v in self.headers.items()]})
+
     def _route(self, method, parts, query, body, auth):
+        req = self.req
+        if method == "GET" and parts == ["api", "whoami"]:
+            return _call(api.whoami, authorization=auth, request=req)
+        if parts == ["api", "users"]:
+            if method == "GET":
+                return _call(api.get_users, authorization=auth, request=req)
+            if method == "PUT":
+                return _call(api.put_users, body, authorization=auth, request=req)
+        if parts[:2] == ["api", "sessions"]:
+            if method == "GET" and len(parts) == 2:
+                return _call(api.list_sessions, user=query.get("user"), authorization=auth, request=req)
+            if method == "POST" and len(parts) == 4 and parts[3] == "heartbeat":
+                return _call(api.session_heartbeat, parts[2], body, authorization=auth, request=req)
+            if method == "POST" and len(parts) == 4 and parts[3] == "keep":
+                return _call(api.session_keep, parts[2], authorization=auth, request=req)
+            if method == "DELETE" and len(parts) == 3:
+                return _call(api.session_end, parts[2], authorization=auth, request=req)
+        if parts[:2] == ["api", "device"] and len(parts) == 4 and parts[3] == "hold":
+            if method == "POST":
+                return _call(api.device_hold, parts[2], body, authorization=auth, request=req)
+            if method == "DELETE":
+                return _call(api.device_hold_drop, parts[2], authorization=auth, request=req)
+        if method == "POST" and parts == ["api", "ws-ticket"]:
+            return _call(api.ws_ticket, authorization=auth, request=req)
         if method == "GET" and parts == ["api", "devices"]:
             return _call(api.get_devices)
         if method == "GET" and parts == ["api", "version"]:
             return _call(api.get_version)
         if method == "GET" and parts == ["api", "properties"]:
             return _call(api.get_properties)
+        if method == "GET" and parts == ["api", "log-categories"]:
+            return _call(api.log_categories)
+        if method == "GET" and parts == ["api", "wifi"]:
+            return _call(api.wifi_status)
+        if method == "POST" and parts == ["api", "wifi"]:
+            return _call(api.wifi_change, body, authorization=auth, request=req)
+        if method == "POST" and parts == ["api", "wifi", "config"]:
+            return _call(api.wifi_config, body, authorization=auth, request=req)
         if method == "PATCH" and parts == ["api", "bench"]:
-            return _call(api.patch_bench, body, authorization=auth)
+            return _call(api.patch_bench, body, authorization=auth, request=req)
+        if method == "POST" and parts == ["api", "bench", "location", "refresh"]:
+            return _call(api.refresh_bench_location, authorization=auth, request=req)
         if method == "PATCH" and len(parts) == 3 and parts[:2] == ["api", "devices"]:
-            return _call(api.patch_device, parts[2], body, authorization=auth)
+            return _call(api.patch_device, parts[2], body, authorization=auth, request=req)
         if parts[:2] == ["api", "properties"] and len(parts) >= 4 and parts[3] == "values":
             if method == "POST" and len(parts) == 4:
-                return _call(api.add_property_value, parts[2], body, authorization=auth)
+                return _call(api.add_property_value, parts[2], body, authorization=auth, request=req)
             if method == "DELETE" and len(parts) == 5:
-                return _call(api.delete_property_value, parts[2], parts[4], authorization=auth)
+                return _call(api.delete_property_value, parts[2], parts[4], authorization=auth, request=req)
         if method == "GET" and len(parts) == 4 and parts[:2] == ["api", "board"]:
-            fn = {"log": api.board_log, "events": api.board_events}.get(parts[3])
+            fn = {"log": api.board_log, "events": api.board_events, "test": api.board_test}.get(parts[3])
             if fn is not None:
                 return _call(fn, parts[2], **_query_kwargs(fn, query))
         if parts[:2] == ["api", "device"] and len(parts) >= 3:
@@ -336,13 +385,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return _call(api.get_device, tty)
             if method == "POST" and len(parts) == 4:
                 fn = {"send": api.device_send, "reserve": api.device_reserve, "release": api.device_release,
-                      "unlock": api.device_unlock}.get(parts[3])
+                      "unlock": api.device_unlock, "test": api.device_test}.get(parts[3])
                 if fn is not None:
-                    return _call(fn, tty, body, authorization=auth)
+                    return _call(fn, tty, body, authorization=auth, request=req)
                 if parts[3] == "devremote-reset":
-                    return _call(api.devremote_reset, tty, authorization=auth)
+                    return _call(api.devremote_reset, tty, authorization=auth, request=req)
             if method == "POST" and len(parts) == 5 and parts[3] == "command":
-                return _call(api.device_command, tty, parts[4], body, authorization=auth)
+                return _call(api.device_command, tty, parts[4], body, authorization=auth, request=req)
         return _NOT_FOUND
 
     def do_GET(self):
@@ -356,6 +405,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._dispatch("DELETE")
+
+    def do_PUT(self):
+        self._dispatch("PUT")
 
 
 _NOT_FOUND = object()
@@ -390,11 +442,12 @@ class Bench:
 
     def start(self) -> "Bench":
         self._saved = {"registry": api.registry, "subprocess": api.subprocess,
-                       "sid": device_log.make_session_id}
+                       "sid": device_log.make_session_id, "archive_runner": archive.runner}
         api.registry = DeviceRegistry(dev_dir=str(self.dev_dir))
         # Solo el subprocess que ve api.py: api.subprocess es el módulo global, y
         # pisar su .run rompería todo subprocess del proceso (los tests del CLI).
         api.subprocess = types.SimpleNamespace(run=self.run, PIPE=subprocess.PIPE)
+        archive.runner = self.run          # la limpieza del ack del archivo, de verdad y sin sudo
         orig = self._saved["sid"]
 
         def unique_sid(epoch, pid):
@@ -438,6 +491,7 @@ class Bench:
         if self._saved:
             api.registry = self._saved["registry"]
             api.subprocess = self._saved["subprocess"]
+            archive.runner = self._saved["archive_runner"]
             device_log.make_session_id = self._saved["sid"]
         taglog.reset_default_sinks()
 
@@ -460,14 +514,43 @@ class Bench:
         return b
 
 
+def sim_wifi() -> None:
+    """WiFi del banco de mentira para probar el dashboard: un dongle enchufado sin configurar y un helper
+    falso en el api (configure escribe wifi.conf; la placa sim-board aparece conectada cuando está prendida)."""
+    from server import benchwifi
+    state = {"on": False, "ssid": None, "channel": 6}
+    benchwifi.candidates = lambda root=None: ["wlx00c0ca1234"]
+
+    def run(args, input=None):
+        if args[0] == "configure":
+            ssid, _password, channel = (input or "\n\n\n").split("\n")[:3]
+            state.update(ssid=ssid, channel=int(channel or state["channel"]))
+            paths.wifi_conf().parent.mkdir(parents=True, exist_ok=True)
+            paths.wifi_conf().write_text(f"IFACE=wlx00c0ca1234\nSSID={ssid}\nCHANNEL={state['channel']}\n")
+            return 0, "ok\n", ""
+        if args[0] in ("up", "down"):
+            state["on"] = args[0] == "up"
+            return 0, "", ""
+        out = f"available=1\niface=wlx00c0ca1234\nssid={state['ssid']}\nchannel={state['channel']}\npresent=1\n"
+        out += f"active={int(state['on'])}\n--- stations\n"
+        if state["on"]:
+            out += "Station aa:bb:cc:dd:ee:01 (on wlx00c0ca1234)\n\tsignal:  \t-44 dBm\n\tconnected time:\t75 seconds\n"
+        out += "--- leases\n" + ("1 aa:bb:cc:dd:ee:01 10.42.0.23 * *\n" if state["on"] else "")
+        return 0, out, ""
+    benchwifi.runner = run
+
+
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="Pi simulada para probar el CLI espbench")
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--uvicorn", action="store_true")
+    ap.add_argument("--wifi", action="store_true", help="con un dongle WiFi simulado, sin configurar (sin dongle ni sudo)")
     a = ap.parse_args(argv)
     if "ESP_BASE" not in os.environ:
         raise SystemExit("seteá ESP_BASE a un directorio temporal")
+    if a.wifi:
+        sim_wifi()
     bench = Bench("uvicorn" if a.uvicorn else "adapter", port=a.port,
                   partial_timeout=device_log.PARTIAL_TIMEOUT).start()
     bench.add_board("ttyUSB0", "AA:BB:CC:DD:EE:01", key="sim-board")

@@ -26,7 +26,7 @@ import threading
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from common import mac_to_sn_sfy
-from server import auth, locks, paths, runstate, taglog
+from server import auth, locks, paths, runstate, taglog, tsid
 from server.device import Device, DeviceManager, DeviceState
 from server.device_registry import DevicesFile
 from server.erase import erase_region_interactive
@@ -96,6 +96,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     global _device
+    auth.tailscale = tsid.from_env()      # D15: el flash TCP también reconoce a la persona por Tailscale
     args = parse_args(argv)
     os.environ["ESP_BASE"] = args.base   # todo lo que lea paths.py en este proceso
 

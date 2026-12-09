@@ -3,441 +3,50 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Bench Master</title>
-    <script src="shared/theme.js"></script>
+    <title>Placas · Bench Master</title>
+    <script src="/shared/theme.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
-    <link rel="stylesheet" href="shared/style.css">
-    <script src="shared/espbench.js"></script>
-    <style>
-        .shell { display: grid; grid-template-columns: 76px 1fr; min-height: 100vh; }
-        .rail { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 22px 0; position: sticky; top: 0; height: 100vh; }
-        .logo { width: 44px; height: 44px; border-radius: 14px; background: var(--ink); color: var(--page); display: grid; place-items: center; font-size: 22px; margin-bottom: 18px; }
-        .rail .sp { flex: 1; }
-        .rail .ri { width: 46px; height: 46px; border-radius: 14px; border: none; background: none; color: var(--ink3); font-size: 22px; display: grid; place-items: center; }
-        .rail .ri:hover { color: var(--ink); }
-        main { padding: 22px 28px 48px 8px; display: flex; flex-direction: column; gap: 20px; min-width: 0; }
-        .row1 { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
-        .row1 > * { min-width: 0; }   /* el SVG del gráfico (dibujado al ancho anterior) no ensancha la página en el celular */
-
-        .hero { background: var(--hero); color: var(--hero-ink); border-radius: var(--r-lg); padding: 26px 26px 0; display: flex; flex-direction: column; overflow: hidden; min-height: 420px; }
-        .hero .sub { color: var(--hero-dim); font-size: 13px; }
-        .hero .head { display: flex; align-items: flex-start; gap: 12px; }
-        .hero h2 { font-size: 22px; font-weight: 700; }
-        .branch { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; background: var(--hero2); color: var(--hero-dim); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
-        .branch .ti { color: var(--accent); }
-        .hchips { display: flex; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
-        .hchip { display: flex; align-items: center; gap: 10px; padding: 7px 14px 7px 7px; border-radius: 999px; background: var(--hero2); }
-        .hchip .ic { width: 32px; height: 32px; border-radius: 50%; background: var(--hero-ink); color: var(--hero); display: grid; place-items: center; font-size: 17px; }
-        .hchip.warn .ic { background: var(--warn); color: #3a2300; }
-        .hchip.bad .ic { background: var(--bad); color: #fff; }
-        .hchip b { display: block; font-size: 14px; font-weight: 700; line-height: 1.1; }
-        .hchip span { font-size: 11.5px; color: var(--hero-dim); }
-        .hero-stat { display: flex; align-items: baseline; gap: 14px; margin-top: 22px; flex-wrap: wrap; }
-        .hero-stat .big { font-size: 46px; font-weight: 800; letter-spacing: -.03em; line-height: 1; }
-        .hero-stat .big em { font-style: normal; color: var(--hero-dim); font-weight: 600; font-size: 20px; margin-left: 6px; }
-        .delta { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 700; background: rgba(229,72,77,.2); color: #FF8D95; }
-        .delta.ok { background: rgba(31,181,122,.18); color: #5BE0A8; }
-        .chart { position: relative; height: 150px; margin: 8px -26px 0; flex: 1; min-height: 120px; }
-        .chart svg { width: 100%; height: 100%; display: block; }
-        .chart .area { fill: url(#area-fill); }
-        .chart .area-stop-a { stop-color: #4FD1C5; stop-opacity: .35; }
-        .chart .area-stop-b { stop-color: #4FD1C5; stop-opacity: 0; }
-        .chart .line { fill: none; stroke: #4FD1C5; stroke-width: 2.5; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-        .chart .mark { fill: var(--bad); stroke: var(--hero); stroke-width: 3; vector-effect: non-scaling-stroke; }
-        .tip { position: absolute; padding: 6px 10px; border-radius: 10px; background: var(--hero2); font-size: 12px; color: var(--hero-dim); white-space: nowrap; transform: translate(-50%, -120%); pointer-events: none; }
-        .tip b { color: var(--hero-ink); display: block; font-size: 13px; }
-        .hero-axis { display: flex; justify-content: space-between; color: var(--hero-dim); font-size: 12px; padding: 4px 0 14px; }
-        .hero-acts { display: grid; grid-template-columns: 1fr 1fr; margin: 0 -26px; border-top: 1px solid rgba(255,255,255,.07); }
-        .hero-acts button, .hero-acts a { height: 60px; background: none; border: none; color: var(--hero-ink); display: flex; align-items: center; justify-content: center; gap: 10px; font-weight: 600; font-size: 15px; }
-        .hero-acts > * + * { border-left: 1px solid rgba(255,255,255,.07); }
-        .hero-acts button:hover, .hero-acts a:hover { background: rgba(255,255,255,.04); }
-        .hero.off .chart, .hero.off .hero-stat { opacity: .4; }
-
-        .list { display: flex; flex-direction: column; gap: 10px; }
-        .lrow { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: var(--r-md); background: var(--row); width: 100%; border: 2px solid transparent; text-align: left; }
-        button.lrow:hover { border-color: var(--line2); }
-        .lrow.sel { border-color: var(--ink); }
-        .lrow .av { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 19px; flex: none; background: var(--card); color: var(--ink); }
-        .lrow .av.bad { background: var(--bad-bg); color: var(--bad); }
-        .lrow .av.warn { background: var(--warn-bg); color: var(--warn); }
-        .lrow .av.flash { background: var(--flash-bg); color: var(--flash); }
-        .lrow .av.off { color: var(--ink3); }
-        .lrow .t { font-weight: 700; }
-        .lrow .s { color: var(--ink2); font-size: 12.5px; }
-        .lrow .tx { min-width: 0; overflow: hidden; }
-        .lrow .tx .s, .lrow .tx .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .lrow .end { margin-left: auto; text-align: right; flex: none; }
-        .lrow.dim { opacity: .62; }
-        .notify { display: flex; align-items: center; gap: 10px; margin-top: 14px; padding: 12px 14px; border-radius: var(--r-md); border: 1px dashed var(--line2); color: var(--ink2); font-size: 13px; }
-        .notify .switch { margin-left: auto; }
-        .card .more { margin-left: auto; }
-
-        @media (max-width: 1180px) { .row1 { grid-template-columns: 1fr 1fr; } .hero { grid-column: 1 / -1; } }
-        @media (max-width: 760px) { .shell { grid-template-columns: 1fr; } .rail { display: none; } main { padding: 16px; } .row1 { grid-template-columns: 1fr; } }
-    </style>
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/app.js"></script>
 </head>
 <body>
-<div class="shell">
-    <nav class="rail" aria-label="bench-master">
-        <div class="logo"><i class="ti ti-cpu" aria-hidden="true"></i></div>
-        <div class="sp"></div>
-        <button class="ri" data-theme-toggle aria-label="Cambiar tema"><i class="ti ti-moon"></i></button>
-    </nav>
-
-    <main>
-        <header class="topbar">
-            <h1>Bench Master</h1>
-            <span class="when" id="when"></span>
-            <label class="search"><i class="ti ti-search" aria-hidden="true"></i>
-                <input id="search" type="search" placeholder="Buscar placa, SN, nota, @usuario o chip:esp32-s3" autocomplete="off"><kbd>/</kbd></label>
-            <button class="pill" id="rescan"><i class="ti ti-refresh" aria-hidden="true"></i>Buscar benches</button>
-        </header>
-
-        <section class="row1">
-            <article class="hero" id="hero"></article>
-
-            <article class="card">
-                <div class="card-h"><div><h2>Benches</h2><div class="sub">Encontrados por Tailscale y tu lista</div></div></div>
-                <div class="list" id="benches"></div>
-            </article>
-
-            <article class="card">
-                <div class="card-h"><div><h2>Alertas</h2><div class="sub">Las últimas 24 horas</div></div></div>
-                <div class="list" id="alerts"></div>
-                <div class="notify"><i class="ti ti-bell-ringing" aria-hidden="true"></i><span>Avisarme con una notificación del sistema</span>
-                    <button class="switch" id="notify" role="switch" aria-checked="false" aria-label="Notificaciones"></button></div>
-            </article>
-        </section>
-
-        <div class="section-h">
-            <h2>Placas</h2>
-            <div class="tabs" id="tabs"></div>
-            <label class="group-sel" title="Agrupar las placas"><i class="ti ti-layout-rows" aria-hidden="true"></i>Agrupar
-                <select id="group" aria-label="Agrupar las placas"></select></label>
-            <div class="legend"><span><i style="background:var(--boot)"></i>Reinicio</span><span><i style="background:var(--bad)"></i>Panic</span><span><i style="background:var(--flash)"></i>Flash</span><span><i style="background:var(--warn)"></i>Reservada</span></div>
-        </div>
-        <section class="boards" id="boards"></section>
-        <div class="empty hidden" id="empty"><b>No encontré ningún bench</b>Revisá que Tailscale esté conectado. Los benches fuera de la tailnet van en <code>~/.config/espbench-benches.json</code>.</div>
-    </main>
-</div>
+<!-- Placas: la grilla de todas las placas de todos los benches (inicio de la app de bench-master) -->
+<main class="app-main" aria-label="bench-master">
+    <header class="page-h">
+        <h1>Placas</h1>
+        <span class="when dim" id="when"></span>
+        <a class="pill sm tv-link" href="/?tv=1" title="Modo TV: KPIs y mapa de calor en grande, para una pantalla en la pared" style="margin-left:auto"><i class="ti ti-device-tv" aria-hidden="true"></i>TV</a>
+    </header>
+    <a class="alert-strip hidden" id="alert-strip" href="/alertas"></a>
+    <div id="boards-view"></div>
+</main>
 
 <script>
     var esc = EB.escapeHtml;
-    var benches = [], devices = [], extra = {}, selected = null, filter = 'all', seenAlerts = null;
-    // extra[bench] = {health, activity, update, catalog}: lo que el master no pollea y se pide a cada bench por el proxy.
-    var catalog = null;   // unión de los catálogos de propiedades de los benches (EB.mergeCatalogs): colorea los chips
+    // Modo TV (?tv=1): KPIs + mapa de calor, letra grande, sin menú ni interacción; se actualiza solo (los polls).
+    var tv = new URLSearchParams(location.search).get('tv') === '1';
+    document.body.classList.toggle('tv', tv);
+    EBApp.start({tv: tv});
+    EBApp.boardsView(document.getElementById('boards-view'), {matrix: true, tv: tv});
 
-    function getJson(url, opts) {
-        return fetch(url, opts).then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
-    }
-    function benchUrl(name, path) { return 'bench/' + encodeURIComponent(name) + '/' + path; }
-
-    // ── hero: el bench seleccionado ──
-
-    function benchTotals(name) {
-        var act = ((extra[name] || {}).activity || {}).devices || {};
-        var series = null, panicsAt = {}, tot = {boot: 0, panic: 0};
-        Object.keys(act).forEach(function(tty) {
-            act[tty].buckets.forEach(function(b, i) {
-                series = series || act[tty].buckets.map(function() { return 0; });
-                series[i] += b.boot;
-                tot.boot += b.boot; tot.panic += b.panic;
-                if (b.panic || b.boot_loop) panicsAt[i] = (panicsAt[i] || '') + (act[tty].key + ' ');
-            });
-        });
-        return {series: series, panicsAt: panicsAt, tot: tot};
-    }
-
-    function renderHero() {
-        var b = benches.filter(function(x) { return x.name === selected; })[0];
-        var el = document.getElementById('hero');
-        if (!b) { el.innerHTML = '<div class="empty" style="color:var(--hero-dim)"><b style="color:var(--hero-ink)">Sin benches</b>Cuando aparezca uno, lo vas a ver acá.</div>'; return; }
-        var ex = extra[b.name] || {}, h = ex.health, u = ex.update;
-        var t = benchTotals(b.name);
-        el.className = 'hero' + (b.online ? '' : ' off');
-        el.innerHTML =
-            '<div class="head"><div><h2>' + esc(b.name) + '</h2><div class="sub">' +
-                esc([locLabel(b), h && h.model, 'versión ' + (b.version || '?'), b.online ? null : 'sin respuesta desde ' + (EB.relTime(b.last_seen) || 'antes')].filter(Boolean).join(', ')) +
-            '</div></div>' + (u && u.pin ? '<span class="branch"><i class="ti ti-pin" aria-hidden="true"></i>' + esc(u.pin) + '</span>' : '') + '</div>' +
-            '<div class="hchips">' + EB.benchChips(h).map(function(c) {
-                return '<div class="hchip ' + c.level + '"><div class="ic"><i class="ti ti-' + c.icon + '" aria-hidden="true"></i></div><div><b>' + esc(c.value) + '</b><span>' + esc(c.label) + '</span></div></div>';
-            }).join('') + '</div>' +
-            '<div class="hero-stat"><span class="big">' + t.tot.boot + '<em>' + (t.tot.boot === 1 ? 'reinicio' : 'reinicios') + ' en 24 h</em></span>' +
-                (t.tot.panic ? '<span class="delta"><i class="ti ti-bolt" aria-hidden="true"></i>' + t.tot.panic + (t.tot.panic === 1 ? ' panic' : ' panics') + '</span>'
-                             : '<span class="delta ok"><i class="ti ti-check" aria-hidden="true"></i>sin panics</span>') + '</div>' +
-            '<div class="chart" id="chart"></div>' +
-            '<div class="hero-axis"><span>hace 24 h</span><span>hace 18 h</span><span>hace 12 h</span><span>hace 6 h</span><span>ahora</span></div>' +
-            '<div class="hero-acts"><button id="hero-update"><i class="ti ti-download" aria-hidden="true"></i>Actualizar bench</button>' +
-                '<a href="' + benchUrl(b.name, '') + '"><i class="ti ti-external-link" aria-hidden="true"></i>Abrir dashboard</a></div>';
-        document.getElementById('hero-update').onclick = function() { askUpdate(b); };
-        drawChart(t);
-    }
-
-    function drawChart(t) {
-        var el = document.getElementById('chart');
-        if (!el || !t.series) return;
-        var w = el.clientWidth, h = el.clientHeight;
-        var marks = Object.keys(t.panicsAt).map(Number);
-        var c = EB.areaChartSvg(t.series, marks, w, h);
-        var tip = '';
-        var last = marks.length ? marks[marks.length - 1] : null;
-        if (last !== null) {
-            var p = c.points[last];
-            tip = '<div class="tip" style="left:' + p[0] + 'px;top:' + p[1] + 'px"><b>' + t.series[last] + (t.series[last] === 1 ? ' reinicio' : ' reinicios') + ' y panic</b>hace ' +
-                  (t.series.length - last) + ' h, ' + esc(t.panicsAt[last].trim()) + '</div>';
-        }
-        el.innerHTML = c.svg + tip;
-    }
-    window.addEventListener('resize', function() { if (selected) drawChart(benchTotals(selected)); });
-
-    // Ubicación del bench (/api/benches location: automática por IP o fijada a mano en el bench).
-    function locLabel(b) { var v = EB.locationView(b.location); return v ? v.label : null; }
-
-    // ── lista de benches ──
-
-    function renderBenches() {
-        document.getElementById('benches').innerHTML = benches.map(function(b) {
-            var n = b.device_count, u = (extra[b.name] || {}).update;
-            var sub = (locLabel(b) ? locLabel(b) + ' · ' : '') + n + (n === 1 ? ' placa' : ' placas') +
-                      (u ? (u.pin ? ', fijo en ' + u.pin : ', sigue releases') : '');
-            var st = b.online ? '<span class="status ok">En línea</span>' : '<span class="status">Sin respuesta</span>';
-            return '<button class="lrow' + (b.online ? '' : ' dim') + (b.name === selected ? ' sel' : '') + '" data-bench="' + esc(b.name) + '">' +
-                '<div class="av' + (b.online ? '' : ' off') + '"><i class="ti ti-' + (b.online ? 'server-2' : 'server-off') + '" aria-hidden="true"></i></div>' +
-                '<div class="tx"><div class="t">' + esc(b.name) + '</div><div class="s">' + esc(b.online ? sub : 'Visto ' + (EB.relTime(b.last_seen) || 'antes')) + '</div></div>' +
-                '<div class="end">' + st + '</div></button>';
-        }).join('') || '<div class="empty">Buscando benches…</div>';
-    }
-    document.getElementById('benches').addEventListener('click', function(e) {
-        var r = e.target.closest('[data-bench]');
-        if (r) { selected = r.dataset.bench; renderBenches(); renderHero(); }
-    });
-
-    // ── alertas y notificaciones ──
-
-    var ALERT = {panic: ['bad', 'bolt', 'Panic en '], boot_loop: ['bad', 'repeat', 'Boot loop en '], flash: ['flash', 'upload', 'Flash en '],
-                 silent: ['warn', 'volume-off', 'Sin log: '], down: ['bad', 'server-off', 'No responde: ']};
-
-    function collectAlerts() {
-        var out = [];
-        benches.forEach(function(b) {
-            if (!b.online) out.push({id: 'down:' + b.name, type: 'down', who: b.name, sub: 'bench', ts: b.last_seen});
-            var act = ((extra[b.name] || {}).activity || {}).devices || {};
-            Object.keys(act).forEach(function(tty) {
-                act[tty].recent.forEach(function(ev) {
-                    if (ev.type === 'boot_loop' && ev.detail.phase === 'end') return;
-                    var det = ev.type === 'panic' ? (ev.detail.reason || ev.detail.kind || '') : ev.type === 'flash' ? (ev.detail.user || '') : '';
-                    out.push({id: b.name + ':' + tty + ':' + ev.ts + ':' + ev.type, type: ev.type, who: act[tty].key, sub: [b.name, det].filter(Boolean).join(', '), ts: ev.ts});
-                });
-            });
-        });
-        devices.forEach(function(d) {
-            if (EB.silentFor(d) !== null) out.push({id: 'silent:' + d.bench + ':' + d.tty_name, type: 'silent', who: d.device_key || d.tty_name, sub: d.bench,
-                                                    ts: EB.isoLocal(d.last_log_epoch)});
-        });
-        return out.sort(function(a, b) { return (b.ts || '').localeCompare(a.ts || ''); });
-    }
-
-    function renderAlerts() {
-        var alerts = collectAlerts();
-        document.getElementById('alerts').innerHTML = alerts.slice(0, 4).map(function(a) {
-            var k = ALERT[a.type];
-            return '<div class="lrow"><div class="av ' + k[0] + '"><i class="ti ti-' + k[1] + '" aria-hidden="true"></i></div>' +
-                '<div class="tx"><div class="t">' + esc(k[2] + a.who) + '</div><div class="s">' + esc(a.sub) + '</div></div>' +
-                '<div class="end"><div class="s">' + esc((EB.relTime(a.ts) || '').replace('hace ', '')) + '</div></div></div>';
-        }).join('') || '<div class="empty" style="padding:24px 8px">Nada que revisar.</div>';
-        notifyNew(alerts);
-    }
-
-    var notifyOn = false;
-    try { notifyOn = localStorage.getItem('eb.notify') === '1' && window.Notification && Notification.permission === 'granted'; } catch (e) {}
-    function syncNotify() { document.getElementById('notify').setAttribute('aria-checked', notifyOn ? 'true' : 'false'); }
-    document.getElementById('notify').addEventListener('click', function() {
-        if (notifyOn) { notifyOn = false; try { localStorage.setItem('eb.notify', '0'); } catch (e) {} syncNotify(); return; }
-        if (!window.Notification) { alert('Este navegador no tiene notificaciones.'); return; }
-        Notification.requestPermission().then(function(p) {
-            notifyOn = p === 'granted';
-            try { localStorage.setItem('eb.notify', notifyOn ? '1' : '0'); } catch (e) {}
-            syncNotify();
-            if (!notifyOn) alert('El navegador bloqueó las notificaciones de esta página.');
-        });
-    });
-    syncNotify();
-
-    // Avisa solo lo nuevo desde que se abrió la página (no los de antes) y nunca un flash: es normal.
-    function notifyNew(alerts) {
-        var ids = {};
-        alerts.forEach(function(a) { ids[a.id] = a; });
-        if (seenAlerts === null) { seenAlerts = ids; return; }
-        Object.keys(ids).forEach(function(id) {
-            var a = ids[id];
-            if (seenAlerts[id] || a.type === 'flash') return;
-            if (notifyOn) new Notification(ALERT[a.type][2] + a.who, {body: a.sub, tag: id});
-        });
-        seenAlerts = ids;
-    }
-
-    // ── placas ──
-
-    var TABS = [
-        ['all', 'Todas', function() { return true; }],
-        ['problems', 'Con problemas', function(d) { var c = EB.boardStatus(d).cls; return c === 'bad' || c === 'warn' || c === 'off'; }],
-        ['reserved', 'Reservadas', function(d) { var l = EB.lockInfo(d); return !!(l && l.reservation); }],
-        // estado no-tocar / roto (EB.avoided): sana pero no se elige. La pestaña aparece si hay alguna.
-        ['avoid', 'No tocar / rotas', function(d) { return EB.boardStatus(d, undefined, catalog).cls === 'avoid'; }]
-    ];
-
-    // Agrupar (EB.groupBoards): ?group= gana a la recordada en localStorage.
-    var GROUP_KEY = 'eb.group.master';
-    var groupBy = (function() {
-        var stored = null;
-        try { stored = localStorage.getItem(GROUP_KEY); } catch (e) {}
-        return EB.pickGroup(new URLSearchParams(location.search).get('group'), stored, true);
-    })();
-    document.getElementById('group').innerHTML = EB.groupOptions(true).map(function(o) {
-        return '<option value="' + o[0] + '"' + (o[0] === groupBy ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
-    }).join('');
-    document.getElementById('group').addEventListener('change', function() {
-        groupBy = this.value;
-        try { localStorage.setItem(GROUP_KEY, groupBy); } catch (e) {}
-        var u = new URL(location.href);
-        if (groupBy) u.searchParams.set('group', groupBy); else u.searchParams.delete('group');
-        history.replaceState(null, '', u.pathname + u.search + u.hash);
-        renderBoards();
-    });
-
-    function renderBoards() {
-        var q = document.getElementById('search').value;
-        var tab = TABS.filter(function(t) { return t[0] === filter; })[0];
-        document.getElementById('tabs').innerHTML = TABS.map(function(t) {
-            var n = devices.filter(t[2]).length;
-            if (t[0] === 'avoid' && !n && filter !== 'avoid') return '';
-            return '<button class="tab' + (t[0] === filter ? ' on' : '') + '" data-tab="' + t[0] + '">' + t[1] + '<b>' + n + '</b></button>';
-        }).join('');
-        // Texto libre (también la nota y los valores de las propiedades) y "cat:valor" (click en un chip).
-        var shown = devices.filter(function(d) {
-            var l = EB.lockInfo(d);
-            var text = [d.device_key, d.bench, d.bench_location, d.tty_name, d.sn, d.mac, d.hw_model, d.fw_project, d.fw_version, d.lock_user,
-                        d.note, d.note_by, EB.propsSearchText(d.props)].filter(Boolean).join(' ').toLowerCase();
-            return tab[2](d) && EB.searchMatch(q, text, d.lock_user, l ? (l.reservation ? 'reserva' : 'flash') : '', d.props);
-        });
-        // Nota y propiedades en solo lectura: se editan en el dashboard de cada bench (su token y su catálogo).
-        // Agrupada: un encabezado por grupo; una placa con WiFi y LTE va en los dos. Por bench, la card no repite el bench.
-        document.getElementById('boards').innerHTML = EB.groupBoards(shown, groupBy, catalog).map(function(g) {
-            return (groupBy ? EB.groupHeaderHtml(g, groupBy) : '') + g.items.map(function(d) {
-                var act = (((extra[d.bench] || {}).activity || {}).devices || {})[d.tty_name];
-                var tty = encodeURIComponent(d.tty_name);
-                return EB.boardCardHtml(d, {buckets: act && act.buckets, totals: act && act.totals, acked: act && act.acked,
-                                            bench: d.bench, location: d.bench_location,
-                                            benchTag: groupBy !== 'bench', catalog: catalog,
-                                            href: benchUrl(d.bench, 'device.html?tty=' + tty), direct: d.bench_url + '/device.html?tty=' + tty});
-            }).join('');
-        }).join('');
-        document.getElementById('empty').classList.toggle('hidden', benches.length > 0);
-    }
-    document.getElementById('tabs').addEventListener('click', function(e) {
-        var t = e.target.closest('[data-tab]');
-        if (t) { filter = t.dataset.tab; renderBoards(); }
-    });
-    // La búsqueda va en ?q= (replaceState): "← Placas" del monitor (por el proxy) vuelve acá con el filtro puesto,
-    // y los chips del monitor llegan con ?q=cat:valor.
-    function syncQuery() {
-        var u = new URL(location.href), q = document.getElementById('search').value;
-        if (q) u.searchParams.set('q', q); else u.searchParams.delete('q');
-        history.replaceState(null, '', u.pathname + u.search + u.hash);
-    }
-    var q0 = new URLSearchParams(location.search).get('q');
-    if (q0) document.getElementById('search').value = q0;
-    document.getElementById('search').addEventListener('input', function() { syncQuery(); renderBoards(); });
-    document.addEventListener('keydown', function(e) {
-        var s = document.getElementById('search');
-        if (e.key === '/' && !/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) { e.preventDefault(); s.focus(); }
-        if (e.key === 'Escape' && document.activeElement === s) { s.value = ''; syncQuery(); renderBoards(); s.blur(); }
-    });
-    document.getElementById('boards').addEventListener('click', function(e) {
-        var chip = e.target.closest('.prop-chip');
-        if (chip) { document.getElementById('search').value = chip.dataset.filter; syncQuery(); renderBoards(); return; }
-        var card = e.target.closest('.board');
-        var act = e.target.closest('[data-act="copy"]');
-        if (!card || !act) return;
-        var d = devices.filter(function(x) { return x.tty_name === card.dataset.tty && x.bench === card.dataset.bench; })[0];
-        if (!d) return;
-        var text = JSON.stringify({name: d.device_key || d.mac || (d.bench + '/' + d.tty_name), host: 'auto', token: '', lock_user: '', lock_token: ''}, null, 2);
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function() {
-            act.innerHTML = '<i class="ti ti-check"></i>'; setTimeout(function() { act.innerHTML = '<i class="ti ti-copy"></i>'; }, 1500);
-        }, function() { prompt('Config para deploy.py:', text); });
-        else prompt('Config para deploy.py:', text);
-    });
-
-    // ── update de un bench (POST /api/update por el proxy) ──
-
-    function tokenKey(name) { return 'eb.apiToken:/bench/' + name + '/'; }   // la misma clave que auth.js del bench
-    function postUpdate(name, body, retried) {
-        var headers = {'Content-Type': 'application/json'}, token = '';
-        try { token = localStorage.getItem(tokenKey(name)) || ''; } catch (e) {}
-        if (token) headers.Authorization = 'Bearer ' + token;
-        return fetch(benchUrl(name, 'api/update'), {method: 'POST', headers: headers, body: JSON.stringify(body)}).then(function(r) {
-            if (r.status === 401 && !retried) {
-                var t = prompt('El bench ' + name + ' pide el token de la API:');
-                if (!t) return;
-                try { localStorage.setItem(tokenKey(name), t.trim()); } catch (e) {}
-                return postUpdate(name, body, true);
-            }
-            return r.json().then(function(d) {
-                if (r.ok) return loadExtra();
-                var msg = EB.errorText(d, r.status);
-                if (r.status === 409 && /ocupado/.test(msg) && confirm(msg + '\n\n¿Actualizar igual?')) return postUpdate(name, Object.assign({}, body, {force: true}), retried);
-                alert('Update de ' + name + ': ' + msg);
-            });
-        }).catch(function(e) { alert('Update de ' + name + ': ' + e); });
-    }
-    function askUpdate(b) {
-        var u = (extra[b.name] || {}).update || {};
-        var ref = prompt('Actualizar ' + b.name + ' (hoy ' + (b.version || '?') + (u.pin ? ', fijo en ' + u.pin : '') + ').\n\n' +
-                         'Rama, tag o commit para probar (queda fijo ahí).\nVacío = último release, y vuelve a seguir los releases.', u.pin || '');
-        if (ref === null) return;
-        postUpdate(b.name, ref.trim() ? {ref: ref.trim()} : {});
-    }
-
-    // ── datos ──
-
-    function renderAll() { renderHero(); renderBenches(); renderAlerts(); renderBoards(); }
-
-    function refresh() {
-        return Promise.all([getJson('api/benches'), getJson('api/devices')]).then(function(res) {
-            benches = res[0].benches; devices = res[1];
-            if (!benches.some(function(b) { return b.name === selected; })) {
-                var first = benches.filter(function(b) { return b.online; })[0] || benches[0];
-                selected = first ? first.name : null;
-            }
-            renderAll();
-        }).catch(function(e) { console.error(e); });
-    }
-
-    // Salud, actividad y update de cada bench online: menos seguido que /api/devices.
-    function loadExtra() {
-        return Promise.all(benches.filter(function(b) { return b.online; }).map(function(b) {
-            var e = extra[b.name] = extra[b.name] || {};
-            return Promise.all([
-                getJson(benchUrl(b.name, 'api/bench/health')).then(function(x) { e.health = x; }, function() {}),
-                getJson(benchUrl(b.name, 'api/activity?hours=24')).then(function(x) { e.activity = x; }, function() {}),
-                getJson(benchUrl(b.name, 'api/update')).then(function(x) { e.update = x; }, function() {}),
-                // Un bench viejo no tiene /api/properties: sin catálogo propio (no suma a la unión).
-                getJson(benchUrl(b.name, 'api/properties')).then(function(x) { e.catalog = x.categories || []; },
-                                                                function() { delete e.catalog; })
-            ]);
-        })).then(function() {
-            var cats = Object.keys(extra).sort().map(function(k) { return extra[k].catalog; }).filter(Boolean);
-            catalog = cats.length ? EB.mergeCatalogs(cats) : null;   // null: chips sin colorear, no "fuera del catálogo"
-            renderAll();
-        });
-    }
-
-    document.getElementById('rescan').addEventListener('click', function() {
-        var btn = this;
-        btn.disabled = true;
-        getJson('api/rescan', {method: 'POST'}).then(refresh).then(loadExtra).catch(function() {}).then(function() { btn.disabled = false; });
+    // Lo último que falló (sin flashes): un vistazo; la lista completa está en Alertas.
+    EBApp.on(function() {
+        if (tv) return;
+        var list = EBApp.alerts().filter(function(a) { return a.type !== 'flash'; });
+        var el = document.getElementById('alert-strip');
+        el.classList.toggle('hidden', !list.length);
+        if (!list.length) return;
+        var a = list[0], k = EB.ALERT_KINDS[a.type];
+        EBUi.patch(el, '<i class="ti ti-alert-triangle" aria-hidden="true"></i>' + list.length + (list.length === 1 ? ' alerta' : ' alertas') +
+            '<span class="last">' + esc(k[2] + a.who) + ' · ' + esc(EB.relTime(a.ts) || '') + '</span><span class="more">Ver todas</span>');
     });
 
     function tickClock() {
@@ -446,9 +55,6 @@
             d.toLocaleTimeString('es-AR', {hour: '2-digit', minute: '2-digit'});
     }
     tickClock(); setInterval(tickClock, 30000);
-    refresh().then(loadExtra);
-    setInterval(refresh, 5000);
-    setInterval(loadExtra, 30000);
 </script>
 </body>
 </html>

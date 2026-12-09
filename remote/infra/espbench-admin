@@ -1,0 +1,87 @@
+#!/bin/bash
+# espbench-admin — administración del bench con subcomandos (docs/specs/bench-v3.md §3.8).
+#
+# Un solo lugar con un solo estilo para lo que hoy está repartido entre devremote (flags como verbos),
+# espbench-update, espbench-master y server/cleanup.py. Los comandos de siempre siguen andando: esto los llama.
+#
+#   espbench-admin status                     = devremote --status
+#   espbench-admin restart [<dev>]            = devremote --reset [<dev>]   (reiniciar sesión: todas, o la de <dev>)
+#   espbench-admin unlock <dev>               = devremote --unlock <dev>
+#   espbench-admin cleanup [--days N] [--dry-run]
+#                                             liberar espacio: la misma limpieza que el dashboard (server/cleanup.py)
+#   espbench-admin update [<ref>|--release] [--force]
+#                                             = espbench-update (sin ref: al PIN o al último release)
+#   espbench-admin master enable|disable|status
+#                                             = espbench-master
+#   espbench-admin users add <usuario> [--role user|admin|archiver|scheduler] [--name "Nombre"]
+#   espbench-admin users list [--json] | reset|rm|disable|enable <usuario> | role <usuario> <rol>
+#   espbench-admin users mode optional|required
+#   espbench-admin users add <usuario> --tailscale <login> [--no-key] | tailscale <usuario> <login>...
+#   espbench-admin users import <users.json>  (bootstrap D15: el users.json del master, sin mirar la versión)
+#                                             usuarios del bench (meta/users.json; server/users.py). add y reset
+#                                             imprimen la clave una sola vez. Todo salvo list necesita root
+set -euo pipefail
+
+BASE="${ESP_BASE:-/opt/esp}"
+PYTHON="${ESPBENCH_PYTHON:-$BASE/venv/bin/python}"
+
+usage() {
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-1}"
+}
+
+[ $# -ge 1 ] || usage
+cmd="$1"; shift
+
+case "$cmd" in
+  status)
+    exec devremote --status "$@" ;;
+  restart)
+    exec devremote --reset "$@" ;;
+  unlock)
+    [ $# -ge 1 ] || { echo "espbench-admin unlock <dev>" >&2; exit 1; }
+    exec devremote --unlock "$@" ;;
+  cleanup)
+    days=14; dry=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --days) days="${2:?--days requiere valor}"; shift ;;
+        --dry-run) dry=(--dry-run) ;;
+        *) echo "espbench-admin cleanup: opción desconocida: $1" >&2; exit 1 ;;
+      esac
+      shift
+    done
+    cd "$BASE"
+    exec "$PYTHON" -m server.cleanup --days "$days" --base "$BASE" ${dry[@]+"${dry[@]}"} ;;
+  update)
+    args=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --release|--force) args+=("$1") ;;
+        -*) echo "espbench-admin update: opción desconocida: $1" >&2; exit 1 ;;
+        *) args+=(--ref "$1") ;;
+      esac
+      shift
+    done
+    exec espbench-update ${args[@]+"${args[@]}"} ;;
+  master)
+    [ $# -ge 1 ] || { echo "espbench-admin master enable|disable|status" >&2; exit 1; }
+    exec espbench-master "$@" ;;
+  users)
+    [ $# -ge 1 ] || { echo "espbench-admin users add|list|reset|rm|role|mode|disable|enable ..." >&2; exit 1; }
+    case "$1" in
+      list|-h|--help) ;;
+      add|reset|rm|role|mode|disable|enable|tailscale|import)
+        if [ "$(id -u)" -ne 0 ] && [ -z "${ESPBENCH_ADMIN_TEST:-}" ]; then
+          echo "espbench-admin users $1: hay que correrlo como root (sudo)" >&2; exit 1
+        fi ;;
+      *) echo "espbench-admin users: comando desconocido: $1" >&2; exit 1 ;;
+    esac
+    cd "$BASE"
+    ESP_BASE="$BASE" exec "$PYTHON" -m server.users "$@" ;;
+  -h|--help|help)
+    usage 0 ;;
+  *)
+    echo "espbench-admin: comando desconocido: $cmd" >&2
+    usage ;;
+esac

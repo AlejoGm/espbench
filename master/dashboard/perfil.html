@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Perfil · Bench Master</title>
+    <script src="/shared/theme.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+    <link rel="stylesheet" href="/shared/style.css">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/shared/espbench.js"></script>
+    <script src="/shared/auth.js"></script>
+    <script src="/shared/meta.js"></script>
+    <script src="/shared/ui.js"></script>
+    <script src="/shared/nav.js"></script>
+    <script src="/app.js"></script>
+</head>
+<body>
+<!-- Perfil (/perfil): avatar y nombre para mostrar (van a users.json y se reparten a los benches), la cuenta (usuario,
+     rol, Tailscale, cómo entraste, generar clave), mis placas y agentes, y las preferencias que siguen al usuario entre
+     equipos (en el master, GET/PATCH /api/me; localStorage como cache). master/profile.py -->
+<main class="app-main">
+    <header class="page-h"><h1>Perfil</h1><span class="dim" id="sub"></span></header>
+    <section class="card hidden" id="anon">
+        <div class="setting"><i class="ti ti-user-question" aria-hidden="true"></i>
+            <div class="tx"><b>Sin usuario</b><span id="anon-why">Entrá (por Tailscale o con tu clave) para ver y cambiar tu perfil.</span></div>
+            <button class="pill sm" id="login">Entrar con clave</button></div>
+    </section>
+    <div class="prof-grid hidden" id="profile">
+        <section class="card">
+            <div class="card-h"><div><h2>Avatar y nombre</h2><div class="sub">Se ve en todos lados: el master y el dashboard de cada bench</div></div></div>
+            <div id="editor"></div>
+        </section>
+        <section class="card">
+            <div class="card-h"><div><h2>Cuenta</h2><div class="sub">La administra un admin (Ajustes → Usuarios)</div></div></div>
+            <dl class="kv" id="account"></dl>
+            <div class="prof-key"><b><i class="ti ti-key" aria-hidden="true"></i> Clave para el CLI y los agentes</b><span id="key-why"></span>
+                <div class="acts"><button class="pill sm" id="gen-key"><i class="ti ti-key" aria-hidden="true"></i>Generar clave</button></div></div>
+        </section>
+        <section class="card">
+            <div class="card-h"><div><h2>Preferencias</h2><div class="sub">Te siguen entre equipos (se guardan en el master)</div></div></div>
+            <div class="setting"><i class="ti ti-moon" aria-hidden="true"></i><div class="tx"><b>Tema</b><span>Sin elegir, el del sistema</span></div>
+                <div class="seg" id="p-theme" role="group" aria-label="Tema"><button data-v="light">Claro</button><button data-v="dark">Oscuro</button><button data-v="">Sistema</button></div></div>
+            <div class="setting"><i class="ti ti-layout-grid" aria-hidden="true"></i><div class="tx"><b>Vista de Placas</b><span>La que abre por defecto</span></div>
+                <div class="seg" id="p-view" role="group" aria-label="Vista"><button data-v="cards">Cards</button><button data-v="table">Tabla</button><button data-v="heat">Calor</button></div></div>
+            <div class="setting"><i class="ti ti-clock" aria-hidden="true"></i><div class="tx"><b>Rango</b><span>De las barras y el mapa de calor</span></div>
+                <div class="seg" id="p-range" role="group" aria-label="Rango"><button data-v="24">24 h</button><button data-v="168">7 d</button></div></div>
+            <div class="setting"><i class="ti ti-layout-rows" aria-hidden="true"></i><div class="tx"><b>Agrupar</b><span>Las placas en Placas</span></div>
+                <label class="group-sel"><select id="p-group" aria-label="Agrupar"></select></label></div>
+            <div class="setting"><i class="ti ti-bell-ringing" aria-hidden="true"></i><div class="tx"><b>Avisos</b><span id="notify-how">De lo que aparece con una página del master abierta</span></div>
+                <button class="switch" id="p-notify" role="switch" aria-checked="false" aria-label="Avisos"></button></div>
+            <div class="notify-types" id="p-types"></div>
+        </section>
+        <section class="card">
+            <div class="card-h"><div><h2>Mis placas y mis agentes</h2><div class="sub">Lo tuyo y lo de tus agentes · <a href="/reservas">gestionar en Reservas</a></div></div></div>
+            <div class="list" id="mine"></div>
+        </section>
+    </div>
+</main>
+
+<script>
+    var esc = EB.escapeHtml;
+    EBApp.start();
+    var me = null;
+
+    function render() {
+        var user = window.EBAuth && EBAuth.user();
+        document.getElementById('anon').classList.toggle('hidden', !!(user && me));
+        document.getElementById('profile').classList.toggle('hidden', !(user && me));
+        if (!user || !me) return;
+        document.getElementById('sub').textContent = me.user + (me.name ? ' · ' + me.name : '');
+        var how = me.via === 'tailscale' ? 'por Tailscale' + (me.tailscale_now ? ' (' + me.tailscale_now.login + ')' : '') : 'con clave';
+        document.getElementById('account').innerHTML = [
+            ['Usuario', esc(me.user) + (me.agent ? ' <span class="dim">(como el agente ' + esc(me.agent) + ')</span>' : '')],
+            ['Rol', esc(me.role)],
+            ['Entraste', esc(how)],
+            ['Tailscale', me.tailscale.length ? me.tailscale.map(esc).join(', ') : '<span class="dim">ninguna cuenta</span>'],
+            ['users.json', 'v' + esc(me.version)]
+        ].map(function(r) { return '<dt>' + r[0] + '</dt><dd>' + r[1] + '</dd>'; }).join('');
+        document.getElementById('key-why').textContent = (me.has_key ? 'Tenés una: generar otra la reemplaza (la anterior deja de valer).'
+                                                                     : 'No tenés: en el navegador alcanza con Tailscale.') +
+            ' Sirve para `espbench` y los agentes fuera de Tailscale.';
+        renderPrefs();
+        renderMine();
+    }
+
+    function load() {
+        var user = window.EBAuth && EBAuth.user();
+        if (!user) { me = null; render(); return; }
+        fetch('/api/me').then(function(r) { return r.json().catch(function() { return null; }).then(function(d) { return [r.ok, r.status, d]; }); })
+            .then(function(res) {
+                me = res[0] ? res[2] : null;
+                if (!me) document.getElementById('anon-why').textContent = EB.errorText(res[2], res[1]);
+                render();
+                if (me) EBApp.profileEditor(document.getElementById('editor'), {user: me.user, name: me.name, avatar: me.avatar,
+                    save: function(body) { return EBApp.sendMe(body).then(function(d) { me = d; render(); return d; }); }});
+            });
+    }
+
+    // ── preferencias ──
+    document.getElementById('p-group').innerHTML = EB.groupOptions(true).map(function(o) {
+        return '<option value="' + o[0] + '">' + esc(o[1]) + '</option>';
+    }).join('');
+    function seg(id, val) {
+        document.querySelectorAll('#' + id + ' button').forEach(function(b) { b.classList.toggle('on', b.dataset.v === String(val)); });
+    }
+    function renderPrefs() {
+        var p = EBApp.prefs();
+        seg('p-theme', p.theme); seg('p-view', p.view); seg('p-range', p.range);
+        document.getElementById('p-group').value = p.group;
+        document.getElementById('p-notify').setAttribute('aria-checked', String(p.notify.on));
+        document.getElementById('notify-how').textContent = !p.notify.on ? 'Apagados' :
+            EBApp.notifyMode() === 'system' ? 'Notificaciones del sistema' : 'Dentro de la página (sin HTTPS el navegador no da las del sistema)';
+        EBUi.patch(document.getElementById('p-types'), EB.NOTIFY_PREFS.map(function(x) {
+            return '<label class="prop-opt' + (p.notify.on ? '' : ' dim') + '" data-key="' + x[0] + '"><input type="checkbox" data-n="' + x[0] + '"' +
+                   (p.notify[x[0]] ? ' checked' : '') + (p.notify.on ? '' : ' disabled') + '> ' + esc(x[1]) + '</label>';
+        }).join(''));
+    }
+    function onSeg(id, key, conv) {
+        document.getElementById(id).addEventListener('click', function(e) {
+            var b = e.target.closest('button[data-v]');
+            if (!b) return;
+            var v = conv ? conv(b.dataset.v) : b.dataset.v, patch = {};
+            patch[key] = v;
+            EBApp.savePrefs(patch);
+            if (key === 'theme') EBApp.applyTheme(v);
+            if (key === 'range') EBApp.setHours(v, true);
+            renderPrefs();
+        });
+    }
+    onSeg('p-theme', 'theme'); onSeg('p-view', 'view'); onSeg('p-range', 'range', Number);
+    document.getElementById('p-group').addEventListener('change', function() { EBApp.savePrefs({group: this.value}); });
+    document.getElementById('p-notify').addEventListener('click', function() {
+        EBApp.setNotify(!EBApp.prefs().notify.on).then(renderPrefs, renderPrefs);
+    });
+    document.getElementById('p-types').addEventListener('change', function(e) {
+        var c = e.target.closest('[data-n]');
+        if (!c) return;
+        var n = {};
+        n[c.dataset.n] = c.checked;
+        EBApp.savePrefs({notify: n});
+        renderPrefs();
+    });
+    EBApp.onPrefs(function() { if (me) renderPrefs(); });
+
+    // ── clave para el CLI (self-service) ──
+    document.getElementById('gen-key').addEventListener('click', function() {
+        if (!me) return;
+        EBUi.modal({title: 'Generar una clave', html: (me.has_key ? 'La clave que tenés deja de valer (el CLI y los agentes que la usen tienen que guardar la nueva). ' : '') +
+                   'La nueva se muestra <b>una sola vez</b>, con cómo guardarla.',
+            actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Generar', icon: 'key', primary: true}],
+            onAction: function(id, m) {
+                if (id !== 'go') return;
+                m.busy(true);
+                fetch('/api/me/reset-key', {method: 'POST'}).then(function(r) { return r.json().then(function(d) { return [r.ok, r.status, d]; }); })
+                    .then(function(res) {
+                        m.close();
+                        if (!res[0]) { EBUi.modal({title: 'Clave', html: esc(EB.errorText(res[2], res[1])), actions: [{id: 'cancel', label: 'Cerrar'}]}); return; }
+                        me.has_key = true;
+                        EBAuth.setLogin(res[2].user, res[2].key);      // si entraste con clave, seguís con la nueva
+                        render();
+                        EBApp.showKey(res[2].user, res[2].key);
+                    }, function() { m.busy(false); m.error('Error de conexión'); });
+                return false;
+            }});
+    });
+
+    // ── mis placas y mis agentes (lo de Reservas, solo lo mío) ──
+    function renderMine() {
+        var who = EBAuth.user(), owner = who.split('/')[0], st = EBApp.state;
+        var mine = function(holder) { return ['self', 'owner', 'agent'].indexOf(EB.principalRelation(who, holder)) >= 0; };
+        var boards = st.devices.map(function(d) { return {d: d, lock: EB.lockInfo(d)}; }).filter(function(x) { return x.lock && mine(x.lock.user); });
+        var sess = EBApp.sessions().filter(function(s) { return String(s.principal).split('/')[0] === owner; });
+        var html = boards.map(function(x) {
+            var d = x.d, l = x.lock;
+            return '<a class="lrow" data-key="b-' + esc(d.bench + '/' + d.tty_name) + '" href="' + esc(EBNav.monitorHref(d.bench, d.tty_name)) + '">' + EB.avatarHtml(l.user) +
+                '<div class="tx"><div class="t">' + esc(d.device_key || d.tty_name) + '</div><div class="s">' + esc([d.bench, d.tty_name, l.user].join(' · ')) + '</div></div>' +
+                '<div class="end"><span class="s" title="' + esc(l.title) + '">' + (l.hold ? 'en espera · ' : l.reservation ? 'reserva · ' : 'lock del flash · ') + esc(l.text) + '</span></div></a>';
+        }).concat(sess.map(function(s) {
+            var v = EB.sessionView(s);
+            return '<div class="lrow" data-key="s-' + esc(s.bench + '/' + s.id) + '">' + EB.avatarHtml(s.principal) +
+                '<div class="tx"><div class="t">' + esc(s.principal) + '</div><div class="s">' + esc(['sesión en ' + s.bench, s.purpose, s.host].filter(Boolean).join(' · ')) + '</div></div>' +
+                '<div class="end"><span class="status ' + (v.cls === 'ok' ? 'st-ok' : 'st-warn') + '" title="' + esc(v.title) + '"><span class="dot"></span>' + esc(v.text) + '</span></div></div>';
+        })).join('');
+        EBUi.patch(document.getElementById('mine'), html || '<div class="dim">No tenés placas tomadas ni agentes con sesión.</div>');
+    }
+    EBApp.on(function() { if (me) renderMine(); });
+
+    document.getElementById('login').addEventListener('click', function() { EBAuth.ask(); });
+    window.addEventListener('eb-auth', load);
+    load();
+</script>
+</body>
+</html>

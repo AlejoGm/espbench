@@ -186,7 +186,7 @@ def test_late_mac_migrates_provisional_log_keeping_offsets(monkeypatch, tmp_path
     log.write_serial(b"despues\n")
     log.close()
     data = _out_path(tmp_path).read_bytes()
-    _, offset = parse_cursor(cursor)
+    _, _, offset = parse_cursor(cursor)
     assert data[:offset].decode().endswith("antes de la mac\n")
     assert data[offset:].decode().splitlines()[0].endswith("--- MAC resuelta: AA:BB:CC:DD:EE:FF ---")
     assert "despues" in data.decode()
@@ -355,7 +355,7 @@ def test_line_sink_gets_cursor_at_start_of_line_in_bytes(monkeypatch, tmp_path):
     data = _out_path(tmp_path).read_bytes()
     assert [t for t, _, _ in seen] == ["año ñandú °C", "rst:0xc (SW_CPU_RESET)"]
     for text, cursor, ts in seen:
-        session, offset = parse_cursor(cursor)
+        session, _, offset = parse_cursor(cursor)
         assert session == log.session_id
         assert data[offset - 1:offset] == b"\n"                     # cae en fin de línea
         assert data[offset:].split(b"\n")[0].decode().endswith(text)
@@ -376,7 +376,7 @@ def test_line_sink_gets_whole_logical_line_across_continuation(monkeypatch, tmp_
     log.write_serial(b"_RESET),boot:0x13\r\n")
     assert seen[0][0] == "rst:0xc (SW_CPU_RESET),boot:0x13"
     data = _out_path(tmp_path).read_bytes()
-    _, offset = parse_cursor(seen[0][1])
+    _, _, offset = parse_cursor(seen[0][1])
     assert data[offset:].split(b"\n")[0].endswith(b"> rst:0xc (SW_CPU")
     log.close()
 
@@ -443,7 +443,7 @@ from server import events  # noqa: E402
 
 def _line_at(path, cursor):
     """El texto de la línea que empieza en el cursor (sin prefijo)."""
-    _, offset = parse_cursor(cursor)
+    _, _, offset = parse_cursor(cursor)
     data = path.read_bytes()
     assert offset == 0 or data[offset - 1:offset] == b"\n"
     return data[offset:].split(b"\n")[0].decode()[26:]
@@ -644,3 +644,138 @@ def test_event_returns_its_cursor(monkeypatch, tmp_path):
     assert log.event("flash", {}) == f"c:{log.session_id}:{size}"
     log.close()
     assert log.event("flash", {}) is None                    # cerrado: no hay línea
+
+
+# ---------------------------------------------------------------------------
+# Segmentos (spec bench-v3 §6.2, D12): por tamaño o por día, el cursor lleva el segmento
+# ---------------------------------------------------------------------------
+
+def _home(tmp_path):
+    return _out_path(tmp_path).parent
+
+
+def _seg_files(tmp_path, sid):
+    return sorted(_home(tmp_path).glob(f"output_{sid}_*.log"))
+
+
+def _line_of(path, offset):
+    return path.read_bytes()[offset:].split(b"\n")[0].decode()
+
+
+def test_segment_splits_by_size_without_losing_lines(monkeypatch, tmp_path):
+    log = make_log(monkeypatch, tmp_path, segment_bytes=400)
+    log.adopt(MAC)
+    sent = [f"linea {i:03d} " + "x" * 40 for i in range(30)]
+    for text in sent:
+        log.write_serial(text.encode() + b"\n")
+    log.close()
+
+    closed = [_home(tmp_path) / f"output_{log.session_id}_{n}.log" for n in range(log.segment)]
+    assert log.segment >= 3 and all(p.exists() for p in closed)
+    assert len(_seg_files(tmp_path, log.session_id)) == log.segment
+    files = closed + [_out_path(tmp_path)]
+    got = []
+    for n, path in enumerate(files):
+        bodies = _bodies(path)
+        assert events.read_log_id(path) == (log.session_id, n)      # cada archivo se entiende solo
+        if n:
+            assert bodies[0][1].endswith(f"sesión {log.session_id} tty=ttyUSB0 segmento {n}")
+        assert path.stat().st_size <= 400 + 80                     # parte antes de la línea que pasa el tope
+        got += [b for o, b in bodies[1:] if o == ">"]
+    assert got == sent
+    # un solo evento `session`: un segmento no es una sesión nueva
+    assert [e["type"] for e in events.read(paths.device_events_file(MAC))] == ["session"]
+
+
+def test_segment_splits_at_midnight_with_injected_clock(monkeypatch, tmp_path):
+    from server.device_log import _next_midnight
+    clock = Clock()
+    log = make_log(monkeypatch, tmp_path, clock=clock)
+    log.adopt(MAC)
+    log.write_serial(b"antes de medianoche\n")
+    assert log.end_cursor() == f"c:{log.session_id}:{_out_path(tmp_path).stat().st_size}"
+    clock.t = _next_midnight(T0) + 1
+    log.write_serial(b"despues de medianoche\n")
+    log.write_serial(b"y otra\n")
+    log.close()
+
+    seg0 = _home(tmp_path) / f"output_{log.session_id}_0.log"
+    assert [b for _, b in _bodies(seg0)][1:] == ["antes de medianoche"]
+    assert [b for _, b in _bodies(_out_path(tmp_path))][1:] == ["despues de medianoche", "y otra"]
+    assert log.segment == 1
+    assert log.end_cursor() == f"c:{log.session_id}:1:{_out_path(tmp_path).stat().st_size}"
+
+
+def test_cursors_after_split_carry_the_segment_and_point_to_their_line(monkeypatch, tmp_path):
+    """line_sink y los eventos caen en la línea del segmento nuevo, después del header (no en el fin del viejo)."""
+    from server.device_log import _next_midnight
+    clock = Clock()
+    log = make_log(monkeypatch, tmp_path, clock=clock)
+    seen = []
+    log.line_sink = lambda text, cursor, ts: seen.append((text, cursor))
+    log.adopt(MAC)
+    log.write_serial(b"uno\n")
+    clock.t = _next_midnight(T0) + 5
+    ev_cursor = log.event("state", {"from": "monitoring", "to": "flashing"})   # antes de cualquier línea del día
+    log.write_taglog("INFO", "device", "monitoring -> flashing")
+    log.write_serial(b"rst:0xc (SW_CPU_RESET)\n")
+    log.close()
+
+    sid = log.session_id
+    header0 = (_home(tmp_path) / f"output_{sid}_0.log").read_bytes().split(b"\n")[0]
+    assert seen[0][1] == f"c:{sid}:{len(header0) + 1}"
+    ev_sid, n, off = parse_cursor(ev_cursor)
+    assert (ev_sid, n) == (sid, 1)
+    assert _line_of(_out_path(tmp_path), off).endswith("monitoring -> flashing")
+    _, n, off = parse_cursor(seen[1][1])
+    assert n == 1 and _line_of(_out_path(tmp_path), off).endswith("> rst:0xc (SW_CPU_RESET)")
+
+
+def test_no_split_inside_a_logical_line(monkeypatch, tmp_path):
+    """Un prompt sin \\n (`>` + `↪`) no queda partido entre dos segmentos: se parte en la línea siguiente."""
+    from server.device_log import _next_midnight
+    clock, mono = Clock(), Clock(100.0)
+    log = make_log(monkeypatch, tmp_path, clock=clock, monotonic=mono)
+    log.adopt(MAC)
+    log.write_serial(b"esp> ")
+    mono.t += 0.2
+    log.tick()                                           # sale el `>`, la línea lógica sigue abierta
+    clock.t = _next_midnight(T0) + 1
+    log.write_taglog("INFO", "api", "send help")         # taglog en el medio: no parte
+    log.write_serial(b"help\n")                          # `↪` de la misma línea lógica
+    assert log.segment == 0
+    log.write_serial(b"respuesta\n")
+    log.close()
+    seg0 = [b for _, b in _bodies(_home(tmp_path) / f"output_{log.session_id}_0.log")]
+    assert seg0[1:] == ["esp> ", "INFO  | api            | send help", "help"]
+    assert [b for _, b in _bodies(_out_path(tmp_path))][1:] == ["respuesta"]
+
+
+def test_new_session_rotates_last_segment_to_session_name(monkeypatch, tmp_path):
+    """El último segmento de una sesión que termina rota a output_<sesión>.log (como siempre); el header dice cuál es."""
+    log = make_log(monkeypatch, tmp_path, segment_bytes=200)
+    log.adopt(MAC)
+    for i in range(10):
+        log.write_serial(f"linea {i} {'y' * 40}\n".encode())
+    log.close()
+    last = log.segment
+    log2 = make_log(monkeypatch, tmp_path, clock=Clock(T0 + 60))
+    log2.session_id = log.session_id[:-1] + "9"          # otro pid
+    log2.adopt(MAC)
+    log2.close()
+    ended = _home(tmp_path) / f"output_{log.session_id}.log"
+    assert events.read_log_id(ended) == (log.session_id, last)
+    assert len(_seg_files(tmp_path, log.session_id)) == last
+    assert events.read_log_id(_out_path(tmp_path)) == (log2.session_id, 0)
+
+
+def test_tiny_segment_limit_does_not_split_on_every_line(monkeypatch, tmp_path):
+    """Un tope menor que el header: un segmento tiene al menos una línea."""
+    log = make_log(monkeypatch, tmp_path, segment_bytes=10)
+    log.adopt(MAC)
+    for i in range(4):
+        log.write_serial(f"l{i}\n".encode())
+    log.close()
+    assert log.segment == 3
+    for n in range(3):
+        assert [b for _, b in _bodies(_home(tmp_path) / f"output_{log.session_id}_{n}.log")][1:] == [f"l{n}"]

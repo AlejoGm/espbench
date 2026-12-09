@@ -11,7 +11,10 @@ devices/unknown-<tty>/ hasta conocer la MAC):
 
 El cursor apunta al log de la placa: c:<session_id>:<offset>, offset en bytes
 siempre en fin de línea (= inicio de la línea del evento). Ver
-docs/specs/agents-cli.md §3.4 y §4.
+docs/specs/agents-cli.md §3.4 y §4. Una sesión larga se parte en segmentos
+(DeviceLog, spec bench-v3 §6.2): el cursor de un segmento n >= 1 es
+c:<session_id>:<n>:<offset>, con el offset dentro del segmento; el del segmento
+0 no lleva número (el formato de siempre: un cursor viejo es del segmento 0).
 
 Escriben dos procesos (el del device y, desde la fase 2, el del api): append
 con O_APPEND y un solo os.write() por línea (< 4 KB), atómico en Linux para
@@ -32,29 +35,43 @@ from typing import Optional
 from server import paths
 
 TYPES = ("session", "boot", "fw", "panic", "boot_loop", "state", "flash", "send", "command", "reserve",
-         "release", "note", "props", "ack")
+         "release", "note", "props", "ack", "test", "wifi", "cleanup")
 MAX_EVENT_BYTES = 4000      # una línea por write(): por debajo de PIPE_BUF/página
 _MAX_STR = 1000             # strings de detail más largos se recortan si la línea no entra
 
-_CURSOR_RE = re.compile(r"c:(\d{8}_\d{6}_\d+):(\d+)")
+_CURSOR_RE = re.compile(r"c:(\d{8}_\d{6}_\d+)(?::(\d+))?:(\d+)")
 _SESSION_RE = re.compile(r"sesi[oó]n (\d{8}_\d{6}_\d+)")
+_SEGMENT_RE = re.compile(r" segmento (\d+)")
 
 
 # ---------- cursores ----------
 
-def format_cursor(session_id: str, offset: int) -> str:
-    return f"c:{session_id}:{offset}"
+def format_cursor(session_id: str, offset: int, segment: int = 0) -> str:
+    """c:<sesión>:<offset> (segmento 0) o c:<sesión>:<segmento>:<offset>."""
+    return f"c:{session_id}:{segment}:{offset}" if segment else f"c:{session_id}:{offset}"
 
 
 def parse_cursor(cursor: Optional[str]):
-    """c:<sesión>:<offset> → (sesión, offset), o None si no es un cursor."""
+    """c:<sesión>[:<segmento>]:<offset> → (sesión, segmento, offset), o None si
+    no es un cursor. Sin segmento, el 0. Las tuplas ordenan como el log."""
     m = _CURSOR_RE.fullmatch(cursor or "")
-    return (m.group(1), int(m.group(2))) if m else None
+    return (m.group(1), int(m.group(2) or 0), int(m.group(3))) if m else None
 
 
 def _session_from_header(first: bytes) -> Optional[str]:
     m = _SESSION_RE.search(first.decode("utf-8", errors="replace"))
     return m.group(1) if m else None
+
+
+def _log_id_from_header(first: bytes):
+    """(sesión, segmento) del header de un archivo de log, o None. El header de un
+    segmento n >= 1 dice `sesión <id> tty=<tty> segmento <n>`."""
+    text = first.decode("utf-8", errors="replace")
+    m = _SESSION_RE.search(text)
+    if not m:
+        return None
+    seg = _SEGMENT_RE.search(text, m.end())
+    return m.group(1), int(seg.group(1)) if seg else 0
 
 
 def read_session_id(log_path) -> Optional[str]:
@@ -73,6 +90,20 @@ def read_session_id_from(f) -> Optional[str]:
     return _session_from_header(f.readline(1024))
 
 
+def read_log_id(log_path):
+    """(sesión, segmento) del header de un archivo de log, o None."""
+    try:
+        with open(log_path, "rb") as f:
+            return read_log_id_from(f)
+    except OSError:
+        return None
+
+
+def read_log_id_from(f):
+    f.seek(0)
+    return _log_id_from_header(f.readline(1024))
+
+
 def log_end_cursor(log_path) -> Optional[str]:
     """Cursor del fin de la última línea completa del log, o None si el log no
     tiene header de sesión. Lo usa el proceso que no escribe el log (api).
@@ -80,9 +111,10 @@ def log_end_cursor(log_path) -> Optional[str]:
     el offset siguen siendo del mismo archivo."""
     try:
         with open(log_path, "rb") as f:
-            session = _session_from_header(f.readline(1024))
-            if session is None:
+            ident = _log_id_from_header(f.readline(1024))
+            if ident is None:
                 return None
+            session, segment = ident
             pos = f.seek(0, os.SEEK_END)
             while pos > 0:
                 start = max(0, pos - 8192)
@@ -90,11 +122,11 @@ def log_end_cursor(log_path) -> Optional[str]:
                 chunk = f.read(pos - start)
                 i = chunk.rfind(b"\n")
                 if i >= 0:
-                    return format_cursor(session, start + i + 1)
+                    return format_cursor(session, start + i + 1, segment)
                 pos = start
     except OSError:
         return None
-    return format_cursor(session, 0)
+    return format_cursor(session, 0, segment)
 
 
 # ---------- eventos ----------

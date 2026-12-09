@@ -8,11 +8,15 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from typing import Optional
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from common import mac_to_sn_sfy, hw_model_from_project_name
-from server import board_meta, history, locks, paths, runstate
+from server import board_meta, history, locks, notes, paths, runstate, testrun
+
+# Vida de la nota (notes.py): atada a un lock o con vencimiento. Sin ninguna, para siempre.
+NOTE_LIFE_KEYS = ("note_lock", "note_expires")
 
 
 class DevicesFileCorrupt(ValueError):
@@ -107,11 +111,13 @@ class DevicesFile:
 
     def set_meta(self, mac: str, user: Optional[str], note: Optional[str] = None, props: Optional[dict] = None,
                  props_add: Optional[dict] = None, props_remove: Optional[dict] = None,
-                 ack: bool = False, now: Optional[dt.datetime] = None) -> dict:
+                 ack: bool = False, now: Optional[dt.datetime] = None, note_life: Optional[dict] = None) -> dict:
         """Nota, propiedades y/o ACK de una placa, en un solo leer-modificar-escribir con el
         flock. ack: da por vistos los problemas hasta ahora (ack_at, ack_by; ver acked()). Las propiedades se validan contra el catálogo **con el lock tomado**
         (board_meta.plan_props): un valor que otro borra en el medio no se cuela (la baja
-        también chequea "en uso" con este lock). note: None = no tocarla, "" = borrarla.
+        también chequea "en uso" con este lock). note: None = no tocarla, "" = borrarla. note_life: cuánto vive
+        una nota con texto (notes.life: note_lock / note_expires; None o {} = para siempre); se aplica aunque el
+        texto sea el mismo.
         Devuelve {"entry", "note_changed", "props_changes"}. KeyError si la MAC no está;
         board_meta.MetaError si un valor no es válido; DevicesFileCorrupt."""
         out = {}
@@ -126,9 +132,12 @@ class DevicesFile:
             out["note_changed"] = False
             if note is not None:
                 out["note_changed"] = note != (entry.get("note") or "")
+                for k in NOTE_LIFE_KEYS:
+                    entry.pop(k, None)
                 if note:
                     if out["note_changed"]:
                         entry.update(note=note, note_by=user, note_at=stamp)
+                    entry.update(note_life or {})
                 else:
                     for k in ("note", "note_by", "note_at"):
                         entry.pop(k, None)
@@ -141,6 +150,23 @@ class DevicesFile:
             if ack:
                 entry.update(ack_at=stamp, ack_by=user)
             out["entry"] = dict(entry)
+        self._update(_do, silent=False)
+        return out
+
+    def clear_notes(self, reason_of) -> list:
+        """Borra las notas para las que reason_of(entry) da un motivo (notes.ended); lo vuelve a preguntar con el
+        flock tomado. Sin candidatas no escribe. Devuelve [(MAC, nota, motivo)]."""
+        if not any(reason_of(e) for e in self.get_all().values() if isinstance(e, dict)):
+            return []
+        out = []
+
+        def _do(data):
+            for mac, entry in data.items():
+                reason = reason_of(entry) if isinstance(entry, dict) else None
+                if reason:
+                    out.append((mac, entry.get("note"), reason))
+                    for k in ("note", "note_by", "note_at") + NOTE_LIFE_KEYS:
+                        entry.pop(k, None)
         self._update(_do, silent=False)
         return out
 
@@ -236,10 +262,18 @@ class DeviceInfo:
     # vencido no aparece.
     lock_expires: Optional[str] = None
     lock_expires_epoch: Optional[int] = None
+    # Qué es el lock (F2/D7/D11): reservation | flash | hold; y la sesión de agente que lo tiene (si tiene). Con
+    # lock_kind "flash" lock_expires puede venir igual (D7: el del flash vence a las 4 h): no bloquea la consola.
+    lock_kind: Optional[str] = None
+    lock_session: Optional[str] = None
     # Nota y propiedades de la placa (devices.json, por MAC; board_meta). note_at: ISO con la zona de la Pi.
     note: Optional[str] = None
     note_by: Optional[str] = None
     note_at: Optional[str] = None
+    # Cuánto vive la nota (notes.py): note_expires (ISO con la zona de la Pi) y/o note_on_release (se borra al
+    # soltarse la reserva con la que se escribió). Sin ninguno, para siempre.
+    note_expires: Optional[str] = None
+    note_on_release: bool = False
     props: dict = dataclasses.field(default_factory=dict)
     # Última escritura del log de la sesión (epoch): el dashboard marca "sin log"
     # una placa que monitorea pero no imprime nada hace rato.
@@ -249,6 +283,9 @@ class DeviceInfo:
     ack_at: Optional[str] = None
     ack_by: Optional[str] = None
     acked: Optional[dict] = None
+    # Última corrida de `espbench test` (testrun.view: status running | done | aborted | interrupted, progreso y
+    # resultado). Sus reinicios y panics también van en `acked`: no son problemas de la placa.
+    test: Optional[dict] = None
 
 
 def _epoch(ts: Optional[str]) -> Optional[float]:
@@ -259,19 +296,24 @@ def _epoch(ts: Optional[str]) -> Optional[float]:
         return None
 
 
-def acked(health: Optional[dict], ack_at: Optional[str]) -> Optional[dict]:
-    """Qué problemas de `health` cubre el ACK: el último panic y el último reset anormal que
-    SerialWatch publica son de antes (o del mismo segundo) que ack_at. None sin ACK. Un boot
-    loop en curso no se cubre: está pasando ahora."""
+def acked(health: Optional[dict], ack_at: Optional[str], test_windows=(), now: Optional[float] = None) -> Optional[dict]:
+    """Qué problemas de `health` no cuentan: el último panic y el último reset anormal que SerialWatch publica son
+    de antes (o del mismo segundo) que ack_at, o pasaron durante una corrida de tests (test_windows, de
+    testrun.windows: un multietapa reinicia a propósito, un test puede esperar un panic). None sin ACK ni corridas.
+    Un boot loop en curso no lo cubre el ACK (está pasando ahora), sí una corrida en curso o recién terminada."""
     ack = _epoch(ack_at)
-    if ack is None:
+    wins = list(test_windows or [])
+    if ack is None and not wins:
         return None
     h = health or {}
 
     def covered(ev):
         t = _epoch((ev or {}).get("ts"))
-        return t is not None and t <= ack
-    return {"panic": covered(h.get("last_panic")), "reset": covered(h.get("last_reset"))}
+        return t is not None and ((ack is not None and t <= ack) or testrun.in_windows(t, wins))
+    out = {"panic": covered(h.get("last_panic")), "reset": covered(h.get("last_reset"))}
+    if wins:
+        out["boot_loop"] = testrun.loop_covered(wins, time.time() if now is None else now)
+    return out
 
 
 class DeviceRegistry:
@@ -329,6 +371,7 @@ class DeviceRegistry:
 
     def _build_device_info(self, tty_name: str) -> DeviceInfo:
         state = runstate.read(tty_name) or {}
+        now = time.time()
         # El puerto lo decide la capa de infra y llega por --control-port; el
         # proceso lo publica. Derivarlo del nombre es solo el fallback.
         port_tcp = state.get("tcp_port") or 5000 + self._parse_tty_number(tty_name)
@@ -352,6 +395,7 @@ class DeviceRegistry:
         latest = history.list_jobs(tty_name, mac, limit=1)
         last_flash_ok = latest[0]["ok"] if latest and latest[0]["ts"] == last_flash_ts else None
         lock = locks.read(tty_name)
+        note_on = entry.get("note") and not notes.ended(entry, now)    # la que venció y el reaper no barrió no va
         return DeviceInfo(
             tty=str(self._dev_dir / tty_name),
             tty_name=tty_name,
@@ -372,14 +416,19 @@ class DeviceRegistry:
             last_flash_ok=last_flash_ok,
             lock_expires=lock.expires_iso_tz() if lock else None,
             lock_expires_epoch=lock.expires if lock else None,
-            note=entry.get("note"),
-            note_by=entry.get("note_by"),
-            note_at=entry.get("note_at"),
+            lock_kind=lock.kind_name if lock else None,
+            lock_session=lock.session if lock else None,
+            note=entry.get("note") if note_on else None,
+            note_by=entry.get("note_by") if note_on else None,
+            note_at=entry.get("note_at") if note_on else None,
+            note_expires=entry.get("note_expires") if note_on else None,
+            note_on_release=bool(note_on and entry.get("note_lock")),
             props={k: v for k, v in (entry.get("props") or {}).items() if k in board_meta.CATEGORY_IDS},
             last_log_epoch=self._log_mtime(state),
             ack_at=entry.get("ack_at"),
             ack_by=entry.get("ack_by"),
-            acked=acked(state.get("health"), entry.get("ack_at")),
+            acked=acked(state.get("health"), entry.get("ack_at"), testrun.windows(mac, now) if mac else (), now),
+            test=testrun.view(mac, now) if mac else None,
         )
 
     @staticmethod

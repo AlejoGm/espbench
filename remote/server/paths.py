@@ -82,6 +82,46 @@ def properties_file() -> pathlib.Path:
     return meta_dir() / "properties.json"
 
 
+def users_file() -> pathlib.Path:
+    """Usuarios fijos con clave y rol (users.py, docs/specs/bench-v3.md §4.1). Sin el archivo, auth como siempre."""
+    return meta_dir() / "users.json"
+
+
+def wifi_conf() -> pathlib.Path:
+    """WiFi del banco (benchwifi, espbench-wifi setup): IFACE, SSID, CHANNEL. Sin la clave (vive en el keyfile de NM)."""
+    return esp_base() / "wifi.conf"
+
+
+def wifi_state_file() -> pathlib.Path:
+    """Estado del WiFi del banco que pidió alguien (prendido, hasta cuándo, quién): lo escribe el api."""
+    return meta_dir() / "wifi_state.json"
+
+
+def wifi_degrade_file() -> pathlib.Path:
+    """Reglas de degradación del WiFi del banco (benchwifi.degrade): por MAC, con parámetros y vencimiento."""
+    return meta_dir() / "wifi_degrade.json"
+
+
+def log_categories_file() -> pathlib.Path:
+    """Catálogo de categorías del log de este bench (logcat); sin el archivo, el default."""
+    return meta_dir() / "log_categories.json"
+
+
+def archive_index_file() -> pathlib.Path:
+    """Índice del archivo para bench-master (archive.py): seq y sha256 de cada archivo cerrado, calculados una vez."""
+    return meta_dir() / "archive_index.json"
+
+
+def archive_acked_file() -> pathlib.Path:
+    """Acks del master (archive.py): path → sha256 + cuándo. Lo lee cleanup.py (como root) para borrar."""
+    return meta_dir() / "archive_acked.json"
+
+
+def archive_lock_file() -> pathlib.Path:
+    """flock del índice y los acks entre pedidos del api."""
+    return meta_dir() / "archive.lck"
+
+
 def legacy_properties_file() -> pathlib.Path:
     """Donde estaba properties.json en 0.36–0.39 (sin permisos para el api): se lee si el nuevo no existe."""
     return esp_base() / "properties.json"
@@ -178,6 +218,12 @@ def device_jobs_dir(mac: str) -> pathlib.Path:
 
 def device_last_user(mac: str) -> pathlib.Path:
     return device_home(mac) / "last_user"
+
+
+def device_test_run(mac: str) -> pathlib.Path:
+    """La última corrida de `espbench test` de la placa y las ventanas de las recientes (testrun.py). La escribe el
+    api (sfypi): en meta/, no en devices/<MAC>/, que crea el proceso del device (root, 755)."""
+    return meta_dir() / "test_runs" / f"{_normalize_mac(mac)}.json"
 
 
 def device_unknown_home(tty_name: str) -> pathlib.Path:

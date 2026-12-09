@@ -3,9 +3,11 @@ Tests de los scripts de infra (bash) sin hardware: espbench-name (regla de
 nombres y puertos), esp32_tmux.sh y devremote. tmux, udevadm, pkill y sudo
 son fakes en el PATH; los scripts son los del repo.
 """
+import json
 import os
 import pathlib
 import subprocess
+import sys
 
 import pytest
 
@@ -340,6 +342,11 @@ def test_tmux_keeps_reservation_on_new_session(infra):
     ("alejo:t0k:4102444800:xyz", False),
     ("alejo:a%3A1", False),               # token con ':' escapado (flash): permanente
     ("alejo:a%3A1:4102444800:aabbccddeeff", True),
+    ("alejo/ota:~auth:4102444800:AABBCCDDEEFF:sess-0001", True),     # F2: con sesión
+    ("alejo:t0k:4102444800:AABBCCDDEEFF::flash", True),            # D7: el del flash vence, sobrevive el replug
+    ("alejo/ota:~auth:4102444800::sess-0001:flash", True),
+    ("alejo:~auth:4102444800:AABBCCDDEEFF::hold", True),           # D11: lock de espera
+    ("alejo:t0k:4102444800:AABBCCDDEEFF::otro", False),
 ])
 def test_tmux_lock_rule_matches_locks_parse(infra, content, kept):
     import sys
@@ -349,7 +356,7 @@ def test_tmux_lock_rule_matches_locks_parse(infra, content, kept):
     (infra.base / "locks" / "ttyUSB3").write_text(content)
     infra.run("esp32_tmux.sh", str(infra.devdir / "ttyUSB3"))
     assert (infra.base / "locks" / "ttyUSB3").exists() == kept
-    assert locks.parse(content).reservation == kept
+    assert (locks.parse(content).expires is not None) == kept
 
 
 # ---------- devremote ----------
@@ -605,3 +612,118 @@ def test_install_required_dependency_failure_still_aborts(tmp_path, fake_pip):
     fake_pip.write_text("#!/bin/bash\nexit 1\n")
     r, _ = _pip_deps(tmp_path, fake_pip)
     assert r.returncode != 0
+
+
+# ---------- install.sh: fan de la Pi 4 ----------
+
+def _fan(tmp_path, model, config="[all]\n", **env):
+    cfg = tmp_path / "config.txt"
+    cfg.write_text(config)
+    mdl = tmp_path / "model"
+    mdl.write_bytes(model.encode() + b"\0")        # /proc/device-tree/model termina en NUL
+    r = subprocess.run(["bash", str(INFRA / "fan.sh"), str(cfg), str(mdl)],
+                       env={**os.environ, **env}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return cfg.read_text()
+
+
+def test_fan_pi4_adds_gpio_fan_once(tmp_path):
+    cfg = _fan(tmp_path, "Raspberry Pi 4 Model B Rev 1.5", config="[cm4]\notg_mode=1\n")
+    assert cfg.endswith("[all]\ndtoverlay=gpio-fan,gpiopin=14,temp=70000\n")   # no queda bajo [cm4]
+    subprocess.run(["bash", str(INFRA / "fan.sh"), str(tmp_path / "config.txt"), str(tmp_path / "model")], check=True)
+    assert (tmp_path / "config.txt").read_text().count("gpio-fan") == 1          # idempotente
+
+
+def test_fan_env_overrides_gpio_and_temp(tmp_path):
+    cfg = _fan(tmp_path, "Raspberry Pi 4 Model B Rev 1.4", ESPBENCH_FAN_GPIO="18", ESPBENCH_FAN_TEMP="65")
+    assert "dtoverlay=gpio-fan,gpiopin=18,temp=65000" in cfg
+
+
+def test_fan_keeps_existing_config(tmp_path):
+    manual = "[all]\ndtoverlay=gpio-fan,gpiopin=23,temp=60000\n"
+    assert _fan(tmp_path, "Raspberry Pi 4 Model B Rev 1.5", config=manual) == manual
+
+
+@pytest.mark.parametrize("model", ["Raspberry Pi 5 Model B Rev 1.0", "Raspberry Pi 3 Model B Plus Rev 1.3", ""])
+def test_fan_other_models_untouched(tmp_path, model):
+    assert _fan(tmp_path, model) == "[all]\n"
+
+
+def test_install_runs_fan_script():
+    install = (INFRA.parent / "install.sh").read_text()
+    assert 'infra/fan.sh" "$BOOT_CONFIG" /proc/device-tree/model' in install
+
+
+# ---------- espbench-admin (docs/specs/bench-v3.md §3.8): subcomandos que llaman a los de siempre ----------
+
+def _admin(tmp_path, *args, **env_extra):
+    """espbench-admin con devremote / espbench-update / espbench-master / python falsos que anotan cómo los llamaron."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    calls = tmp_path / "calls"
+    for name in ("devremote", "espbench-update", "espbench-master", "python"):
+        f = bindir / name
+        f.write_text(f'#!/bin/bash\necho "{name} $*" >> "{calls}"\n')
+        f.chmod(0o755)
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "ESP_BASE": str(tmp_path), "ESPBENCH_PYTHON": str(bindir / "python"),
+           **env_extra}
+    p = subprocess.run(["bash", str(INFRA / "espbench-admin"), *args], env=env, capture_output=True, text=True, timeout=10)
+    return p.returncode, (calls.read_text().strip() if calls.exists() else ""), p.stderr
+
+
+@pytest.mark.parametrize("args,called", [
+    (["status"], "devremote --status"),
+    (["restart"], "devremote --reset"),
+    (["restart", "slot3"], "devremote --reset slot3"),
+    (["unlock", "2"], "devremote --unlock 2"),
+    (["update"], "espbench-update"),
+    (["update", "feat/x"], "espbench-update --ref feat/x"),
+    (["update", "--release", "--force"], "espbench-update --release --force"),
+    (["master", "status"], "espbench-master status"),
+])
+def test_espbench_admin_calls_the_usual_tools(tmp_path, args, called):
+    code, calls, err = _admin(tmp_path, *args)
+    assert (code, calls) == (0, called), err
+
+
+def test_espbench_admin_cleanup_runs_the_dashboard_cleanup(tmp_path):
+    code, calls, err = _admin(tmp_path, "cleanup", "--days", "3", "--dry-run")
+    assert code == 0, err
+    assert calls == f"python -m server.cleanup --days 3 --base {tmp_path} --dry-run"
+    assert _admin(tmp_path, "cleanup")[0] == 0
+
+
+@pytest.mark.parametrize("args", [[], ["nada"], ["unlock"], ["master"], ["update", "--bla"], ["cleanup", "--x"],
+                                  ["users"], ["users", "borrar", "x"]])
+def test_espbench_admin_rejects_bad_usage(tmp_path, args):
+    code, calls, err = _admin(tmp_path, *args)
+    assert code == 1 and calls == ""
+
+
+def test_espbench_admin_users_calls_the_python_cli(tmp_path):
+    """`users` va a `python -m server.users` (desde ESP_BASE); todo salvo list pide root."""
+    code, calls, err = _admin(tmp_path, "users", "list")
+    assert (code, calls) == (0, "python -m server.users list"), err
+    if os.geteuid() != 0:
+        (tmp_path / "noroot").mkdir()
+        code, calls, err = _admin(tmp_path / "noroot", "users", "add", "facu")
+        assert code == 1 and calls == "" and "root" in err
+    (tmp_path / "test").mkdir()
+    code, calls, err = _admin(tmp_path / "test", "users", "add", "facu", "--role", "admin", ESPBENCH_ADMIN_TEST="1")
+    assert (code, calls) == (0, "python -m server.users add facu --role admin"), err
+
+
+def test_espbench_admin_users_for_real(tmp_path):
+    """Con el python y el server de verdad: alta, la clave una vez, list sin la clave."""
+    env = {"PATH": "/usr/bin:/bin", "ESP_BASE": str(tmp_path), "ESPBENCH_PYTHON": sys.executable,
+           "ESPBENCH_ADMIN_TEST": "1", "PYTHONPATH": f"{INFRA.parent.parent}:{INFRA.parent}"}
+    def admin(*args):
+        return subprocess.run(["bash", str(INFRA / "espbench-admin"), "users", *args], env=env, capture_output=True,
+                              text=True, timeout=20)
+    r = admin("add", "facu", "--role", "admin")
+    assert r.returncode == 0, r.stderr
+    key = [l.strip() for l in r.stdout.splitlines() if l.startswith("    ")][0]
+    doc = json.loads((tmp_path / "meta" / "users.json").read_text())
+    assert doc["users"]["facu"]["role"] == "admin" and key not in json.dumps(doc)
+    r = admin("list")
+    assert "facu" in r.stdout and key not in r.stdout

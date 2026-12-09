@@ -131,6 +131,16 @@ def final(msgs):
     return msgs[-1]
 
 
+def _flash_lock(esp_base, session=None, ttl=4 * 3600):
+    """El lock del flash (D7): tipo flash, de la placa, con vencimiento (4 h sin sesión). Devuelve (user, token)."""
+    import time
+    from server import locks
+    lock = locks.parse((esp_base / "locks" / "ttyUSB0").read_text())
+    assert lock.kind == "flash" and lock.mac == "AABBCCDDEEFF" and lock.session == session
+    assert abs(lock.expires - (time.time() + ttl)) < 30 and not lock.reservation
+    return lock.user, lock.token
+
+
 # ---------- autenticación / acción / lock ----------
 
 def test_unauthorized():
@@ -203,7 +213,7 @@ def test_expired_reservation_of_other_user_does_not_block(esp_base):
     (esp_base / "locks" / "ttyUSB0").write_text("otro:xyz:1000:AABBCCDDEEFF")
     payload = make_artifact()
     assert final(request(flash_header(payload), payload))["ok"]
-    assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo:t0k"
+    assert _flash_lock(esp_base) == ("alejo", "t0k")
 
 
 def test_valid_reservation_of_other_user_blocks(esp_base):
@@ -218,7 +228,7 @@ def test_lock_token_with_colon_is_accepted_again(esp_base):
     archivo del lock va escapado). Antes: lock_credentials_required."""
     payload = make_artifact()
     assert final(request(flash_header(payload, lock_token="a:1"), payload))["ok"]
-    assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo:a%3A1"
+    assert _flash_lock(esp_base) == ("alejo", "a:1")
     assert final(request(flash_header(payload, lock_token="a:1"), payload))["ok"]      # el mismo par pasa
     assert request(flash_header(b"x", lock_token="a:2"))[0]["error"] == "token_mismatch"
     assert request(flash_header(b"x", lock_token="a\n1"))[0]["error"] == "lock_credentials_required"
@@ -249,7 +259,48 @@ def test_happy_path(esp_base):
     assert (jobdir / "job.log").exists() and done["log_file"] == str(jobdir / "job.log")
     assert (home / "current.elf").read_bytes() == b"ELF"
     assert (home / "last_user").read_text() == "alejo"
-    assert (esp_base / "locks" / "ttyUSB0").read_text() == "alejo:t0k"
+    assert _flash_lock(esp_base) == ("alejo", "t0k")
+
+
+def _artifact_with_dirs() -> bytes:
+    """Como un build real: bins en subdirectorios, el .elf y algo más (sdkconfig)."""
+    files = {"0x1000": "bootloader/bootloader.bin", "0x8000": "partition_table/partition-table.bin",
+             "0x10000": "app.bin"}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("flasher_args.json", json.dumps({"flash_files": files}))
+        for name in files.values():
+            z.writestr(name, b"\x00" * 16)
+        z.writestr("firmware.elf", b"ELF")
+        z.writestr("config/sdkconfig.json", b"{}")
+    return buf.getvalue()
+
+
+def _job_contents(esp_base, mac_dir="AABBCCDDEEFF"):
+    jobdir = esp_base / "devices" / mac_dir / "jobs" / "job_20261005_120000_board1"
+    return sorted(p.relative_to(jobdir).as_posix() for p in jobdir.rglob("*"))
+
+
+def test_binaries_are_deleted_after_a_successful_flash(esp_base):
+    """D8 (spec bench-v3 §6.3): del job quedan job.log, result.json y firmware.elf; current.elf aparte."""
+    payload = _artifact_with_dirs()
+    done = final(request(flash_header(payload), payload))
+    assert done["ok"]
+    assert _job_contents(esp_base) == ["firmware.elf", "job.log", "result.json"]
+    assert (esp_base / "devices" / "AABBCCDDEEFF" / "current.elf").read_bytes() == b"ELF"
+
+
+def test_binaries_are_deleted_after_a_failed_flash(esp_base):
+    payload = _artifact_with_dirs()
+    done = final(request(flash_header(payload, encrypt=False), payload, FakeTools(rcs=[1])))
+    assert not done["ok"]
+    assert _job_contents(esp_base) == ["firmware.elf", "job.log", "result.json"]
+
+
+def test_artifact_zip_is_deleted_when_the_artifact_is_rejected(esp_base):
+    payload = make_artifact()
+    request(flash_header(payload, artifact_sha256="00" * 32), payload)
+    assert _job_contents(esp_base) == ["result.json"]
 
 
 def test_unknown_device_uses_tty_paths(esp_base):
@@ -423,7 +474,7 @@ def test_flash_event_on_success(esp_base):
     request(flash_header(payload), payload, device=device)
     (ev,) = _flash_events(esp_base)
     assert ev["detail"] == {"job_id": "job_20261005_120000_board1", "ok": True, "status": "exitoso",
-                            "error": None, "user": "alejo"}
+                            "error": None, "user": "alejo", "auth": "pair"}
     assert ev["by"] == "device" and ev["cursor"].startswith(f"c:{device.device_log.session_id}:")
 
 
@@ -496,7 +547,7 @@ def test_done_carries_flash_event_cursor_before_monitor_lines(esp_base):
     (flash,) = _flash_events(esp_base)
     assert done["cursor"] == flash["cursor"]
     boot = [e for e in events.read(esp_base / "devices" / "AABBCCDDEEFF" / "events.jsonl") if e["type"] == "boot"]
-    assert events.parse_cursor(boot[-1]["cursor"])[1] >= events.parse_cursor(flash["cursor"])[1]
+    assert events.parse_cursor(boot[-1]["cursor"])[1:] >= events.parse_cursor(flash["cursor"])[1:]
     assert _result(esp_base)["cursor"] == flash["cursor"]
 
 
@@ -506,3 +557,160 @@ def test_failed_flash_also_answers_after_resume_with_cursor():
     done = final(request(flash_header(payload), payload, FakeTools(mac="11:22:33:44:55:66"), mon, device=device))
     assert done["error"] == "device_changed" and done["cursor"].startswith("c:")
     assert mon.calls == ["stop", "start"] and device.state == DeviceState.MONITORING
+
+
+# ---------- usuarios (users.json, spec bench-v3 §4.2): user/key/agent en el header ----------
+
+def _users(esp_base, mode="optional", **roles):
+    import common
+    doc = common.empty_users_doc(mode)
+    keys = {}
+    for name, role in (roles or {"alejo": "user"}).items():
+        doc, keys[name] = common.users_change(doc, "add", name, role)
+    (esp_base / "meta").mkdir(exist_ok=True)
+    (esp_base / "meta" / "users.json").write_text(json.dumps(doc))
+    return keys
+
+
+def _user_header(payload, user, key, agent=None, session=None, **extra):
+    h = flash_header(payload, user=user, key=key, **extra)
+    del h["lock_user"], h["lock_token"]
+    if agent:
+        h["agent"] = agent
+    if session:
+        h["session"] = session
+    return h
+
+
+def test_flash_with_user_takes_lock_as_principal(esp_base):
+    """user/key reemplazan al token y al par: el lock queda a nombre de alejo/ota con ~auth y el evento lleva el
+    principal y auth=user. El api_token no hace falta."""
+    keys = _users(esp_base)
+    (esp_base / "api_token").write_text("s3cret")
+    payload = make_artifact()
+    done = final(request(_user_header(payload, "alejo", keys["alejo"], agent="ota"), payload))
+    assert done["ok"], done
+    assert _flash_lock(esp_base) == ("alejo/ota", "~auth")
+    (ev,) = _flash_events(esp_base)
+    assert ev["detail"]["user"] == "alejo/ota" and ev["detail"]["auth"] == "user"
+
+
+def test_flash_with_wrong_key_or_role_is_rejected(esp_base):
+    keys = _users(esp_base, alejo="user", benchmaster="archiver")
+    assert request(_user_header(b"x", "alejo", "mal"))[0]["error"] == "unauthorized"
+    assert request(_user_header(b"x", "nadie", "mal"))[0]["error"] == "unauthorized"
+    assert request(_user_header(b"x", "benchmaster", keys["benchmaster"]))[0]["error"] == "forbidden"
+    assert request(_user_header(b"x", "alejo", keys["alejo"], agent="Mal Nombre"))[0]["error"] == "bad_request"
+    assert not (esp_base / "locks" / "ttyUSB0").exists()
+
+
+def test_flash_owner_rules(esp_base):
+    """El usuario flashea la placa que tiene su agente (y el lock sigue siendo del agente); un hermano no; otro
+    usuario no."""
+    keys = _users(esp_base, alejo="user", facu="user")
+    (esp_base / "locks").mkdir()
+    lock = esp_base / "locks" / "ttyUSB0"
+    lock.write_text("alejo/a:~auth")
+    payload = make_artifact()
+    assert final(request(_user_header(payload, "alejo", keys["alejo"]), payload))["ok"]
+    assert _flash_lock(esp_base) == ("alejo/a", "~auth")
+    msgs = request(_user_header(payload, "alejo", keys["alejo"], agent="b"), payload)
+    assert msgs[0]["error"] == "device_locked" and "agente" in msgs[0]["message"]
+    msgs = request(_user_header(payload, "facu", keys["facu"]), payload)
+    assert msgs[0]["error"] == "device_locked"
+
+
+def test_flash_with_pair_still_works_in_optional_and_not_in_required(esp_base):
+    _users(esp_base, "optional")
+    payload = make_artifact()
+    assert final(request(flash_header(payload), payload))["ok"]
+    (esp_base / "locks" / "ttyUSB0").unlink()
+    _users(esp_base, "required")
+    msgs = request(flash_header(payload), payload)
+    assert msgs[0]["error"] == "unauthorized" and "usuario" in msgs[0]["message"]
+    (esp_base / "api_token").write_text("s3cret")          # admin heredado: el token + el par
+    assert final(request(flash_header(payload, token="s3cret"), payload))["ok"]
+
+
+def test_flash_pair_can_not_fake_an_auth_lock(esp_base):
+    msgs = request(flash_header(b"x", lock_user="alejo", lock_token="~auth"))
+    assert msgs[0]["error"] == "lock_credentials_required"
+
+
+def test_unlock_by_owner_of_the_agent(esp_base):
+    keys = _users(esp_base, alejo="user")
+    (esp_base / "locks").mkdir()
+    (esp_base / "locks" / "ttyUSB0").write_text("alejo/ota:~auth")
+    assert request({"action": "unlock", "user": "alejo", "key": keys["alejo"]})[0]["ok"]
+    assert not (esp_base / "locks" / "ttyUSB0").exists()
+
+
+# ---------- F2 (spec bench-v3 §5.2, D7): sesión de agente y lock del flash con vencimiento ----------
+
+def test_flash_with_session_dies_with_the_session(esp_base):
+    import time
+    from server import locks, sessions
+    keys = _users(esp_base)
+    payload = make_artifact()
+    done = final(request(_user_header(payload, "alejo", keys["alejo"], agent="ota", session="sess-0001"), payload))
+    assert done["ok"], done
+    assert _flash_lock(esp_base, session="sess-0001", ttl=24 * 3600) == ("alejo/ota", "~auth")
+    assert sessions.get("sess-0001")["principal"] == "alejo/ota"
+    later = time.time() + sessions.LEASE_S + sessions.GRACE_S + 1
+    assert locks.read("ttyUSB0", later) is None                 # sesión muerta = sin lock
+    assert sessions.reap(later)[0]["released"] == ["ttyUSB0"]
+    assert not (esp_base / "locks" / "ttyUSB0").exists()
+
+
+def test_flash_session_of_another_principal_is_rejected(esp_base):
+    from server import sessions
+    keys = _users(esp_base, alejo="user", facu="user")
+    sessions.touch("sess-0001", "facu")
+    msgs = request(_user_header(b"x", "alejo", keys["alejo"], session="sess-0001"))
+    assert msgs[0]["error"] == "session_mismatch"
+
+
+def test_flash_lock_is_renewed_by_flashing_again_and_does_not_block_the_console(esp_base):
+    """D7: 4 h desde el último flash; tipo flash: la consola de otros sigue andando (no es una reserva)."""
+    import time
+    from server import locks
+    (esp_base / "locks").mkdir()
+    old = int(time.time()) + 60
+    (esp_base / "locks" / "ttyUSB0").write_text(f"alejo:t0k:{old}:AABBCCDDEEFF::flash")
+    payload = make_artifact()
+    assert final(request(flash_header(payload), payload))["ok"]
+    lock = locks.read("ttyUSB0")
+    assert lock.expires > old + 3600 and lock.kind == "flash" and not lock.reservation
+
+
+def test_flash_claims_a_hold_of_the_waiting_principal(esp_base):
+    import time
+    keys = _users(esp_base, alejo="user", facu="user")
+    (esp_base / "locks").mkdir()
+    (esp_base / "locks" / "ttyUSB0").write_text(f"alejo:~auth:{int(time.time()) + 300}:AABBCCDDEEFF::hold")
+    payload = make_artifact()
+    msgs = request(_user_header(payload, "facu", keys["facu"]), payload)
+    assert msgs[0]["error"] == "device_locked" and "espera" in msgs[0]["message"]
+    assert final(request(_user_header(payload, "alejo", keys["alejo"]), payload))["ok"]
+    assert _flash_lock(esp_base) == ("alejo", "~auth")
+
+
+# ---------- D15: el flash por la persona de Tailscale (sin user/key) ----------
+
+def test_flash_as_the_tailscale_person(esp_base, monkeypatch):
+    import common
+    from server import auth, tsid
+    doc, _ = common.users_change(common.empty_users_doc(), "add", "alejo", tailscale=["alejo@sensify.com"],
+                                 with_key=False)
+    (esp_base / "meta").mkdir(exist_ok=True)
+    (esp_base / "meta" / "users.json").write_text(json.dumps(doc))
+    whois = {"100.101.1.2": {"Node": {"Tags": []}, "UserProfile": {"LoginName": "alejo@sensify.com"}},
+             "100.101.9.9": {"Node": {"Tags": ["tag:bench"]}, "UserProfile": {"LoginName": "tagged-devices"}}}
+    monkeypatch.setattr(auth, "tailscale", tsid.TailscaleIdentity(whois=whois.get, self_ips=lambda: set()))
+    h = flash_header(b"", agent="ci")
+    del h["lock_user"], h["lock_token"]
+    who = protocol.flash_auth(h, CFG, "100.101.1.2")
+    assert (who.user, who.token, who.how) == ("alejo/ci", "~auth", "tailscale")
+    tagged = protocol.flash_auth(h, CFG, "100.101.9.9")       # un nodo con tag y sin par: el camino de siempre
+    assert (tagged.how, tagged.user) == ("pair", "")           # (después, LockStore: lock_credentials_required)
+    assert protocol.flash_auth(flash_header(b""), CFG, "100.101.9.9").how == "pair"
