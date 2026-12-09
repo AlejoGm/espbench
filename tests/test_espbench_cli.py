@@ -382,8 +382,17 @@ def test_flash_encrypt_flag_beats_flashcfg(cli, bench, board, tmp_path, monkeypa
 
 
 def test_flash_encrypt_flags_are_exclusive(cli, bench, tmp_path):
-    code, r = cli("flash", "sim-board", "--encrypt", "--no-encrypt")
-    assert (code, r["error"]) == (1, "bad_request")
+    for cmd in ("flash", "test"):
+        code, r = cli(cmd, "sim-board", "--encrypt", "--no-encrypt")
+        assert (code, r["error"]) == (1, "bad_request"), cmd
+
+
+def test_test_takes_the_encrypt_flags_too():
+    """`espbench test` flashea con el mismo .flashcfg.json: el flag explícito también le gana."""
+    p = espbench.build_parser()
+    assert p.parse_args(["test", "sim-board", "--encrypt"]).encrypt is True
+    assert p.parse_args(["test", "sim-board", "--no-encrypt"]).encrypt is False
+    assert p.parse_args(["test", "sim-board"]).encrypt is None
 
 
 def test_flash_failed_is_2(cli, bench, board, tmp_path):
