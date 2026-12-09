@@ -822,7 +822,8 @@ def flash_one(remote_cfg: dict, artifact: pathlib.Path, digest: str, size: int,
     lock_token = str(remote_cfg.get("lock_token") or "").strip()
     user = str(remote_cfg.get("user") or "").strip()
     key = str(remote_cfg.get("key") or "").strip()
-    if not (user and key) and (not lock_user or not lock_token):
+    tailscale = bool(remote_cfg.get("tailscale"))     # D15: sin clave ni par, el bench me reconoce por la IP
+    if not (user and key) and (not lock_user or not lock_token) and not tailscale:
         return {"ok": False, "name": name, "error": "falta user/key (o lock_user/lock_token) en config", "logs": logs}
 
     token = str(remote_cfg.get("token", ""))
@@ -838,6 +839,7 @@ def flash_one(remote_cfg: dict, artifact: pathlib.Path, digest: str, size: int,
     }
     if user and key:        # usuario del bench: reemplaza al token y al par (un bench sin users.json usa el par)
         header.update(user=user, key=key)
+    if (user and key) or tailscale:     # el agente y la sesión van con la clave o con la persona de Tailscale
         if remote_cfg.get("agent"):
             header["agent"] = str(remote_cfg["agent"])
         if remote_cfg.get("session"):
@@ -1657,6 +1659,8 @@ class Client:
             if self.config.authenticated:
                 remote.update(user=self.config.user, key=self.config.key, agent=self.config.agent or None,
                               session=self.config.session or None)
+            elif self.config.tailscale_mode:
+                remote.update(tailscale=True, agent=self.config.agent or None, session=self.config.session or None)
             resp = flash_one(remote, artifact, sha256_file(artifact), artifact.stat().st_size,
                              time.strftime("job_%Y%m%d_%H%M%S"), chip, baud, encrypt, erase,
                              on_status=self.log, on_line=on_line)

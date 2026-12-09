@@ -14,8 +14,9 @@ La tailnet ya sabe quién es cada uno: no hace falta que las personas manejen cl
 - Cache del whois por IP (60 s). Si el whois falla o no hay tailscaled: sin identidad, y todo sigue como hasta ahora
   (claves). Nunca rompe un pedido.
 
-`Person(login, name, node)`; `identify(peer_ip, headers)` → Person o None. Para tests, `whois` y `self_ips` se
-inyectan (sin Tailscale real).
+`Person(login, name, node)`; `identify(peer_ip, headers)` → Person o None. `node(peer_ip)` → `Node(name, tags)` del
+equipo que llama (otra IP de la tailnet, con o sin tag), o None: lo usa la adopción de users.json por bench-master
+(auth.adopt_by_master, por `tag:benchmaster`). Para tests, `whois` y `self_ips` se inyectan (sin Tailscale real).
 """
 import dataclasses
 import email.header
@@ -48,6 +49,23 @@ class Person:
 
     def public(self) -> dict:
         return {"login": self.login, "name": self.name, "node": self.node, "via": self.via}
+
+
+@dataclasses.dataclass(frozen=True)
+class Node:
+    """El equipo detrás de una IP de la tailnet (de su whois): nombre y tags (asignados por un admin de la tailnet,
+    los `tagOwners` de la ACL: un miembro no se los puede poner a su equipo)."""
+    name: Optional[str] = None
+    tags: Tuple[str, ...] = ()
+
+
+def node_from_whois(data) -> Optional[Node]:
+    if not isinstance(data, dict) or not isinstance(data.get("Node"), dict):
+        return None
+    n = data["Node"]
+    tags = tuple(t for t in (n.get("Tags") or ()) if isinstance(t, str))
+    name = n.get("ComputedName") or n.get("Name") or None
+    return Node((name or "").rstrip(".") or None if isinstance(name, str) else None, tags)
 
 
 def in_tailnet(ip: str) -> bool:
@@ -153,7 +171,7 @@ class TailscaleIdentity:
         self._now = now
         self.enabled = enabled
         self._lock = threading.Lock()
-        self._cache: Dict[str, Tuple[float, Optional[Person]]] = {}
+        self._cache: Dict[str, Tuple[float, Optional[dict]]] = {}     # IP → (vence, whois crudo)
         self._mine: Optional[Tuple[float, Set[str]]] = None
 
     def own_ips(self) -> Set[str]:
@@ -174,19 +192,31 @@ class TailscaleIdentity:
             return False
         return peer in _LOOPBACK or (in_tailnet(peer) and peer in self.own_ips())
 
-    def whois(self, ip: str) -> Optional[Person]:
+    def _lookup(self, ip: str) -> Optional[dict]:
+        """El whois crudo de esa IP, con cache de `ttl`. None si falla (whois roto: sin identidad)."""
         now = self._now()
         with self._lock:
             hit = self._cache.get(ip)
             if hit and hit[0] > now:
                 return hit[1]
         try:
-            person = person_from_whois(self._whois(ip))
+            data = self._whois(ip)
         except Exception:
-            person = None                       # whois roto: sin identidad (se sigue con claves)
+            data = None
+        data = data if isinstance(data, dict) else None
         with self._lock:
-            self._cache[ip] = (now + self.ttl, person)
-        return person
+            self._cache[ip] = (now + self.ttl, data)
+        return data
+
+    def whois(self, ip: str) -> Optional[Person]:
+        return person_from_whois(self._lookup(ip))
+
+    def node(self, peer: Optional[str]) -> Optional[Node]:
+        """El equipo de otra IP de la tailnet (nombre y tags), o None: apagado, sin par, el propio nodo (cualquier
+        proceso local llega por loopback o por la IP propia), fuera de la tailnet o whois roto."""
+        if not self.enabled or not peer or self.from_self(peer) or not in_tailnet(peer):
+            return None
+        return node_from_whois(self._lookup(peer))
 
     def identify(self, peer: Optional[str], headers) -> Optional[Person]:
         """`peer`: la IP del que llama (request.client.host). `headers`: con nombres en minúsculas."""

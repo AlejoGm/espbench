@@ -912,6 +912,38 @@ def test_user_flash_over_tcp(bench, board, tmp_path):
     assert ev["detail"]["user"] == "alejo/ci" and ev["detail"]["auth"] == "user"
 
 
+def test_tailscale_person_flashes_over_tcp_without_a_key(bench, board, tmp_path, monkeypatch):
+    """D15: con ESPBENCH_USER + ESPBENCH_AGENT y sin clave, el flash TCP sale igual (el bench reconoce a la persona
+    por la IP del socket) y el lock queda a nombre de usuario/agente. Antes el cliente lo cortaba en flash_one con
+    "falta user/key" sin llegar a conectarse."""
+    import common
+    from server import auth, tsid
+    doc, _ = common.users_change(common.empty_users_doc(), "add", "alejo", tailscale=["alejo@sensify.com"],
+                                 with_key=False)
+    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.users_file().write_text(json.dumps(doc))
+    whois = {"127.0.0.1": {"Node": {"Tags": []}, "UserProfile": {"LoginName": "alejo@sensify.com"}}}
+    monkeypatch.setattr(auth, "tailscale", tsid.TailscaleIdentity(whois=whois.get, self_ips=lambda: set()))
+    # el bench simulado escucha en loopback: que 127.0.0.1 cuente como un nodo de la tailnet y no como el propio
+    monkeypatch.setattr(tsid, "in_tailnet", lambda ip: ip == "127.0.0.1")
+    monkeypatch.setattr(tsid, "_LOOPBACK", frozenset())
+    env = {"ESPBENCH_USER": "alejo", "ESPBENCH_AGENT": "ci"}
+    config = lib.Config.load(host=bench.host, env=env, cwd=tmp_path, user_config=tmp_path / "no-config.json")
+    assert config.tailscale_mode
+    c = lib.Client(config, poll_s=0.05, state_dir=tmp_path / "state")
+    r = c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)
+    assert r["ok"], r
+    assert locks.read("ttyUSB0").user == "alejo/ci"
+
+
+def test_flash_one_without_credentials_still_fails_outside_tailscale(tmp_path):
+    """Sin par, sin clave y sin el modo Tailscale, flash_one sigue cortando antes de conectarse."""
+    art = lib.collect_artifact(make_build(tmp_path))
+    r = lib.flash_one({"name": "x", "host": "127.0.0.1", "port": 1}, art, lib.sha256_file(art), art.stat().st_size,
+                      "job_20261209_120000", "auto", 921600, False, False)
+    assert not r["ok"] and "falta user/key" in r["error"]
+
+
 def test_wrong_key_is_auth(bench, board, tmp_path):
     bench_users(alejo="user")
     c = user_client(bench, tmp_path, "alejo", "mal")

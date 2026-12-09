@@ -567,8 +567,13 @@ boot ─────► devremote.service ────────────�
   `ESPBENCH_TAILSCALE_ID=off` lo apaga, como en los tests). El flash TCP sin `user`/`key` usa la IP del socket. La
   clave es opcional (sin ella, solo por Tailscale). Rol `master`: lee (como `archiver`), `PUT /api/users` (también el
   bootstrap: un users.json nuevo cuyo `master` firma el pedido) y `X-Espbench-On-Behalf: <usuario>`, que solo se
-  acepta de él (la identidad pasa a ser ese usuario, `via: master`). `espbench-admin users import <archivo>`:
-  reemplaza users.json sin mirar la versión (el bootstrap único para que un bench acepte al master).
+  acepta de él (la identidad pasa a ser ese usuario, `via: master`). **Adopción** (`auth.adopt_by_master`, spec
+  §10.4): un users.json sin ningún usuario de rol `master` acepta el `PUT /api/users` del master si viene de otro
+  equipo de la tailnet con `tag:benchmaster` (`tsid.node`: whois de la IP, nunca el propio nodo) y el Bearer es el
+  `master` del archivo que llega (`via: adopt`; la versión se mira igual). Una sola vez: con un usuario `master`
+  (aunque deshabilitado) solo vale su clave. `ESPBENCH_MASTER_TAG` (`off` la apaga). `espbench-admin users import
+  <archivo>`: reemplaza users.json sin mirar la versión (el bootstrap a mano, sin el tag o en el bench de la propia
+  sensibox).
 
 ### Ubicación del bench (`remote/server/geo.py`)
 
@@ -992,7 +997,9 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   /api/users/{n}/role`, `DELETE /api/users/{n}`, `POST /api/users/{n}/reset-key` (la clave una vez),
   `POST /api/users/{n}/tailscale`, `POST /api/users/mode`. La copia del master es la **canónica**: cada cambio
   `version+1` y `push_all` (PUT /api/users a cada bench online con la credencial de rol `master`); cada 10 min
-  `reconcile` a los atrasados; si un bench tiene una versión mayor, el master pasa por encima. `ensure()` al
+  `reconcile` a los atrasados; si un bench tiene una versión mayor, el master pasa por encima. Un bench con un
+  users.json que no conoce al master lo adopta solo porque el push sale del equipo con `tag:benchmaster` (spec
+  §10.4); si no, el reparto muestra el error con los pasos (tag o `espbench-admin users import`). `ensure()` al
   arrancar: su usuario `benchmaster` (rol `master`, hash de su clave) y, con `--admin <login>`, un admin por
   Tailscale. **Proxy con On-Behalf**: una persona que el master reconoce por Tailscale y no manda su propio
   `Authorization` llega al bench con la credencial del master + `X-Espbench-On-Behalf` (HTTP y WebSocket); el proxy

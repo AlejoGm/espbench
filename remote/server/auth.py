@@ -31,10 +31,18 @@ Tailscale (D15, tsid.py): sin Bearer, la persona detrás del pedido sale de Tail
 o los headers de `tailscale serve` si el pedido viene del propio nodo) y se busca en el `tailscale: [logins]` de
 users.json. Un nodo con tag no es una persona. bench-master (rol `master`) habla por una persona con
 `X-Espbench-On-Behalf: <usuario>` (+ `X-Espbench-Agent`): solo se acepta de ese rol. `identify_request(headers,
-peer)` junta todo; `Identity.via` dice cómo se identificó: key | tailscale | master.
+peer)` junta todo; `Identity.via` dice cómo se identificó: key | tailscale | master | adopt.
+
+Adopción de users.json por bench-master (`adopt_by_master`): un bench cuyo users.json no tiene ningún usuario de rol
+`master` (los v12 de antes de D15) no conoce la credencial del master. Acepta su `PUT /api/users` igual si el pedido
+viene de otro equipo de la tailnet con `tag:benchmaster` (whois de la IP; los tags los pone un admin de la tailnet:
+docs/security.md) y el Bearer es un usuario de rol `master` **del archivo que llega**. Después de la adopción, el
+master ya es un usuario del bench y todo sigue por la vía normal. `ESPBENCH_MASTER_TAG` cambia el tag (`off` la
+apaga).
 """
 import dataclasses
 import hmac
+import os
 import secrets
 import threading
 import time
@@ -48,6 +56,7 @@ import common  # noqa: E402  (en el path: lo pone users.py, como protocol.py)
 tailscale = tsid.DISABLED
 
 ADMIN_TOKEN_PRINCIPAL = "admin-token"
+MASTER_TAG = "tag:benchmaster"       # el tag del equipo de bench-master (docs/security.md)
 TICKET_TTL_S = 30.0
 
 _ROLES = {
@@ -89,7 +98,7 @@ class Identity:
     mode: Optional[str] = None       # mode de users.json al identificar (None = sin archivo)
     has_token: bool = False          # el bench tiene api_token
     session: Optional[str] = None    # sesión de agente (X-Espbench-Session, F2): la pone api._who
-    via: Optional[str] = None        # cómo: key (usuario:clave) | tailscale | master (On-Behalf) — D15
+    via: Optional[str] = None        # cómo: key | tailscale | master (On-Behalf) — D15 | adopt (adopt_by_master)
     person: Optional[tsid.Person] = None   # la persona de Tailscale (aunque no tenga usuario: pedir acceso)
 
     @property
@@ -258,6 +267,48 @@ def allowed(ident: Identity, need: str) -> Optional[Denied]:
                                    "o un usuario (Bearer <usuario>:<clave>)")
     return Denied(401, "auth", f"hace falta un usuario con rol {' o '.join(_ROLES[need])} "
                                "(Authorization: Bearer <usuario>:<clave>)")
+
+
+def master_tag() -> Optional[str]:
+    """El tag de Tailscale que identifica al equipo de bench-master (`ESPBENCH_MASTER_TAG`, default
+    `tag:benchmaster`); None si está apagado (`off`)."""
+    tag = os.environ.get("ESPBENCH_MASTER_TAG", MASTER_TAG).strip()
+    return None if tag.lower() in ("", "0", "off", "no") else tag
+
+
+def knows_a_master(doc: Optional[dict]) -> bool:
+    """users.json ya tiene un usuario de rol `master` (aunque esté deshabilitado: deshabilitarlo es la forma de
+    desatar al bench del master, y la adopción no lo puede deshacer)."""
+    return bool(doc) and any(u.get("role") == "master" for u in doc["users"].values())
+
+
+def adopt_by_master(cur: Optional[dict], new: dict, authorization, peer: Optional[str]) -> Optional[Identity]:
+    """La Identity del master si este `PUT /api/users` es la adopción de users.json por bench-master; si no, None
+    (y el pedido sigue por la auth normal). Las tres cosas:
+
+    - el users.json del bench (`cur`, None si no hay o está roto) no tiene ningún usuario de rol `master`;
+    - el pedido viene de **otro** equipo de la tailnet con el tag del master (`master_tag()`), por el whois de su
+      IP (`tailscale.node`): un proceso del propio bench no adopta, y un miembro de la tailnet no tiene ese tag;
+    - el Bearer es `usuario:clave` de un usuario de rol `master` habilitado de `new` (el archivo que llega).
+
+    La versión se mira después, como en todo PUT (`users.replace`: una menor no pisa una mayor)."""
+    tag = master_tag()
+    if tag is None or knows_a_master(cur):
+        return None
+    node = tailscale.node(peer)
+    if node is None or tag not in node.tags:
+        return None
+    value = bearer_value(authorization) or ""
+    name, sep, key = value.partition(":")
+    if not sep:
+        return None
+    try:
+        ident = check_user(new, name, key, mode=new.get("mode"))
+    except Denied:
+        return None
+    if ident.role != "master":
+        return None
+    return dataclasses.replace(ident, via="adopt")
 
 
 def identify_request(headers, peer: Optional[str] = None, authorization=None) -> Identity:
