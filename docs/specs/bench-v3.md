@@ -811,7 +811,8 @@ flowchart LR
   Se fueron `espbench login`, el llavero (`keyring`) y el par derivado de la clave. `register` sigue (pide acceso en el
   master por Tailscale). `users add` de una persona pide `--tailscale <login>`.
 - **Lo que queda igual**: la identidad por Tailscale (§10.1), el rol `master` y `X-Espbench-On-Behalf`, la adopción de
-  users.json por `tag:benchmaster` (`auth.adopt_by_master`: usa la clave de la cuenta `master`, que es de sistema), el `api_token`
+  users.json por `tag:benchmaster` (`auth.adopt_by_master`: usa la clave de la cuenta `master`, que es de sistema), el
+  `api_token`
   (admin heredado) y el par `lock_user`/`lock_token` de los `.flashcfg.json` viejos y `deploy.py` (para un bench sin
   users.json; con usuarios, el bench reconoce a la persona por la IP y el par no cuenta).
 
