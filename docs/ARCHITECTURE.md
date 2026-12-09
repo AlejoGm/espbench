@@ -275,7 +275,8 @@ Una conexión TCP = un pedido (`upload_and_flash`, `pull_and_flash` o `unlock`).
 flash_auth (user/key o token + par) → validate_action → check_flashable (FSM) → LockStore
 → ACK {phase: ready} → receive_artifact (upload|pull + SHA256) → extract_artifact
 → monitor_paused [device.start_flash · mon.stop]
-      verificar MAC → run_flash (erase? + write, reintento sin --encrypt si rc=2)
+      verificar MAC → run_flash (erase? + write; rc=2 con --encrypt: reintento en plano solo si esptool
+      dice que el chip no tiene key de flash encryption; si no, falla: en plano una placa cifrada queda en loop)
       → .elf a devices/<mac>/current.elf, last_user
       → evento flash + result.json → borrar los binarios del job (D8)
   [mon.start · device.finish_flash]

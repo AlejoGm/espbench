@@ -68,6 +68,11 @@ bench-master y el bench nuevo (identidad, URLs relativas, proxy, `host: auto`): 
       respuesta, no el eco.
 - [ ] `espbench flash <dev> --verify` en un ESP32 (UART) y en un S3/C3 (USB-Serial-JTAG): en la
       S3/C3 la placa re-enumera, la respuesta trae `new_session` y el `boot` de la sesión nueva.
+- [ ] **Encryption sin reintento en plano**: en una placa **sin** flash encryption, `espbench flash <dev> --encrypt`
+      termina bien (el `job.log` muestra "Flash encryption key is not programmed" y el reintento en plano). En una
+      placa **con** flash encryption en development, `--encrypt` flashea cifrado; con la placa trabada en el
+      download mode (o el puerto ocupado) el flash falla con `write_rc` 2 y el hint "no se reintenta en plano", y la
+      placa no queda en loop con `invalid header`.
 
 ## P2 — API, concurrencia y seguridad
 
@@ -228,7 +233,7 @@ Antes de esto, actualizar **todos** los benches a la versión con D15: uno anter
 
 ## P10 — solo Tailscale: sin claves de personas (2026-12-09, spec bench-v3 §10.6)
 
-Cada bench y el master con la versión 0.67.0 o posterior. Los pasos de despliegue están en el PR.
+Cada bench y el master con la versión 0.68.0 o posterior. Los pasos de despliegue están en el PR.
 
 - [ ] `curl -s http://<bench>:8080/api/version | jq .features` incluye `tailscale-only`.
 - [ ] **Una clave de persona ya no entra**: desde la Mac, `curl -s -H 'Authorization: Bearer <tu usuario>:<la clave

@@ -111,9 +111,11 @@ class DevicesFile:
 
     def set_meta(self, mac: str, user: Optional[str], note: Optional[str] = None, props: Optional[dict] = None,
                  props_add: Optional[dict] = None, props_remove: Optional[dict] = None,
-                 ack: bool = False, now: Optional[dt.datetime] = None, note_life: Optional[dict] = None) -> dict:
+                 ack: bool = False, now: Optional[dt.datetime] = None, note_life: Optional[dict] = None,
+                 ack_note: Optional[str] = None) -> dict:
         """Nota, propiedades y/o ACK de una placa, en un solo leer-modificar-escribir con el
-        flock. ack: da por vistos los problemas hasta ahora (ack_at, ack_by; ver acked()). Las propiedades se validan contra el catálogo **con el lock tomado**
+        flock. ack: da por vistos los problemas hasta ahora (ack_at, ack_by; ver acked()); ack_note: qué pasó (la
+        del ACK anterior se pisa, y sin texto se borra). Las propiedades se validan contra el catálogo **con el lock tomado**
         (board_meta.plan_props): un valor que otro borra en el medio no se cuela (la baja
         también chequea "en uso" con este lock). note: None = no tocarla, "" = borrarla. note_life: cuánto vive
         una nota con texto (notes.life: note_lock / note_expires; None o {} = para siempre); se aplica aunque el
@@ -149,6 +151,10 @@ class DevicesFile:
             out["props_changes"] = changes
             if ack:
                 entry.update(ack_at=stamp, ack_by=user)
+                if ack_note:
+                    entry["ack_note"] = ack_note
+                else:
+                    entry.pop("ack_note", None)
             out["entry"] = dict(entry)
         self._update(_do, silent=False)
         return out
@@ -282,6 +288,7 @@ class DeviceInfo:
     # quedó antes del ACK y ya no cuenta como problema ({"panic": bool, "reset": bool}; ver acked()).
     ack_at: Optional[str] = None
     ack_by: Optional[str] = None
+    ack_note: Optional[str] = None      # qué pasó, según quien hizo el ACK
     acked: Optional[dict] = None
     # Última corrida de `espbench test` (testrun.view: status running | done | aborted | interrupted, progreso y
     # resultado). Sus reinicios y panics también van en `acked`: no son problemas de la placa.
@@ -427,6 +434,7 @@ class DeviceRegistry:
             last_log_epoch=self._log_mtime(state),
             ack_at=entry.get("ack_at"),
             ack_by=entry.get("ack_by"),
+            ack_note=entry.get("ack_note"),
             acked=acked(state.get("health"), entry.get("ack_at"), testrun.windows(mac, now) if mac else (), now),
             test=testrun.view(mac, now) if mac else None,
         )

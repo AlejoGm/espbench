@@ -64,9 +64,29 @@ Cada placa tiene **propiedades** (`props`, categorías fijas: `estado`, `uso`, `
 3. `idf.py build`, después `espbench flash <dev> --verify --json` → flash + espera el primer boot + 10 s de asentamiento sin reboot ni panic. Exit 0 = el firmware nuevo arrancó y se quedó arriba.
 4. `espbench send <dev> "<comando>" --until "<texto esperado>" --json` → `match` trae la línea que lo cumplió; `lines`, lo que salió desde el envío.
 5. Si algo crasheó: `espbench events <dev> --type panic --json`, después `espbench logs <dev> --around panic --json` (del boot anterior al siguiente).
-6. Iterá 3–5. Al terminar: `espbench release <dev> --json` (y `note --clear` si dejaste una nota).
+6. Iterá 3–5. Al terminar: si hubo panics tuyos, `espbench ack <dev> --note "<qué pasó>" --json` (ver [Panics](#panics-dejá-dicho-qué-pasó)); después `espbench release <dev> --json` (y `note --clear` si dejaste una nota).
 
-Otros útiles: `espbench mine --agents --json` (lo que tenés tomado vos y tus agentes, en todos los benches), `espbench ack <dev> --json` (si provocaste panics a propósito: deja de verse en rojo en el dashboard; los contadores siguen), `espbench open <dev> --print --json` (la URL del monitor para pasarle al usuario). `logs -f` es para humanos (stream, sin `--json`).
+Otros útiles: `espbench mine --agents --json` (lo que tenés tomado vos y tus agentes, en todos los benches), `espbench ack <dev> --note "<qué pasó>" --json` (ver abajo), `espbench open <dev> --print --json` (la URL del monitor para pasarle al usuario). `logs -f` es para humanos (stream, sin `--json`).
+
+## Panics: dejá dicho qué pasó
+
+Un panic pone la placa en rojo para todo el equipo (dashboard del bench, bench-master y sus avisos) hasta que alguien
+hace ACK. Si los panics los provocaste vos o salieron de tu firmware, no los dejes sin explicar:
+
+- Antes de soltar la placa, si hubo panics desde que la tomaste: `espbench ack <dev> --note "<qué pasó>" --json`.
+  El ACK los da por vistos (los contadores siguen) y la nota queda en la card y en el evento `ack`.
+- La nota, una línea de hasta 200 caracteres que diga si era **esperado**, si es un **bug** (de qué rama, en qué
+  tarea, quién lo sigue) o si ya está **atendido** (link al fix):
+  - `esperado: probando el handler de panic con send panic`
+  - `bug en feat/mqtt-retry: LoadProhibited en mqtt_task, lo sigue alejo`
+  - `atendido: fix en <link al PR>`
+- `espbench status <dev> --json` trae el último ACK (`ack_by`, `ack_at`, `ack_note`) y los eventos `ack` llevan su
+  `detail.note`: mirá ahí antes de preguntar por un panic que otro ya explicó.
+- Un panic que no entendés no se tapa con un ACK: contáselo al usuario con el `cursor` del evento y la URL de
+  `espbench open <dev> --print`.
+- No hagas ACK de panics de antes de tu reserva ni de una placa de otro, salvo que el usuario te lo pida.
+- `--expect-panic` solo cambia el exit de la espera: la placa igual queda en rojo. Las corridas de `espbench test`
+  ya cubren sus panics: ahí no hace falta ACK.
 
 ## Esperas
 

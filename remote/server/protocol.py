@@ -58,6 +58,21 @@ ESPTOOL_RC_HINTS = {
     -1: "Error interno al lanzar esptool.",
 }
 
+# Lo que imprime esptool (4.x y 5.x, cmds.write_flash) cuando no puede escribir cifrado porque el chip no tiene la
+# key de flash encryption: sin key no hay encryption, y escribir en plano es lo correcto. Cualquier otro rc=2 con
+# --encrypt (no conectó, se cortó a mitad, dirección sin alinear) puede ser una placa con encryption en modo
+# development: esptool la deja escribir en plano y queda en loop en el ROM (`invalid header`). Ahí no se reintenta.
+ENCRYPT_UNAVAILABLE = ("Can't perform encrypted flash write", "Flash encryption key is not programmed")
+NO_PLAIN_RETRY_HINT = (ESPTOOL_RC_HINTS[2] + " Con --encrypt no se reintenta en plano: esptool no dijo que el chip "
+                       "no tenga la key de flash encryption, y escribir en plano una placa cifrada la deja en loop en "
+                       "el ROM. Si el chip no usa encryption, flashear con --no-encrypt.")
+
+
+def encrypt_unavailable(lines) -> bool:
+    """La salida de un write_flash --encrypt dice que el chip no tiene flash encryption (no tiene la key)."""
+    text = "\n".join(lines)
+    return all(m in text for m in ENCRYPT_UNAVAILABLE)
+
 
 def ensure_dir(p: pathlib.Path):
     p.mkdir(parents=True, exist_ok=True)
@@ -79,6 +94,7 @@ class FlashResult:
     pairs: list
     started_at: str
     finished_at: str
+    hint: Optional[str] = None      # error_hint propio (le gana al de ESPTOOL_RC_HINTS)
 
     @property
     def ok(self) -> bool:
@@ -368,8 +384,8 @@ def _restart_monitor(mon) -> None:
 
 def run_flash(tools: FlashTools, esptool: list, tty: str, params: dict,
               jobdir: pathlib.Path, job_log=None, on_line=None) -> FlashResult:
-    """erase (opcional) + write. Si write falla con rc=2 y había --encrypt,
-    reintenta sin --encrypt (chip sin flash encryption habilitado)."""
+    """erase (opcional) + write. Si write falla con rc=2 y había --encrypt, reintenta sin --encrypt solo si esptool
+    dijo que el chip no tiene la key de flash encryption (`encrypt_unavailable`); si no, falla con un hint."""
     erase_cmd, write_cmd, pairs = tools.build_cmd(
         esptool, params["chip"], tty, params["baud"], params["encrypt"], params["erase"], jobdir)
     t0 = dt.datetime.now().isoformat()
@@ -388,14 +404,26 @@ def run_flash(tools: FlashTools, esptool: list, tty: str, params: dict,
         rc_erase = _safe_run(tools, erase_cmd, job_log, on_line, "erase_flash")
 
     emit("[espbench] write_flash...")
-    rc_write = _safe_run(tools, write_cmd, job_log, on_line, "write_flash")
-    if rc_write == 2 and params["encrypt"]:
-        taglog.warn(TAG, "write_flash falló con código 2, reintentando sin --encrypt")
-        emit("[espbench] reintentando sin --encrypt...")
-        rc_write = _safe_run(tools, [c for c in write_cmd if c != "--encrypt"],
-                             job_log, on_line, "write_flash sin --encrypt")
+    out = []
 
-    return FlashResult(rc_erase, rc_write, pairs, t0, dt.datetime.now().isoformat())
+    def write_line(line):
+        out.append(line)
+        emit(line)
+
+    rc_write = _safe_run(tools, write_cmd, job_log, write_line, "write_flash")
+    hint = None
+    if rc_write == 2 and params["encrypt"]:
+        if encrypt_unavailable(out):
+            taglog.warn(TAG, "write_flash --encrypt: el chip no tiene key de flash encryption, reintento en plano")
+            emit("[espbench] el chip no tiene flash encryption: reintentando sin --encrypt...")
+            rc_write = _safe_run(tools, [c for c in write_cmd if c != "--encrypt"],
+                                 job_log, on_line, "write_flash sin --encrypt")
+        else:
+            taglog.error(TAG, "write_flash --encrypt falló con código 2: no se reintenta en plano")
+            emit("[espbench] " + NO_PLAIN_RETRY_HINT)
+            hint = NO_PLAIN_RETRY_HINT
+
+    return FlashResult(rc_erase, rc_write, pairs, t0, dt.datetime.now().isoformat(), hint)
 
 
 def _safe_run(tools, cmd, job_log, on_line, what) -> int:
@@ -422,7 +450,7 @@ def flash_response(result: FlashResult, job_id: str, tty: str, params: dict, job
     }
     if not result.ok:
         failing = result.rc_write if result.rc_write != 0 else result.rc_erase
-        resp["error_hint"] = ESPTOOL_RC_HINTS.get(failing, f"exit code {failing} desconocido.")
+        resp["error_hint"] = result.hint or ESPTOOL_RC_HINTS.get(failing, f"exit code {failing} desconocido.")
     return resp
 
 

@@ -516,9 +516,7 @@
             }
             if (act.dataset.act === 'rename') startRename(card, d);
             if (act.dataset.act === 'ack') {
-                act.disabled = true;
-                m.ack(d).then(function () { reloadBench(d.bench); loadExtra(); },
-                              function (err) { act.disabled = false; EBUi.modal({title: 'ACK', html: esc('No se pudo hacer el ACK: ' + err.message), actions: [{id: 'cancel', label: 'Cerrar'}]}); });
+                m.ackDialog(d).then(function (ok) { if (ok) { reloadBench(d.bench); loadExtra(); } });
             }
             if ((act.dataset.act === 'note' || act.dataset.act === 'props') && !EBMeta.editing()) {
                 var editor = card.querySelector('.meta-editor');
