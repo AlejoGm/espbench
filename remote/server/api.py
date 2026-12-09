@@ -1048,7 +1048,9 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
       para siempre (lo mismo que en una placa libre sin note_ttl_s).
     - `props` {cat: valor | [valores] | null}, `props_add` / `props_remove` {cat: valor(es)}:
       valores del catálogo (GET /api/properties); quitar vale para cualquiera. Evento `props`.
-    - `ack: true`: da por vistos los panics y reinicios hasta ahora (ack_at, ack_by). Evento `ack`.
+    - `ack: true`: da por vistos los panics y reinicios hasta ahora (ack_at, ack_by). Evento `ack`. `ack_note`
+      (opcional, solo con ack): qué pasó ("panic esperado, probando OTA", "bug conocido, issue X"); va en el
+      evento y en ack_note, y pisa la del ACK anterior.
     `user`: quién (va en note_by y en los eventos); con usuario, el principal (el `user` del body no cuenta);
     sin él, `<via>@<host>` (el dashboard manda via "dashboard") o el host del pedido."""
     ident = _who(authorization, request, "meta")
@@ -1060,6 +1062,8 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
     wants_note = "note" in body
     wants_props = any(k in body for k in ("props", "props_add", "props_remove"))
     wants_ack = body.get("ack") is True
+    if "ack_note" in body and not wants_ack:
+        _fail(400, "bad_request", "ack_note va con ack: true")
     if not (wants_key or wants_note or wants_props or wants_ack):
         _fail(400, "bad_request", "nada para cambiar: device_key, note, props, props_add, props_remove o ack")
     device_key = str(body.get("device_key") or "").strip()
@@ -1067,6 +1071,7 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
         _fail(400, "bad_request", "device_key requerido")
     try:
         note = board_meta.clean_note(body.get("note")) if wants_note else None
+        ack_note = board_meta.clean_text(body.get("ack_note"), "la nota del ACK", board_meta.NOTE_MAX) or None
         ttl_s, keep = notes.parse_life(body.get("note_ttl_s"), body.get("note_keep"))
         user = board_meta.clean_user(body.get("user"))
         board_meta.plan_props(body.get("props"), body.get("props_add"), body.get("props_remove"))   # antes de renombrar
@@ -1088,7 +1093,8 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
         try:
             r = _devices_file.set_meta(mac_norm, user, note=note, props=body.get("props"),
                                        props_add=body.get("props_add"), props_remove=body.get("props_remove"),
-                                       ack=wants_ack, note_life=notes.life(mac_norm, ttl_s, keep) if note else None)
+                                       ack=wants_ack, ack_note=ack_note,
+                                       note_life=notes.life(mac_norm, ttl_s, keep) if note else None)
         except KeyError:
             _fail(404, "not_found", f"no hay placa {mac_norm} en devices.json")
         except board_meta.MetaError as e:
@@ -1109,12 +1115,13 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
             if r["props_changes"]:
                 events.record(log, "props", {"changes": r["props_changes"], **who})
             if wants_ack:
-                events.record(log, "ack", who)
+                events.record(log, "ack", {**who, **({"note": ack_note} if ack_note else {})})
         except OSError:
             pass        # que no se pueda registrar no rompe la escritura
         out.update(note=entry.get("note"), note_by=entry.get("note_by"), note_at=entry.get("note_at"),
                    note_expires=entry.get("note_expires"), note_on_release=bool(entry.get("note_lock")),
-                   props=dict(entry.get("props") or {}), ack_at=entry.get("ack_at"), ack_by=entry.get("ack_by"))
+                   props=dict(entry.get("props") or {}), ack_at=entry.get("ack_at"), ack_by=entry.get("ack_by"),
+                   ack_note=entry.get("ack_note"))
     return out
 
 

@@ -4,7 +4,7 @@
  * bench (header de index.html). La lógica sin DOM (chips, validación, qué cambió)
  * está en espbench.js; acá solo se arma DOM.
  *
- * Escrituras por EBAuth.fetch: PATCH api/devices/{mac} {note | props | ack, user},
+ * Escrituras por EBAuth.fetch: PATCH api/devices/{mac} {note | props | ack (+ ack_note), user},
  * POST api/properties/{cat}/values (valor nuevo) y PATCH api/bench {location} (override manual).
  * `user` = el lock_user recordado (eb.lockUser); sin él, el server pone el host del pedido.
  *
@@ -74,9 +74,35 @@
             return send('PATCH', 'api/devices/' + encodeURIComponent(device.mac), body);
         }
 
-        // ACK: da por vistos los panics y reinicios de la placa hasta ahora. Promise (rechaza con el error del api).
-        function ack(device) {
-            return patch(device, {ack: true});
+        // ACK: da por vistos los panics y reinicios de la placa hasta ahora; note = qué pasó (opcional). Promise
+        // (rechaza con el error del api).
+        function ack(device, note) {
+            note = (note || '').trim();
+            return patch(device, note ? {ack: true, ack_note: note} : {ack: true});
+        }
+
+        // ACK con un modal que pide qué pasó. Promise: true = hecho, false = cancelado (los errores quedan en el modal).
+        function ackDialog(device) {
+            return new Promise(function (resolve) {
+                var m = EBUi.modal({
+                    title: 'ACK · ' + (device.device_key || device.tty_name),
+                    html: '<div>Da por vistos los panics y reinicios hasta ahora. Los contadores siguen.</div>' +
+                          '<label>¿Qué pasó?<input type="text" maxlength="200" placeholder="esperado: probando OTA · bug conocido: … · atendido: …"></label>' +
+                          '<div class="note">Opcional. Lo ve quien mire la placa después, en la card y en los eventos.</div>',
+                    actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'ack', label: 'ACK', primary: true, icon: 'checks'}],
+                    onAction: function (id, api) {
+                        if (id !== 'ack') { resolve(false); return; }
+                        api.busy(true);
+                        api.error('');
+                        ack(device, api.body.querySelector('input').value).then(function () { api.close(); resolve(true); },
+                            function (e) { api.busy(false); api.error(e.message || 'Error de conexión'); });
+                        return false;
+                    }
+                });
+                m.body.querySelector('input').onkeydown = function (e) {
+                    if (e.key === 'Enter') m.box.querySelector('[data-id="ack"]').click();
+                };
+            });
         }
 
         // Nota: input en `host` (reemplaza lo que tenga). onDone(changed) al guardar o cancelar.
@@ -290,7 +316,7 @@
             loadCatalog: loadCatalog, catalog: function () { return catalog; },
             catalogStatus: function () { return catalogStatus; }, cancel: cancel,
             noteEditor: noteEditor, propsEditor: propsEditor, locationEditor: locationEditor,
-            ack: ack, editing: function () { return open > 0; }
+            ack: ack, ackDialog: ackDialog, editing: function () { return open > 0; }
         };
     }
 

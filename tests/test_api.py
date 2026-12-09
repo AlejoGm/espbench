@@ -921,6 +921,31 @@ def test_patch_ack_records_event_and_covers_the_problems_seen_before():
     assert d.acked == {"panic": False, "reset": True}
 
 
+def test_patch_ack_note_goes_in_the_event_and_the_device():
+    from server.device_registry import DeviceRegistry
+    log = board()
+    registered("mi-placa")
+    runstate.write("ttyUSB0", {"mac": MAC, "state": "monitoring", "log_path": str(log), "health": {"panics": 1}})
+    r = run(api.patch_device(MAC, {"ack": True, "ack_note": "  esperado: probando OTA ", "user": "alejo"}))
+    assert r["ack_note"] == "esperado: probando OTA"
+    assert [e["detail"] for e in api_events() if e["type"] == "ack"] == [{"user": "alejo", "note": "esperado: probando OTA"}]
+    assert DeviceRegistry(dev_dir=str(log.parent))._build_device_info("ttyUSB0").ack_note == "esperado: probando OTA"
+    # el ACK siguiente sin nota la borra: la nota es la del último ACK
+    r = run(api.patch_device(MAC, {"ack": True, "user": "alejo"}))
+    assert r["ack_note"] is None and [e["detail"] for e in api_events() if e["type"] == "ack"][-1] == {"user": "alejo"}
+    assert DeviceRegistry(dev_dir=str(log.parent))._build_device_info("ttyUSB0").ack_note is None
+
+
+@pytest.mark.parametrize("body", [{"ack_note": "sin ack"}, {"ack": True, "ack_note": "a\nb"},
+                                  {"ack": True, "ack_note": "x" * 201}, {"ack": True, "ack_note": 3}])
+def test_patch_ack_note_is_validated(body):
+    board()
+    registered()
+    with pytest.raises(HTTPException) as e:
+        run(api.patch_device(MAC, body))
+    assert err(e) == (400, "bad_request")
+
+
 def test_patch_ack_must_be_true():
     board()
     registered()
