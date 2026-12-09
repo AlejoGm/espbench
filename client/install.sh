@@ -17,9 +17,6 @@ if [ "${ESPBENCH_SKIP_PIP:-0}" != "1" ]; then
     echo "[install] Instalando dependencias..."
     "$VENV/bin/pip" install --quiet --upgrade pip
     "$VENV/bin/pip" install --quiet -r "$SCRIPT_DIR/requirements.txt"
-    # Opcional (D15): `espbench login` guarda la clave en el Llavero / Administrador de credenciales / Secret Service.
-    # Sin keyring, va a ~/.config/espbench.json (600).
-    "$VENV/bin/pip" install --quiet keyring || echo "aviso: no se pudo instalar keyring; la clave irá a ~/.config/espbench.json" >&2
 fi
 
 # El CLI no tiene dependencias (urllib): el wrapper usa el python del venv igual,

@@ -123,7 +123,6 @@
             return '<option value="' + r + '"' + (r === cur ? ' selected' : '') + '>' + r + '</option>';
         }).join('') + '</select>';
     }
-    var showKey = EBApp.showKey;     // la clave una vez, con cómo guardarla (app.js; también la usa el perfil)
 
     // El nombre y el avatar de otro (admin): el mismo editor del perfil, en un modal. Las prefs son de cada uno.
     function editProfile(user) {
@@ -147,20 +146,16 @@
                 me.innerHTML = '<div class="setting"><i class="ti ti-user" aria-hidden="true"></i><div class="tx"><b>Sin usuario</b>' +
                     '<span>' + (ts ? 'Te vemos por Tailscale como ' + esc(ts.login) + (v.state === 'pending' ? ': tu pedido de acceso está pendiente' : ': pedí acceso arriba') + '. ' : '') +
                     (w.mode ? 'El master tiene usuarios (mode ' + esc(w.mode) + ')' + (w.login ? ': hace falta entrar para ver los benches' : '') :
-                              'Este master todavía no tiene users.json') + '</span></div>' +
-                    '<button class="pill sm" id="login">Entrar con clave</button></div>';
-                document.getElementById('login').onclick = function() { EBAuth.ask(); };
+                              'Este master todavía no tiene users.json') +
+                    (ts ? '' : '. Se entra por Tailscale: abrí el master desde un equipo de la tailnet') + '</span></div></div>';
                 list.innerHTML = '';
                 return;
             }
-            var how = w.via === 'tailscale' ? 'por Tailscale (' + esc((ts || {}).login || '') + ')' : 'con clave';
+            var how = w.via === 'tailscale' ? 'por Tailscale (' + esc((ts || {}).login || '') + ')' : (w.via === 'master' ? 'por el master' : esc(w.via || ''));
             me.innerHTML = '<div class="setting">' + EB.avatarHtml(u) + '<div class="tx"><b>' + esc(u) + '</b><span>' +
-                (w.role ? 'Rol ' + esc(w.role) : (w.error ? 'La clave guardada no vale en este master' : 'Sin rol en este master')) +
+                (w.role ? 'Rol ' + esc(w.role) : 'Sin rol en este master') +
                 ' · ' + how + (w.mode ? ' · mode ' + esc(w.mode) : '') + '</span></div>' +
-                '<a class="pill sm" href="/perfil"><i class="ti ti-user-circle" aria-hidden="true"></i>Mi perfil</a>' +
-                (EBAuth.login() ? '<button class="pill sm" id="logout">Salir</button>' : '') + '</div>';
-            var lo = document.getElementById('logout');
-            if (lo) lo.onclick = function() { EBAuth.logout(); };
+                '<a class="pill sm" href="/perfil"><i class="ti ti-user-circle" aria-hidden="true"></i>Mi perfil</a></div>';
             if (w.role !== 'admin') { list.innerHTML = ''; return; }
             Promise.all([fetch('/api/users').then(function(r) { return r.ok ? r.json() : null; }).then(function(x) { usersDoc = x; return x; }),
                          fetch('/api/access/requests').then(function(r) { return r.ok ? r.json() : {requests: []}; })]).then(function(res) {
@@ -190,7 +185,6 @@
                             (x.system ? '<span class="dim">bench-master</span>' :
                                 roleSelect(x.role, 'data-act="role"' + (x.me ? ' disabled title="Lo cambia otro admin"' : '')) +
                                 '<button class="pill sm" data-act="profile" title="Nombre para mostrar y avatar"><i class="ti ti-user-circle" aria-hidden="true"></i>Perfil</button>' +
-                                '<button class="pill sm" data-act="key" title="Regenerar la clave (para el CLI y los agentes)"><i class="ti ti-key" aria-hidden="true"></i>Clave</button>' +
                                 (x.me ? '' : '<button class="icon-btn" data-act="rm" title="Borrar"><i class="ti ti-trash"></i></button>')) +
                             '</div>';
                     }).join(''));
@@ -231,19 +225,6 @@
         }
         var user = row && row.dataset.user;
         if (act === 'profile') { editProfile(user); return; }
-        if (act === 'key') {
-            EBUi.modal({title: 'Regenerar la clave de ' + user, html: 'La clave anterior deja de valer (el CLI y los agentes que la usen). En el navegador y en los benches nuevos, Tailscale alcanza.',
-                actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Regenerar', icon: 'key', primary: true}],
-                onAction: function(id, m) {
-                    if (id !== 'go') return;
-                    api('POST', '/api/users/' + encodeURIComponent(user) + '/reset-key').then(function(res) {
-                        m.close();
-                        if (!res[0]) { fail('Clave', res); return; }
-                        showKey(user, res[2].key);
-                    });
-                    return false;
-                }});
-        }
         if (act === 'rm') {
             EBUi.modal({title: 'Borrar ' + user, html: user + ' deja de poder entrar (en el master y en todos los benches).',
                 actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Borrar', icon: 'trash', danger: true}],

@@ -98,11 +98,12 @@ FEATURES = (
     "test",          # espbench test (/api/device/{tty}/test, /api/board/{key}/test)
     "logcat",        # /api/log-categories
     "reserve",       # /api/device/{tty}/reserve y release
-    "users",         # usuarios (F1): Bearer usuario:clave, /api/whoami, /api/users, /api/ws-ticket
+    "users",         # usuarios (F1): /api/whoami, /api/users, /api/ws-ticket (personas por Tailscale)
     "sessions",      # sesiones de agente (F2): X-Espbench-Session, /api/sessions, lock_kind/lock_session, handoff_note
     "note-life",     # la nota se va con la reserva; note_ttl_s / note_keep; note_expires / note_on_release
     "hold",          # lock de espera de la cola (D11): /api/device/{tty}/hold
     "tailscale",     # identidad por Tailscale y On-Behalf del master (D15): el master puede escribirle por una persona
+    "tailscale-only",  # las personas solo por Tailscale: un Bearer usuario:clave de persona es 401 (2026-12-09)
     "master-adopt",  # PUT /api/users: adopta el users.json de bench-master (tag:benchmaster) sin import a mano
 )
 
@@ -147,14 +148,15 @@ def _users_info() -> Optional[dict]:
 
 ws_tickets = auth.WsTickets()
 # D15: la persona detrás de cada pedido por Tailscale (whois de la IP del que llama). ESPBENCH_TAILSCALE_ID=off la
-# apaga. Si tailscaled no contesta, sin identidad: todo sigue con claves.
+# apaga. Si tailscaled no contesta, sin identidad: las personas quedan anónimas (las claves son solo del sistema).
 auth.tailscale = tsid.from_env()
 
 
 @app.get("/api/whoami")
 async def whoami(authorization: Optional[str] = Header(None), request: Request = None):
-    """Quién es el pedido: principal, rol, cómo se identificó (`auth`: user | token | null) y el `mode` del bench.
-    Sin credencial contesta igual (anónimo); con una credencial que no vale, 401."""
+    """Quién es el pedido: principal, rol, cómo se identificó (`auth`: user | token | null; `via`: tailscale | key |
+    master | token), la persona de Tailscale y el `mode` del bench. Sin credencial contesta igual (anónimo); con una
+    que no vale (una clave de persona, de antes), 401."""
     ident = _who(authorization, request, "read") if _mode_required() else _identify_http(authorization, request)
     return {"ok": True, **ident.public()}
 
@@ -192,8 +194,8 @@ async def get_users(authorization: Optional[str] = Header(None), request: Reques
 async def put_users(body: dict = Body(...), authorization: Optional[str] = Header(None), request: Request = None):
     """Reemplaza users.json entero (`espbench users push`). Rol admin del archivo que ya hay (o el api_token). Solo
     si `version` es mayor que la del bench (409 stale_version si no: un push viejo no pisa uno nuevo).
-    Bootstrap, sin users.json: con el api_token si el bench lo tiene; si no, el Bearer tiene que ser un admin (o el
-    usuario `master` de bench-master, D15) del archivo que llega.
+    Bootstrap, sin users.json: con el api_token si el bench lo tiene; si no, bench-master (su cuenta `master` del
+    archivo que llega, con su clave) o una persona que ese archivo hace admin, por Tailscale (D15).
     Adopción (auth.adopt_by_master): un users.json sin usuario de rol `master` acepta el del master si el pedido viene
     de un equipo con `tag:benchmaster` y el Bearer es el `master` del archivo que llega (sin import a mano)."""
     try:
@@ -218,16 +220,7 @@ async def put_users(body: dict = Body(...), authorization: Optional[str] = Heade
         if ident.method != "token":
             if ident.has_token:
                 _fail(401, "auth", "sin users.json, el primer push va con el token de la API de este bench")
-            value = auth.bearer_value(authorization if isinstance(authorization, str) else None) or ""
-            name, _, key = value.partition(":")
-            try:
-                boot = auth.check_user(new, name, key)
-            except auth.Denied as e:
-                _fail(401, "auth", f"sin users.json en el bench, el push va como un admin del archivo que se sube: "
-                                   f"{e.message}")
-            if boot.role not in ("admin", "master"):
-                _fail(403, "forbidden", f"{name} no es admin (ni bench-master) en el archivo que se sube")
-            ident = boot
+            ident = _bootstrap_pusher(new, authorization, request, ident)
     try:
         doc = users.replace(new, by=ident.principal)
     except users.StaleVersion as e:
@@ -235,6 +228,30 @@ async def put_users(body: dict = Body(...), authorization: Optional[str] = Heade
     except OSError as e:
         _fail(500, "unexpected", f"no se pudo escribir users.json: {e}")
     return {"ok": True, "version": doc["version"], "mode": doc["mode"], "users": len(doc["users"])}
+
+
+def _bootstrap_pusher(new: dict, authorization, request, ident: auth.Identity) -> auth.Identity:
+    """Sin users.json en el bench: quién sube el primero. bench-master con la clave de su cuenta (rol master) del
+    archivo que llega, o una persona que ese archivo hace admin y que Tailscale reconoce (ident.person)."""
+    value = auth.bearer_value(authorization if isinstance(authorization, str) else None) or ""
+    if value:
+        name, _, key = value.partition(":")
+        try:
+            boot = auth.check_user(new, name, key)
+        except auth.Denied as e:
+            _fail(401, "auth", f"sin users.json en el bench, el push va como bench-master del archivo que se sube: "
+                               f"{e.message}")
+        if boot.role != "master":
+            _fail(403, "forbidden", f"{name} no es bench-master en el archivo que se sube")
+        return boot
+    name = common.user_by_tailscale(new, ident.person.login) if ident.person else None
+    entry = new["users"].get(name) if name else None
+    if entry is None or entry.get("disabled"):
+        _fail(401, "auth", "sin users.json en el bench, el primer push lo hace bench-master o un admin del archivo "
+                           "que se sube, reconocido por Tailscale")
+    if entry["role"] != "admin":
+        _fail(403, "forbidden", f"{name} no es admin en el archivo que se sube")
+    return auth.Identity("user", user=name, role="admin", via="tailscale", person=ident.person)
 
 
 @app.get("/api/devices")
@@ -338,7 +355,7 @@ def _creds(body: dict, required: bool = True):
     user = str(body.get("lock_user") or "").strip()
     token = str(body.get("lock_token") or "").strip()
     if required and (not user or not token):
-        _fail(400, "bad_request", "lock_user y lock_token requeridos (o un usuario: Bearer <usuario>:<clave>)")
+        _fail(400, "bad_request", "lock_user y lock_token requeridos (o un usuario, reconocido por Tailscale)")
     if any(v and not locks.valid_credential(v) for v in (user, token)):
         _fail(400, "bad_request", "lock_user y lock_token no pueden tener saltos de línea (ni ser '~auth')")
     return user, token
@@ -892,7 +909,7 @@ async def session_heartbeat(sid: str, body: Optional[dict] = Body(None), authori
     """`espbench agent ping`: la sesión sigue viva (la registra si es nueva). Solo el principal de la sesión."""
     ident = _who(authorization, request, "write")
     if not ident.is_user:
-        _fail(401, "auth", "las sesiones son de un usuario: Authorization: Bearer <usuario>:<clave> (+ X-Espbench-Agent)")
+        _fail(401, "auth", "las sesiones son de un usuario, reconocido por Tailscale (+ X-Espbench-Agent)")
     body = body if isinstance(body, dict) else {}
     try:
         s = sessions.touch(sid, ident.principal, purpose=body.get("purpose"), host=body.get("host"))

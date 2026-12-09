@@ -1,6 +1,6 @@
 """
-profile.py — el perfil de cada usuario en bench-master (docs/specs/bench-v3.md §11): avatar, nombre para mostrar,
-generar su propia clave y las preferencias que lo siguen entre equipos.
+profile.py — el perfil de cada usuario en bench-master (docs/specs/bench-v3.md §11): avatar, nombre para mostrar y
+las preferencias que lo siguen entre equipos. Sin claves: las personas entran por Tailscale (2026-12-09).
 
 - **name y avatar** van a users.json (la copia canónica del master, `People.profile`): suben la versión y se reparten
   a los benches como cualquier cambio de usuarios. Así el muñequito elegido se ve igual en el master y en el
@@ -12,7 +12,6 @@ generar su propia clave y las preferencias que lo siguen entre equipos.
 Rutas (`install`):
   GET   /api/me                      el propio usuario: name, avatar, rol, logins de Tailscale, cómo entró, prefs
   PATCH /api/me                      {name?, avatar? (null = el automático), prefs? (parcial)}
-  POST  /api/me/reset-key            clave nueva para el CLI y los agentes (se muestra una vez)
   PATCH /api/users/{name}/profile    un admin: name y avatar de otro
 """
 import json
@@ -172,7 +171,7 @@ def install(app, people, who: Callable, users) -> PrefsStore:
     async def me_or_401(request) -> dict:
         w = await who(request)
         if w is None:
-            fail(401, "auth", "hace falta un usuario (Tailscale o Authorization: Bearer <usuario>:<clave>)")
+            fail(401, "auth", "hace falta un usuario, reconocido por Tailscale")
         if w["role"] not in PERSON_ROLES:
             fail(403, "forbidden", f"{w['user']} es un usuario de sistema ({w['role']}): no tiene perfil")
         return w
@@ -194,7 +193,7 @@ def install(app, people, who: Callable, users) -> PrefsStore:
                 "name": entry.get("name"), "avatar": entry.get("avatar"),
                 "tailscale": entry.get("tailscale") or [],
                 "tailscale_now": person.public() if person is not None else None,
-                "has_key": bool(entry.get("key_sha256")), "version": doc.get("version"),
+                "version": doc.get("version"),
                 "prefs": store.get(w["user"]), "prefs_saved": store.has(w["user"])}
 
     async def set_profile(name: str, by: str, body: dict) -> dict:
@@ -235,26 +234,12 @@ def install(app, people, who: Callable, users) -> PrefsStore:
         out = await set_profile(w["user"], w["user"], body)
         return dict(view(w), **out)
 
-    @app.post("/api/me/reset-key")
-    async def reset_my_key(request: Request):
-        """Self-service: una clave nueva para el CLI y los agentes fuera de Tailscale. La anterior deja de valer.
-        Desde un agente no (se quedaría sin la clave con la que habla)."""
-        w = await me_or_401(request)
-        if w.get("agent"):
-            fail(409, "bad_request", "la clave se genera desde el navegador, no desde un agente")
-        try:
-            doc, key = people.change("reset", w["user"], w["user"])
-        except AccessError as e:
-            fail(e.status, e.error, e.message)
-        return {"ok": True, "user": w["user"], "key": key, "version": doc["version"],
-                "pushed": await people.push_all()}
-
     @app.patch("/api/users/{name}/profile")
     async def patch_user_profile(name: str, request: Request):
         """Un admin cambia el nombre y el avatar de otro (Ajustes → Usuarios). Las prefs son de cada uno: no."""
         w = await who(request)
         if w is None:
-            fail(401, "auth", "hace falta un admin (Tailscale o Authorization: Bearer <usuario>:<clave>)")
+            fail(401, "auth", "hace falta un admin, reconocido por Tailscale")
         if w["role"] != "admin":
             fail(403, "forbidden", f"{w['user']} no es admin")
         body = await body_of(request)

@@ -7,10 +7,11 @@ Spec: docs/specs/agents-cli.md §8. Sin input(), sin rich, sin print: los
 mensajes de progreso van a un callback (`log`). HTTP con urllib (sin
 dependencias). Corre en la Mac del dev: Python 3.9+.
 
-- Config: flags > env (ESPBENCH_HOST, ESPBENCH_TOKEN, ESPBENCH_USER, ESPBENCH_KEY,
-  ESPBENCH_AGENT, ESPBENCH_LOCK_TOKEN) > ~/.config/espbench.json (perfiles) > .flashcfg.json.
-  Con `user` + `key` (usuarios del bench, docs/specs/bench-v3.md §4): todo pedido va con
-  `Authorization: Bearer user:key` (+ `X-Espbench-Agent`); sin ellos, el par lock_user/lock_token.
+- Config: flags > env (ESPBENCH_HOST, ESPBENCH_TOKEN, ESPBENCH_USER, ESPBENCH_AGENT,
+  ESPBENCH_LOCK_TOKEN) > ~/.config/espbench.json (perfiles) > .flashcfg.json.
+  Con `user` (docs/specs/bench-v3.md §10, D15): el bench reconoce a la persona por Tailscale y todo
+  pedido va sin Authorization, con `X-Espbench-Agent`/`X-Espbench-Session`. No hay clave: una `key` en
+  el entorno o en la config se ignora con un aviso (2026-12-09). Sin usuario, el par lock_user/lock_token.
 - Client.resolve(name): device_key, SN, MAC o tty, vía /api/devices.
 - Client.read_range(...): rango del log con la espera del lado del cliente
   (poll desde `end`, `idle:`, `--for`, `--timeout`, eco). El `until` lo evalúa
@@ -24,7 +25,6 @@ Los errores llevan `error` estable (el contrato, §8.3) y su exit code.
 """
 import dataclasses
 import difflib
-import hashlib
 import json
 import os
 import pathlib
@@ -186,8 +186,7 @@ def _flashcfg_remote(cfg: dict, device: Optional[str]) -> dict:
 class Config:
     host: Optional[str] = None
     token: str = ""
-    user: str = ""                  # usuario del bench (users.json) — con key, reemplaza al par y al token
-    key: str = ""
+    user: str = ""                  # usuario del bench (users.json): el bench lo reconoce por Tailscale (D15)
     agent: str = ""                 # el pedido lo hace un agente del usuario: principal user/agent
     session: str = ""               # sesión de agente (F2, `espbench agent start`): sus locks mueren con ella
     purpose: str = ""               # para qué es la sesión (lo muestra el master)
@@ -199,9 +198,10 @@ class Config:
     sources: dict = dataclasses.field(default_factory=dict)       # campo → de dónde salió
     config_path: Optional[pathlib.Path] = None                     # ~/.config/espbench.json (o ESPBENCH_CONFIG)
 
-    FIELDS = ("host", "token", "user", "key", "agent", "session", "purpose", "lock_user", "lock_token")
-    # ESPBENCH_USER es el usuario y, sin ESPBENCH_KEY, sigue siendo el lock_user de antes (con ESPBENCH_LOCK_TOKEN).
-    ENV = {"host": "ESPBENCH_HOST", "token": "ESPBENCH_TOKEN", "user": "ESPBENCH_USER", "key": "ESPBENCH_KEY",
+    FIELDS = ("host", "token", "user", "agent", "session", "purpose", "lock_user", "lock_token")
+    # ESPBENCH_USER es el usuario (por Tailscale) y también el lock_user de antes (con ESPBENCH_LOCK_TOKEN, para un
+    # bench sin users.json).
+    ENV = {"host": "ESPBENCH_HOST", "token": "ESPBENCH_TOKEN", "user": "ESPBENCH_USER",
            "agent": "ESPBENCH_AGENT", "session": "ESPBENCH_SESSION", "purpose": "ESPBENCH_PURPOSE",
            "lock_user": "ESPBENCH_USER", "lock_token": "ESPBENCH_LOCK_TOKEN"}
 
@@ -240,10 +240,13 @@ class Config:
         if (out.host or "").lower() == "auto":      # "host": "auto" = buscar la placa en los benches
             out.host = None
             out.sources["host"] = "auto"
-        if out.user and not out.key and not out.lock_token:
-            key = keyring_get(out.user, env)        # D15: `espbench login` la guardó en el Llavero / Secret Service
-            if key:
-                out.key, out.sources["key"] = key, "keyring"
+        raw = [("ESPBENCH_KEY", env.get("ESPBENCH_KEY")), ("user_config", ucfg.get("key")),
+               (".flashcfg.json", _flashcfg_remote(fcfg, device).get("key"))]
+        if profile is not None and isinstance(profiles[profile], dict):
+            raw.insert(1, (f"profile:{profile}", profiles[profile].get("key")))
+        stale = [src for src, v in raw if v not in (None, "")]
+        if stale:
+            _warn_key_ignored(stale, ucfg_path)
         out.config_path = ucfg_path
         return out
 
@@ -270,29 +273,25 @@ class Config:
         return urllib.parse.urlsplit(self.base_url).hostname or ""
 
     @property
-    def authenticated(self) -> bool:
-        """Hay usuario y clave: los pedidos van como ese usuario (o su agente)."""
-        return bool(self.user and self.key)
-
-    @property
     def principal(self) -> str:
         return f"{self.user}/{self.agent}" if self.agent else self.user
 
     @property
     def tailscale_mode(self) -> bool:
-        """Usuario sin clave ni lock_token (D15): el bench sabe quién soy por Tailscale (whois)."""
-        return bool(self.user and not self.key and not self.lock_token)
+        """Con usuario, el bench sabe quién soy por Tailscale (whois de la IP, D15): el pedido va sin Authorization y
+        con el agente y la sesión. Un par lock_user/lock_token (el de un .flashcfg.json de proyecto) no lo apaga: va
+        también, para un bench sin users.json."""
+        return bool(self.user)
 
     @property
     def me(self) -> str:
-        """Cómo figuro como dueño de un lock: el principal con usuario (por clave o por Tailscale); si no, el
-        lock_user."""
-        return self.principal if (self.authenticated or self.tailscale_mode) else self.lock_user
+        """Cómo figuro como dueño de un lock: el principal con usuario; si no, el lock_user."""
+        return self.principal if self.tailscale_mode else self.lock_user
 
     def authorization(self) -> Optional[str]:
-        if self.authenticated:
-            return f"Bearer {self.user}:{self.key}"
-        if self.token:
+        """Solo el token de la API, y solo sin usuario: con usuario el bench me reconoce por Tailscale, y un token
+        (viejo, o de admin heredado) me haría pasar por otro o daría `auth` en todos lados."""
+        if self.token and not self.tailscale_mode:
             return f"Bearer {self.token}"
         return None
 
@@ -301,20 +300,17 @@ class Config:
         auth = self.authorization()
         if auth:
             out["Authorization"] = auth
-        identified = self.authenticated or self.tailscale_mode     # por clave o por Tailscale (D15)
-        if identified and self.agent:
+        if self.tailscale_mode and self.agent:
             out["X-Espbench-Agent"] = self.agent
-        if identified and self.session:
+        if self.tailscale_mode and self.session:
             out["X-Espbench-Session"] = self.session
             if self.purpose:
                 out["X-Espbench-Purpose"] = self.purpose[:120]
         return out
 
     def creds(self) -> dict:
-        """El par del lock. Con usuario, uno derivado de la clave (principal + hash): un bench con users.json lo
-        ignora (manda el Bearer) y uno sin usuarios lo usa como el par de siempre."""
-        if self.authenticated:
-            return {"lock_user": self.principal, "lock_token": derived_lock_token(self.user, self.key)}
+        """El par del lock (lock_user/lock_token), si está configurado. Un bench con users.json que me reconoce por
+        Tailscale lo ignora; uno sin usuarios lo usa como siempre."""
         if not self.lock_user or not self.lock_token:
             return {}
         return {"lock_user": self.lock_user, "lock_token": self.lock_token}
@@ -324,53 +320,34 @@ class Config:
         if not c and self.tailscale_mode:
             return {}                               # el bench me reconoce por Tailscale: no hace falta el par
         if not c:
-            raise EspbenchError("bad_request", f"{what} necesita usuario y clave (ESPBENCH_USER / ESPBENCH_KEY, o "
-                                               "user/key en ~/.config/espbench.json) o el par lock_user/lock_token "
-                                               "(ESPBENCH_LOCK_TOKEN, perfil o remote de .flashcfg.json)")
+            raise EspbenchError("bad_request", f"{what} necesita tu usuario (ESPBENCH_USER o user en "
+                                               "~/.config/espbench.json: el bench te reconoce por Tailscale) o el par "
+                                               "lock_user/lock_token (ESPBENCH_LOCK_TOKEN, perfil o remote de "
+                                               ".flashcfg.json)")
         return c
 
 
-# ---------- la clave en el almacén del sistema (D15: espbench login) ----------
+# ---------- la clave de antes (se ignora) ----------
 
-KEYRING_SERVICE = "espbench"
-
-
-def _keyring(env=None):
-    """La librería keyring (Llavero en Mac, Administrador de credenciales en Windows, Secret Service en Linux), o
-    None si no está instalada o ESPBENCH_KEYRING=off (los tests)."""
-    for e in (os.environ, env or {}):
-        if str(e.get("ESPBENCH_KEYRING", "")).lower() in ("off", "0", "no"):
-            return None
-    try:
-        import keyring
-    except Exception:
-        return None
-    return keyring
+_KEY_WARNED = False
 
 
-def keyring_get(user: str, env=None) -> Optional[str]:
-    kr = _keyring(env)
-    if kr is None:
-        return None
-    try:
-        return kr.get_password(KEYRING_SERVICE, user) or None
-    except Exception:
-        return None
+def _warn(msg: str) -> None:
+    sys.stderr.write(f"espbench: aviso: {msg}\n")
 
 
-def save_key(user: str, key: str, config_path: Optional[pathlib.Path] = None, env=None) -> str:
-    """Guarda la clave: en el almacén del sistema (keyring) si se puede; si no, en ~/.config/espbench.json (600).
-    El usuario va siempre al archivo (así el CLI sabe quién es). Devuelve dónde quedó: keyring | file."""
-    where = "file"
-    kr = _keyring(env)
-    if kr is not None:
-        try:
-            kr.set_password(KEYRING_SERVICE, user, key)
-            where = "keyring"
-        except Exception:
-            where = "file"
-    update_user_config({"user": user, "key": key if where == "file" else None}, config_path)
-    return where
+def _warn_key_ignored(sources: list, config_path: pathlib.Path) -> None:
+    """Una `key` (ESPBENCH_KEY, ~/.config/espbench.json, un perfil, .flashcfg.json) ya no se manda: las personas
+    entran por Tailscale (2026-12-09). Se avisa una sola vez por proceso, sin mostrar la clave."""
+    global _KEY_WARNED
+    if _KEY_WARNED:
+        return
+    _KEY_WARNED = True
+    where = ", ".join(dict.fromkeys(s if s in ("ESPBENCH_KEY", ".flashcfg.json") else
+                                    (f"{config_path}" if s == "user_config" else f"{config_path} ({s})")
+                                    for s in sources))
+    _warn(f"la clave de {where} se ignora: los benches te reconocen por Tailscale con ESPBENCH_USER (y "
+          "ESPBENCH_AGENT para un agente). Sacala de ahí para no ver este aviso.")
 
 
 def update_user_config(values: dict, config_path: Optional[pathlib.Path] = None) -> pathlib.Path:
@@ -390,11 +367,6 @@ def update_user_config(values: dict, config_path: Optional[pathlib.Path] = None)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     return path
-
-
-def derived_lock_token(user: str, key: str) -> str:
-    """lock_token estable a partir de la clave (para benches sin users.json): no la revela."""
-    return "k-" + hashlib.sha256(f"espbench-lock:{user}:{key}".encode("utf-8")).hexdigest()[:24]
 
 
 # ---------- placas ----------
@@ -598,8 +570,8 @@ class Benches:
                  scan: Optional[Callable] = None, ttl_s: Optional[float] = None, why: Optional[Callable] = None,
                  config: Optional["Config"] = None):
         self.cache_path = pathlib.Path(state_dir or default_state_dir()) / "benches.json"
-        # Con usuario, /api/devices de cada bench va con el Bearer (un bench en mode required no lo da sin él)
-        self._get_json = bench_discovery.authed_get_json(config.headers()) if config and config.authenticated else None
+        # Con usuario, /api/devices de cada bench va con el agente y la sesión (a la persona la ve por Tailscale)
+        self._get_json = bench_discovery.authed_get_json(config.headers()) if config and config.tailscale_mode else None
         self._why = why or bench_discovery.diagnose
         self.only = only
         self._scan = scan or bench_discovery.scan_cached
@@ -820,11 +792,10 @@ def flash_one(remote_cfg: dict, artifact: pathlib.Path, digest: str, size: int,
 
     lock_user = str(remote_cfg.get("lock_user") or "").strip()
     lock_token = str(remote_cfg.get("lock_token") or "").strip()
-    user = str(remote_cfg.get("user") or "").strip()
-    key = str(remote_cfg.get("key") or "").strip()
-    tailscale = bool(remote_cfg.get("tailscale"))     # D15: sin clave ni par, el bench me reconoce por la IP
-    if not (user and key) and (not lock_user or not lock_token) and not tailscale:
-        return {"ok": False, "name": name, "error": "falta user/key (o lock_user/lock_token) en config", "logs": logs}
+    tailscale = bool(remote_cfg.get("tailscale"))     # D15: con usuario, el bench me reconoce por la IP del socket
+    if (not lock_user or not lock_token) and not tailscale:
+        return {"ok": False, "name": name, "logs": logs,
+                "error": "falta tu usuario (ESPBENCH_USER: el bench te reconoce por Tailscale) o lock_user/lock_token"}
 
     token = str(remote_cfg.get("token", ""))
     host = remote_cfg["host"]
@@ -837,9 +808,7 @@ def flash_one(remote_cfg: dict, artifact: pathlib.Path, digest: str, size: int,
         "lock_user": lock_user, "lock_token": lock_token,
         "stream": True,
     }
-    if user and key:        # usuario del bench: reemplaza al token y al par (un bench sin users.json usa el par)
-        header.update(user=user, key=key)
-    if (user and key) or tailscale:     # el agente y la sesión van con la clave o con la persona de Tailscale
+    if tailscale:           # el agente y la sesión van con la persona de Tailscale
         if remote_cfg.get("agent"):
             header["agent"] = str(remote_cfg["agent"])
         if remote_cfg.get("session"):
@@ -1056,7 +1025,7 @@ class Client:
         if data is not None:
             headers["Content-Type"] = "application/json"
         headers.update(self.config.headers())
-        if self.config.authenticated and self.config.session:
+        if self.config.tailscale_mode and self.config.session:
             self._note_session_host()
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
@@ -1656,10 +1625,7 @@ class Client:
         try:
             remote = {"name": board.label, "host": self.config.hostname, "port": board.port_tcp,
                       "token": self.config.token, **creds}
-            if self.config.authenticated:
-                remote.update(user=self.config.user, key=self.config.key, agent=self.config.agent or None,
-                              session=self.config.session or None)
-            elif self.config.tailscale_mode:
+            if self.config.tailscale_mode:
                 remote.update(tailscale=True, agent=self.config.agent or None, session=self.config.session or None)
             resp = flash_one(remote, artifact, sha256_file(artifact), artifact.stat().st_size,
                              time.strftime("job_%Y%m%d_%H%M%S"), chip, baud, encrypt, erase,

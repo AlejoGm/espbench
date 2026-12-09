@@ -2,9 +2,10 @@
 people.py — las personas en bench-master (docs/specs/bench-v3.md §10, D15): quién es cada uno por Tailscale, pedir
 acceso y aprobarlo, y el master como dueño de users.json (lo reparte a los benches).
 
-- **Quién es** (`who`): `Authorization: Bearer usuario:clave` contra la copia del master; si no, la persona de
-  Tailscale (tsid: headers de `tailscale serve` si el pedido viene del propio nodo, whois si viene de otra IP de la
-  tailnet) buscada en el `tailscale: [logins]` de users.json.
+- **Quién es** (`who`): la persona de Tailscale (tsid: headers de `tailscale serve` si el pedido viene del propio
+  nodo, whois si viene de otra IP de la tailnet) buscada en el `tailscale: [logins]` de users.json. Un Bearer
+  `usuario:clave` vale solo para una cuenta de sistema (master, archiver, scheduler); el de una persona no
+  (2026-12-09: solo Tailscale).
 - **Pedir acceso**: una persona de Tailscale sin usuario pide uno (`request_access`: usuario propuesto, por defecto la
   parte local del login). Pendientes en `access_requests.json`, al lado del users.json del master. Un admin aprueba
   (con rol) o rechaza; al aprobar, el usuario entra al users.json con su login de Tailscale y sin clave.
@@ -78,7 +79,8 @@ class People:
         return self.tailscale.identify(peer, headers)
 
     def who(self, headers, peer: Optional[str]) -> Optional[dict]:
-        """{user, role, agent, via: key|tailscale, person} o None. headers: nombres en minúsculas."""
+        """{user, role, agent, via: key|tailscale, person} o None. headers: nombres en minúsculas. `key` es solo una
+        cuenta de sistema: un Bearer de persona da None (MasterUsers.verify)."""
         authz = headers.get("authorization")
         agent = (headers.get("x-espbench-agent") or "").strip() or None
         if authz:

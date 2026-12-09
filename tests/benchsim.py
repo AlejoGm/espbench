@@ -298,8 +298,10 @@ class _Handler(BaseHTTPRequestHandler):
         query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query).items()}
         parts = [urllib.parse.unquote(p) for p in url.path.strip("/").split("/")]
         auth = self.headers.get("Authorization")
-        # Lo que los handlers leen del Request: X-Espbench-Agent (sin client: el host no se usa como usuario)
-        self.req = types.SimpleNamespace(headers={k.lower(): v for k, v in self.headers.items()}, client=None)
+        # Lo que los handlers leen del Request: los headers (X-Espbench-Agent...) y la IP del que llama, como uvicorn
+        # (D15: la persona de Tailscale sale de ahí; sin un whois falso instalado, nadie)
+        self.req = types.SimpleNamespace(headers={k.lower(): v for k, v in self.headers.items()},
+                                         client=types.SimpleNamespace(host=self.client_address[0]))
         body = None
         if method in ("POST", "PATCH", "PUT"):
             n = int(self.headers.get("Content-Length") or 0)
@@ -323,7 +325,8 @@ class _Handler(BaseHTTPRequestHandler):
             api.auth.require_http(self.req, "read")
         if parts[:1] == ["api"] and self.command in ("GET", "HEAD"):       # heartbeat de la sesión en las lecturas
             api._RequireLogin._heartbeat({"headers": [(k.lower().encode("latin-1"), v.encode("latin-1"))
-                                                      for k, v in self.headers.items()]})
+                                                      for k, v in self.headers.items()],
+                                          "client": (self.client_address[0], self.client_address[1])})
 
     def _route(self, method, parts, query, body, auth):
         req = self.req

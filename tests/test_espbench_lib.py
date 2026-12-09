@@ -849,84 +849,81 @@ def test_locate_without_any_bench_says_why(tmp_path):
     assert e.value.error == "not_found" and "no se encontró ningún bench. Tailscale caído" in e.value.message
 
 
-# ---------- usuarios (spec bench-v3 §4.2/§4.8): user/key/agent en vez del par ----------
+# ---------- usuarios (spec bench-v3 §4.8 y §10): la persona por Tailscale, ESPBENCH_USER + ESPBENCH_AGENT ----------
 
-def bench_users(mode="optional", **roles) -> dict:
-    import common
-    doc = common.empty_users_doc(mode)
-    keys = {}
-    for name, role in roles.items():
-        doc, keys[name] = common.users_change(doc, "add", name, role)
+def bench_users(mode="optional", **roles):
+    """users.json del bench simulado con las personas por Tailscale (tests/tailnet.py)."""
+    from tests.tailnet import Tailnet
+    return _write_users(Tailnet().users_doc(mode, **roles).doc)
+
+
+def _write_users(doc):
     paths.users_file().parent.mkdir(parents=True, exist_ok=True)
     paths.users_file().write_text(json.dumps(doc))
-    return keys
+    return doc
 
 
-def user_client(bench, tmp_path, user, key, agent="", state="state") -> lib.Client:
-    env = {"ESPBENCH_USER": user, "ESPBENCH_KEY": key, "ESPBENCH_AGENT": agent}
+def user_client(bench, tmp_path, user, agent="", state="state", **env) -> lib.Client:
+    env = dict({"ESPBENCH_USER": user, "ESPBENCH_AGENT": agent}, **env)
     config = lib.Config.load(host=bench.host, env=env, cwd=tmp_path, user_config=tmp_path / "no-config.json")
     return lib.Client(config, poll_s=0.05, state_dir=tmp_path / state)
 
 
-def test_config_user_key_agent(tmp_path):
+def test_config_user_and_agent(tmp_path):
     ucfg = tmp_path / "espbench.json"
-    ucfg.write_text(json.dumps({"user": "alejo", "key": "k3y"}))
+    ucfg.write_text(json.dumps({"user": "alejo"}))
     c = lib.Config.load(host="pi", env={"ESPBENCH_AGENT": "ota"}, cwd=tmp_path, user_config=ucfg)
-    assert c.authenticated and c.principal == "alejo/ota" and c.me == "alejo/ota"
-    assert c.headers() == {"Authorization": "Bearer alejo:k3y", "X-Espbench-Agent": "ota"}
-    assert c.creds()["lock_user"] == "alejo/ota" and "k3y" not in c.creds()["lock_token"]
-    # ESPBENCH_USER sin clave: el lock_user de siempre (con ESPBENCH_LOCK_TOKEN)
+    assert c.tailscale_mode and c.principal == "alejo/ota" and c.me == "alejo/ota"
+    assert c.headers() == {"X-Espbench-Agent": "ota"}
+    assert c.creds() == {}
+    # ESPBENCH_USER con ESPBENCH_LOCK_TOKEN: también el par, para un bench sin users.json
     c = lib.Config.load(host="pi", env={"ESPBENCH_USER": "alejo", "ESPBENCH_LOCK_TOKEN": "t"}, cwd=tmp_path,
                         user_config=tmp_path / "x.json")
-    assert not c.authenticated and c.me == "alejo" and c.creds() == {"lock_user": "alejo", "lock_token": "t"}
+    assert c.me == "alejo" and c.creds() == {"lock_user": "alejo", "lock_token": "t"}
     assert c.headers() == {}
 
 
-def test_user_reserve_send_release_as_principal(bench, board, tmp_path):
-    keys = bench_users(alejo="user")
-    c = user_client(bench, tmp_path, "alejo", keys["alejo"], agent="ota")
+def test_user_reserve_send_release_as_principal(bench, board, tmp_path, monkeypatch):
+    from tests.tailnet import as_loopback
+    bench_users(alejo="user")
+    as_loopback(monkeypatch, "alejo")
+    c = user_client(bench, tmp_path, "alejo", agent="ota")
     b = c.resolve("sim-board", write=True)
     r = c.reserve(b, 600)
     assert r["user"] == "alejo/ota" and locks.read("ttyUSB0").token == locks.AUTH_TOKEN
     assert c.summarize(c.resolve("sim-board").info)["available"]          # la tengo yo
     c.send(b, "help")                                                       # require_reservation con principal
     w = c.whoami()
-    assert (w["principal"], w["role"], w["auth"]) == ("alejo/ota", "user", "user")
+    assert (w["principal"], w["role"], w["auth"], w["via"]) == ("alejo/ota", "user", "user", "tailscale")
     # un hermano no la toca; el usuario sí la libera
-    sib = user_client(bench, tmp_path, "alejo", keys["alejo"], agent="otro", state="s2")
+    sib = user_client(bench, tmp_path, "alejo", agent="otro", state="s2")
     with pytest.raises(lib.EspbenchError) as e:
         sib.send(sib.resolve("sim-board", write=True), "x")
     assert e.value.error == "locked"
-    owner = user_client(bench, tmp_path, "alejo", keys["alejo"], state="s3")
+    owner = user_client(bench, tmp_path, "alejo", state="s3")
     owner.release(owner.resolve("sim-board", write=True))
     assert locks.read("ttyUSB0") is None
 
 
-def test_user_flash_over_tcp(bench, board, tmp_path):
-    keys = bench_users(alejo="user")
-    c = user_client(bench, tmp_path, "alejo", keys["alejo"], agent="ci")
+def test_user_flash_over_tcp(bench, board, tmp_path, monkeypatch):
+    from tests.tailnet import as_loopback
+    bench_users(alejo="user")
+    as_loopback(monkeypatch, "alejo")
+    c = user_client(bench, tmp_path, "alejo", agent="ci")
     r = c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)
     assert r["ok"], r
     assert locks.read("ttyUSB0").user == "alejo/ci"
     ev = c.board_events("AABBCCDDEE01", types="flash")["events"][-1]
-    assert ev["detail"]["user"] == "alejo/ci" and ev["detail"]["auth"] == "user"
+    assert ev["detail"]["user"] == "alejo/ci" and ev["detail"]["auth"] == "tailscale"
 
 
 def test_tailscale_person_flashes_over_tcp_without_a_key(bench, board, tmp_path, monkeypatch):
     """D15: con ESPBENCH_USER + ESPBENCH_AGENT y sin clave, el flash TCP sale igual (el bench reconoce a la persona
     por la IP del socket) y el lock queda a nombre de usuario/agente. Antes el cliente lo cortaba en flash_one con
     "falta user/key" sin llegar a conectarse."""
-    import common
-    from server import auth, tsid
-    doc, _ = common.users_change(common.empty_users_doc(), "add", "alejo", tailscale=["alejo@sensify.com"],
-                                 with_key=False)
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
-    whois = {"127.0.0.1": {"Node": {"Tags": []}, "UserProfile": {"LoginName": "alejo@sensify.com"}}}
-    monkeypatch.setattr(auth, "tailscale", tsid.TailscaleIdentity(whois=whois.get, self_ips=lambda: set()))
-    # el bench simulado escucha en loopback: que 127.0.0.1 cuente como un nodo de la tailnet y no como el propio
-    monkeypatch.setattr(tsid, "in_tailnet", lambda ip: ip == "127.0.0.1")
-    monkeypatch.setattr(tsid, "_LOOPBACK", frozenset())
+    from tests.tailnet import as_loopback
+    bench_users(alejo="user")
+    as_loopback(monkeypatch, "alejo")
     env = {"ESPBENCH_USER": "alejo", "ESPBENCH_AGENT": "ci"}
     config = lib.Config.load(host=bench.host, env=env, cwd=tmp_path, user_config=tmp_path / "no-config.json")
     assert config.tailscale_mode
@@ -937,53 +934,68 @@ def test_tailscale_person_flashes_over_tcp_without_a_key(bench, board, tmp_path,
 
 
 def test_flash_one_without_credentials_still_fails_outside_tailscale(tmp_path):
-    """Sin par, sin clave y sin el modo Tailscale, flash_one sigue cortando antes de conectarse."""
+    """Sin par y sin usuario (el modo Tailscale), flash_one sigue cortando antes de conectarse."""
     art = lib.collect_artifact(make_build(tmp_path))
     r = lib.flash_one({"name": "x", "host": "127.0.0.1", "port": 1}, art, lib.sha256_file(art), art.stat().st_size,
                       "job_20261209_120000", "auto", 921600, False, False)
-    assert not r["ok"] and "falta user/key" in r["error"]
+    assert not r["ok"] and "ESPBENCH_USER" in r["error"]
 
 
-def test_wrong_key_is_auth(bench, board, tmp_path):
+def test_a_stale_key_is_ignored_and_tailscale_wins(bench, board, tmp_path, monkeypatch):
+    """El incidente que sacó las claves: una `key` inválida en ~/.config/espbench.json hacía que el cliente la
+    mandara en vez de usar Tailscale, y todos los benches contestaban `auth`. Ahora se ignora (con un aviso) y el bench me
+    reconoce igual."""
+    from tests.tailnet import as_loopback
     bench_users(alejo="user")
-    c = user_client(bench, tmp_path, "alejo", "mal")
-    with pytest.raises(lib.EspbenchError) as e:
-        c.whoami()
-    assert errcode(e) == ("auth", 10)
+    as_loopback(monkeypatch, "alejo")
+    monkeypatch.setattr(lib, "_KEY_WARNED", False)
+    ucfg = tmp_path / "espbench.json"
+    ucfg.write_text(json.dumps({"user": "alejo", "key": "vieja-y-mala"}))
+    config = lib.Config.load(host=bench.host, env={"ESPBENCH_AGENT": "ota", "ESPBENCH_KEY": "otra"}, cwd=tmp_path,
+                             user_config=ucfg)
+    c = lib.Client(config, poll_s=0.05, state_dir=tmp_path / "state")
+    w = c.whoami()
+    assert (w["principal"], w["via"]) == ("alejo/ota", "tailscale")
+    assert c.reserve(c.resolve("sim-board", write=True), 600)["user"] == "alejo/ota"
 
 
-def test_required_mode_reads_need_the_key(bench, board, tmp_path):
-    keys = bench_users("required", alejo="user")
+def test_required_mode_reads_need_the_person(bench, board, tmp_path, monkeypatch):
+    from tests.tailnet import as_loopback
+    bench_users("required", alejo="user")
+    as_loopback(monkeypatch, None)                      # nadie que Tailscale reconozca
     with pytest.raises(lib.EspbenchError) as e:
         make_client(bench, tmp_path).devices()
-    assert e.value.error == "auth"
-    assert user_client(bench, tmp_path, "alejo", keys["alejo"]).devices()
+    assert errcode(e) == ("auth", 10)
+    as_loopback(monkeypatch, "alejo")
+    assert user_client(bench, tmp_path, "alejo").devices()
 
 
-def test_user_on_bench_without_users_uses_the_derived_pair(bench, board, tmp_path):
-    """Sin users.json el bench ignora el Bearer y toma el par derivado de la clave: el lock queda a nombre del
-    principal y el mismo cliente lo suelta."""
-    c = user_client(bench, tmp_path, "alejo", "k3y", agent="ota")
+def test_user_on_bench_without_users_uses_the_pair(bench, board, tmp_path):
+    """Sin users.json el bench no sabe de personas: con ESPBENCH_USER y el par (ESPBENCH_LOCK_TOKEN o el de un
+    .flashcfg.json) el lock queda con el par, y el mismo cliente lo suelta."""
+    c = user_client(bench, tmp_path, "alejo", ESPBENCH_LOCK_TOKEN="t0k")
     b = c.resolve("sim-board", write=True)
-    assert c.reserve(b, 600)["user"] == "alejo/ota"
-    assert locks.read("ttyUSB0").token == lib.derived_lock_token("alejo", "k3y")
+    assert c.reserve(b, 600)["user"] == "alejo"
+    assert locks.read("ttyUSB0").token == "t0k"
     c.release(b)
     assert locks.read("ttyUSB0") is None
 
 
 # ---------- F2: sesión de agente (spec bench-v3 §5) ----------
 
-def session_client(bench, tmp_path, user, key, agent, session, state="state"):
-    env = {"ESPBENCH_USER": user, "ESPBENCH_KEY": key, "ESPBENCH_AGENT": agent, "ESPBENCH_SESSION": session,
+def session_client(bench, tmp_path, user, agent, session, state="state"):
+    env = {"ESPBENCH_USER": user, "ESPBENCH_AGENT": agent, "ESPBENCH_SESSION": session,
            "ESPBENCH_PURPOSE": "OTA del PR 123"}
     config = lib.Config.load(host=bench.host, env=env, cwd=tmp_path, user_config=tmp_path / "no-config.json")
     return lib.Client(config, poll_s=0.05, state_dir=tmp_path / state)
 
 
-def test_session_rides_on_every_request_and_binds_the_locks(bench, board, tmp_path):
+def test_session_rides_on_every_request_and_binds_the_locks(bench, board, tmp_path, monkeypatch):
     from server import sessions
-    keys = bench_users(alejo="user")
-    c = session_client(bench, tmp_path, "alejo", keys["alejo"], "ota", "sess-1234-abcd")
+    from tests.tailnet import as_loopback
+    bench_users(alejo="user")
+    as_loopback(monkeypatch, "alejo")
+    c = session_client(bench, tmp_path, "alejo", "ota", "sess-1234-abcd")
     assert c.config.headers()["X-Espbench-Session"] == "sess-1234-abcd"
     c.devices()                                                     # una lectura ya la registra
     s = sessions.get("sess-1234-abcd")
@@ -999,9 +1011,11 @@ def test_session_rides_on_every_request_and_binds_the_locks(bench, board, tmp_pa
     assert locks.read("ttyUSB0") is None
 
 
-def test_flash_without_session_is_a_4h_flash_lock(bench, board, tmp_path):
-    keys = bench_users(alejo="user")
-    c = user_client(bench, tmp_path, "alejo", keys["alejo"])
+def test_flash_without_session_is_a_4h_flash_lock(bench, board, tmp_path, monkeypatch):
+    from tests.tailnet import as_loopback
+    bench_users(alejo="user")
+    as_loopback(monkeypatch, "alejo")
+    c = user_client(bench, tmp_path, "alejo")
     assert c.flash(c.resolve("sim-board", write=True), make_build(tmp_path), encrypt=False)["ok"]
     lock = locks.read("ttyUSB0")
     assert lock.kind == "flash" and lock.session is None and lock.expires > time.time() + 3.9 * 3600

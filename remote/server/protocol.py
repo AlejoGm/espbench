@@ -141,7 +141,9 @@ def _person_user(header: dict, peer: Optional[str]):
         if doc is None:
             return None
         ident = auth.identify(None, header.get("agent"), person=lambda: auth.tailscale.identify(peer, {}))
-    except (users.UsersConfigError, auth.Denied, auth.AuthConfigError):
+    except auth.Denied as e:                    # la persona con un agente inválido: que lo sepa (antes, anónima)
+        raise RequestRejected({"ok": False, "error": e.error, "message": e.message})
+    except (users.UsersConfigError, auth.AuthConfigError):
         return None
     return ident if ident.is_user else None
 
@@ -157,42 +159,26 @@ def _with_session(header: dict, ident) -> Optional[str]:
 
 
 def flash_auth(header: dict, cfg: dict, peer: Optional[str] = None) -> FlashAuth:
-    """docs/specs/bench-v3.md §4.2: si el header trae `user` + `key` (y opcional `agent`), se validan contra
-    users.json y reemplazan al token y al par. Si no, la persona de Tailscale de `peer` (D15) si es un usuario. Si
-    no, el camino de siempre (token + lock_user/lock_token), que en mode required solo vale con el api_token (admin
-    heredado, §4.7)."""
-    if not (header.get("user") or header.get("key")):
-        ident = _person_user(header, peer)
-        if ident is not None:
-            if auth.allowed(ident, "write") is not None:
-                raise RequestRejected({"ok": False, "error": "forbidden",
-                                       "message": f"{ident.principal} ({ident.role}) no puede flashear"})
-            return FlashAuth(ident.principal, locks.AUTH_TOKEN, "tailscale", _with_session(header, ident))
+    """docs/specs/bench-v3.md §4.2 y §10: la persona de Tailscale de `peer` (D15) si es un usuario; si no, el camino
+    de siempre (token + lock_user/lock_token), que en mode required solo vale con el api_token (admin heredado, §4.7).
+    `user`/`key` en el header (el cliente de antes) se rechazan: las personas entran solo por Tailscale (2026-12-09),
+    y las cuentas de sistema no flashean."""
     if header.get("user") or header.get("key"):
-        try:
-            doc = users.load()
-        except users.UsersConfigError as e:
-            taglog.error(TAG, f"users.json ilegible, rechazando: {e}")
-            raise RequestRejected({"ok": False, "error": "auth_config", "message": f"users.json del bench: {e}"})
-        if doc is None:
-            raise RequestRejected({"ok": False, "error": "unauthorized",
-                                   "message": "este bench no tiene usuarios (users.json): usá lock_user/lock_token"})
-        try:
-            ident = auth.check_user(doc, header.get("user"), header.get("key"), header.get("agent"))
-        except auth.Denied as e:
-            taglog.warn(TAG, f"usuario rechazado: {e.message}")
-            raise RequestRejected({"ok": False, "error": "unauthorized" if e.status == 401 else e.error,
-                                   "message": e.message})
+        taglog.warn(TAG, "flash con user/key en el header, rechazando: las personas entran por Tailscale")
+        raise RequestRejected({"ok": False, "error": "unauthorized",
+                               "message": f"user/key en el pedido ya no vale: {auth.TAILSCALE_ONLY}"})
+    ident = _person_user(header, peer)
+    if ident is not None:
         if auth.allowed(ident, "write") is not None:
             raise RequestRejected({"ok": False, "error": "forbidden",
                                    "message": f"{ident.principal} ({ident.role}) no puede flashear"})
-        return FlashAuth(ident.principal, locks.AUTH_TOKEN, "user", _with_session(header, ident))
+        return FlashAuth(ident.principal, locks.AUTH_TOKEN, "tailscale", _with_session(header, ident))
     if users.mode() == "required":
         token = flash_token(cfg)
         if not token or not auth.same_secret(str(header.get("token") or ""), token):
             taglog.warn(TAG, "bench con usuarios obligatorios y pedido sin usuario, rechazando")
             raise RequestRejected({"ok": False, "error": "unauthorized",
-                                   "message": "este bench pide usuario: user/key (ESPBENCH_USER/ESPBENCH_KEY)"})
+                                   "message": f"este bench pide usuario: {auth.TAILSCALE_ONLY}"})
     else:
         authenticate(header, flash_token(cfg))
     user = str(header.get("lock_user") or "").strip()

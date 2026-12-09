@@ -27,19 +27,17 @@ def run(coro):
 
 
 @pytest.fixture
-def b():
-    """users.json con alejo y facu (user) y jefa (admin); la placa en ttyUSB0 con su entrada en devices.json."""
-    doc, keys = common.empty_users_doc(), {}
-    for name, role in (("alejo", "user"), ("facu", "user"), ("jefa", "admin")):
-        doc, keys[name] = common.users_change(doc, "add", name, role)
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
+def b(monkeypatch):
+    """users.json con alejo y facu (user) y jefa (admin), por Tailscale (tests/tailnet.py: `b["alejo"]` es un pedido
+    suyo, `b.req("alejo", "ota", sesión)` de su agente); la placa en ttyUSB0 con su entrada en devices.json."""
+    from tests.tailnet import Tailnet
+    people = Tailnet(monkeypatch).write_users(alejo="user", facu="user", jefa="admin")
     log = paths.device_output_log(MAC)
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text("2026-12-09 10:00:00.000 | INFO  | devicelog      | sesión 20261209_100000_1 tty=ttyUSB0\n")
     runstate.write("ttyUSB0", {"mac": MAC, "state": "monitoring", "log_path": str(log)})
     DevicesFile().update_device_key(MAC, "placa-1")
-    return {n: f"Bearer {n}:{k}" for n, k in keys.items()}
+    return people
 
 
 def req(agent=None, session=None):
@@ -52,7 +50,7 @@ def req(agent=None, session=None):
 
 
 def note(b, text, who="alejo", **life):
-    return run(api.patch_device(MAC, {"note": text, **life}, authorization=b[who], request=req()))
+    return run(api.patch_device(MAC, {"note": text, **life}, request=b[who]))
 
 
 def stored():
@@ -68,21 +66,21 @@ def note_events():
 
 
 def test_note_on_a_reserved_board_goes_away_with_the_release(b):
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
     r = note(b, "probando OTA")
     assert r["note_on_release"] is True and r["note_expires"] is None
     assert note_events()[-1]["until"] == "release"
     assert "tok" not in json.dumps(stored()["note_lock"]) and stored()["note_lock"]["user"] == "alejo"
-    run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, authorization=b["alejo"]))       # renovar no la toca
+    run(api.device_reserve("ttyUSB0", {"ttl_s": 600}, request=b["alejo"]))       # renovar no la toca
     assert notes.sweep(DevicesFile()) == [] and stored()["note"] == "probando OTA"
-    run(api.device_release("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_release("ttyUSB0", {}, request=b["alejo"]))
     assert "note" not in stored() and "note_lock" not in stored() and shown()["note"] is None
     ev = note_events()[-1]
     assert (ev["text"], ev["reason"], ev["was"]) == (None, "released", "probando OTA")
 
 
 def test_note_tied_to_a_reservation_that_expires(b):
-    run(api.device_reserve("ttyUSB0", {"ttl_s": 60}, authorization=b["alejo"]))
+    run(api.device_reserve("ttyUSB0", {"ttl_s": 60}, request=b["alejo"]))
     note(b, "no tocar")
     later = time.time() + 120
     assert notes.ended(stored(), later) == "released"
@@ -109,15 +107,15 @@ def test_another_owner_reserving_after_expiry_drops_the_old_note(b):
 
 
 def test_forced_unlock_and_session_end_clear_the_tied_note(b):
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
     note(b, "uno")
-    run(api.device_unlock("ttyUSB0", {"force": True}, authorization=b["jefa"], request=req()))
+    run(api.device_unlock("ttyUSB0", {"force": True}, request=b["jefa"]))
     assert "note" not in stored()
     sessions.touch("sess-0001", "alejo/ota")
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"], request=req("ota", "sess-0001")))
+    run(api.device_reserve("ttyUSB0", {}, request=b.req("alejo", "ota", "sess-0001")))
     note(b, "dos")
     assert stored()["note_lock"]["user"] == "alejo/ota"
-    run(api.session_end("sess-0001", authorization=b["alejo"]))
+    run(api.session_end("sess-0001", request=b["alejo"]))
     assert "note" not in stored()
 
 
@@ -127,18 +125,18 @@ def test_note_with_its_own_expiry(b):
     assert notes.sweep(DevicesFile(), time.time() + 60) == []
     assert notes.sweep(DevicesFile(), time.time() + 3601)[0][2] == "expired"
     assert note_events()[-1]["reason"] == "expired"
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))     # con reserva, el ttl explícito manda
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))     # con reserva, el ttl explícito manda
     note(b, "una hora", note_ttl_s=3600)
-    run(api.device_release("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_release("ttyUSB0", {}, request=b["alejo"]))
     assert stored()["note"] == "una hora"
 
 
 def test_keep_and_free_board_notes_stay(b):
     note(b, "placa de demo")                                                 # libre: para siempre
     assert "note_lock" not in stored() and "note_expires" not in stored()
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
     note(b, "fija", note_keep=True)
-    run(api.device_release("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_release("ttyUSB0", {}, request=b["alejo"]))
     assert stored()["note"] == "fija" and notes.sweep(DevicesFile(), time.time() + 10 ** 7) == []
 
 
@@ -149,13 +147,13 @@ def test_same_text_changes_only_its_life(b):
 
 
 def test_handoff_note_outlives_the_reservation(b):
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
     note(b, "OTA a medias")
-    r = run(api.device_release("ttyUSB0", {"handoff_note": "queda con fw 1.2"}, authorization=b["alejo"]))
+    r = run(api.device_release("ttyUSB0", {"handoff_note": "queda con fw 1.2"}, request=b["alejo"]))
     assert r["note"] == "queda con fw 1.2" and "note_lock" not in stored()
-    run(api.device_reserve("ttyUSB0", {}, authorization=b["alejo"]))
+    run(api.device_reserve("ttyUSB0", {}, request=b["alejo"]))
     note(b, "otra")
-    r = run(api.device_release("ttyUSB0", {"handoff_note": "otra"}, authorization=b["alejo"]))   # dejarla tal cual
+    r = run(api.device_release("ttyUSB0", {"handoff_note": "otra"}, request=b["alejo"]))   # dejarla tal cual
     assert stored()["note"] == "otra" and "note_lock" not in stored()
 
 
