@@ -792,6 +792,10 @@ def test_ack_clears_the_panic_problem(cli, bench, board):
     assert cli("status", "sim-board")[1]["health"]["panics"] == 1
     code, r = cli("ack", "sim-board")
     assert code == 0 and r["ack_at"] and r["ack_by"] == "agent"     # lo que guardó el server (PATCH)
+    assert r["ack_note"] is None
+    code, r = cli("ack", "sim-board", "--note", "esperado: send panic a propósito")
+    assert code == 0 and r["ack_note"] == "esperado: send panic a propósito"
+    assert cli("status", "sim-board")[1]["ack_note"] == "esperado: send panic a propósito"
 
 
 def test_open_prints_the_monitor_url(cli, bench, board, monkeypatch):

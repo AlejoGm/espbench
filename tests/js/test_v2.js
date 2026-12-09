@@ -50,6 +50,21 @@ test('ACK en la card: botón solo en el bench con algo para dar por visto; conta
     assert.match(again, /data-act="ack"/);
     assert.match(html, /class="panic acked"/);
     assert.match(EB.activityBarsHtml(b, 1), /title="Hace 3 h: 2 reinicios, 2 panics \(antes del ACK\)"/);
+    assert.doesNotMatch(html, /ack-note/);                                                       // sin nota, nada
+});
+
+test('ACK con nota: qué pasó en la card (escapado) y en el evento', () => {
+    const z = {boot: 0, panic: 0, flash: 0, boot_loop: 0, reserve: 0};
+    const b = [Object.assign({}, z, {panic: 2}), z, z];
+    const d = dev({ack_at: '2026-10-06T11:50:00-03:00', ack_by: 'alejo', ack_note: 'esperado: <OTA>',
+                   acked: {panic: true, reset: true}});
+    const html = EB.boardCardHtml(d, {buckets: b, totals: z, acked: 2, meta: true, now: NOW});
+    assert.match(html, /class="fact ack-note" title="ACK de alejo, [^"]* — &quot;esperado: &lt;OTA&gt;&quot;[^"]*">/);
+    assert.match(html, /<span>esperado: &lt;OTA&gt;<\/span>/);
+    // sin panics en la ventana no hay nada que explicar
+    assert.doesNotMatch(EB.boardCardHtml(d, {buckets: [z, z, z], totals: z, meta: true, now: NOW}), /ack-note/);
+    assert.equal(EB.eventDetail({type: 'ack', detail: {user: 'alejo', note: 'bug conocido'}}), '"bug conocido"');
+    assert.equal(EB.eventDetail({type: 'ack', detail: {user: 'alejo'}}), '');
 });
 
 test('bench offline (bench-master): la card se apaga, sin vivo ni "sin log"', () => {
