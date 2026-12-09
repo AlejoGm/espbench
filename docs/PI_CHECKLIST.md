@@ -228,7 +228,7 @@ Antes de esto, actualizar **todos** los benches a la versión con D15: uno anter
 
 ## P10 — solo Tailscale: sin claves de personas (2026-12-09, spec bench-v3 §10.6)
 
-Cada bench y el master con la versión 0.64.0 o posterior. Los pasos de despliegue están en el PR.
+Cada bench y el master con la versión 0.67.0 o posterior. Los pasos de despliegue están en el PR.
 
 - [ ] `curl -s http://<bench>:8080/api/version | jq .features` incluye `tailscale-only`.
 - [ ] **Una clave de persona ya no entra**: desde la Mac, `curl -s -H 'Authorization: Bearer <tu usuario>:<la clave
