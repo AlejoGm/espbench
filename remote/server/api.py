@@ -26,7 +26,8 @@ from fastapi import Body, FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from server import auth, board_meta, events, history, locks, logrange, paths, runstate, sessions, taglog, tsid, users
+from server import auth, board_meta, events, history, locks, logrange, notes, paths, runstate, sessions, taglog, tsid
+from server import users
 import common  # noqa: E402  (en el path: lo pone users.py)
 from server import update as bench_update
 from server import archive, benchinfo, benchwifi, cleanup, geo, logcat, testrun
@@ -51,13 +52,15 @@ async def _lifespan(_app):
 
 
 async def _reaper() -> None:
-    """Cada 30 s, las sesiones de agente muertas (sin señal más que lease + gracia) sueltan sus placas (F2)."""
+    """Cada 30 s, las sesiones de agente muertas (sin señal más que lease + gracia) sueltan sus placas (F2), y las
+    notas atadas a una reserva que ya no está o vencidas se borran (notes.py)."""
     while True:
         await asyncio.sleep(sessions.REAP_EVERY_S)
         try:
             await asyncio.to_thread(sessions.reap)
         except Exception as e:       # el reaper no puede frenar el dashboard
             taglog.error(TAG, f"reaper de sesiones: {e}")
+        await asyncio.to_thread(notes.sweep, _devices_file)
 
 
 def _wifi_resume() -> None:
@@ -97,6 +100,7 @@ FEATURES = (
     "reserve",       # /api/device/{tty}/reserve y release
     "users",         # usuarios (F1): Bearer usuario:clave, /api/whoami, /api/users, /api/ws-ticket
     "sessions",      # sesiones de agente (F2): X-Espbench-Session, /api/sessions, lock_kind/lock_session, handoff_note
+    "note-life",     # la nota se va con la reserva; note_ttl_s / note_keep; note_expires / note_on_release
     "hold",          # lock de espera de la cola (D11): /api/device/{tty}/hold
     "tailscale",     # identidad por Tailscale y On-Behalf del master (D15): el master puede escribirle por una persona
 )
@@ -778,8 +782,9 @@ async def device_release(tty: str, body: dict = Body(...), authorization: Option
                          request: Request = None):
     """Suelta el lock (reserva o el del flash): el mismo principal o par, el usuario sobre su agente o el agente
     sobre su usuario (locks.relation). Evento `release` con el dueño que tenía (`user`) y quién la soltó
-    (`by_user`) si es otro. `handoff_note` (§5.5, opcional): texto = la nota de la placa pasa a ser ese; "" o null =
-    se borra; sin el campo, la nota queda como estaba."""
+    (`by_user`) si es otro. `handoff_note` (§5.5, opcional): texto = la nota de la placa pasa a ser ese, para
+    siempre; "" o null = se borra; sin el campo, la nota queda como estaba salvo que estuviera atada a esta reserva
+    (notes.py): esa se borra."""
     ident = _who(authorization, request)
     _check_tty(tty)
     user, token = _holder(ident, body)
@@ -798,6 +803,7 @@ async def device_release(tty: str, body: dict = Body(...), authorization: Option
     mac = state.get("mac") or lock.mac
     if note is not None and mac:
         out["note"] = _handoff_note(mac, note, ident.principal if ident.is_user else user)
+    notes.sweep(_devices_file)          # la nota atada a esta reserva (sin traspaso) se va con ella
     return out
 
 
@@ -806,7 +812,7 @@ def _handoff_note(mac: str, note: str, by: str) -> Optional[str]:
     bare = locks.normalize_mac(mac)
     mac_norm = ":".join(bare[i:i + 2] for i in range(0, 12, 2))
     try:
-        r = _devices_file.set_meta(mac_norm, by, note=note)
+        r = _devices_file.set_meta(mac_norm, by, note=note, note_life={})
     except (KeyError, board_meta.MetaError, DevicesFileCorrupt, OSError) as e:
         taglog.warn(TAG, f"nota de traspaso de {mac_norm} no guardada: {e}")
         return None
@@ -912,6 +918,7 @@ async def session_end(sid: str, authorization: Optional[str] = Header(None), req
     if not _session_owner_ok(ident, s):
         _fail(403, "forbidden", f"la sesión es de {s.get('principal')}: la termina él, su usuario o un admin")
     released = await asyncio.to_thread(sessions.end, sid, ident.principal or "admin-token")
+    await asyncio.to_thread(notes.sweep, _devices_file)
     return {"ok": True, "released": released}
 
 
@@ -963,6 +970,7 @@ async def device_hold_drop(tty: str, authorization: Optional[str] = Header(None)
         locks.remove(tty)
     _record(runstate.read(tty) or {}, "release", {"user": lock.user, "expires": lock.expires_iso_tz(),
                                                    "reason": "hold_dropped", "by_user": ident.principal})
+    notes.sweep(_devices_file)
     return {"ok": True, "message": "hold sacado", "user": lock.user}
 
 
@@ -1025,7 +1033,9 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
                        request: Request = None):
     """Datos de la placa en devices.json, por MAC. Cualquier combinación de:
     - `device_key`: renombrar.
-    - `note`: texto corto (aviso, no lock); "" o null la borra. Evento `note`.
+    - `note`: texto corto (aviso, no lock); "" o null la borra. Evento `note`. Cuánto vive (notes.py): con una
+      reserva vigente, hasta que se suelte; `note_ttl_s` (60 s a 30 días) = vence a esa hora; `note_keep: true` =
+      para siempre (lo mismo que en una placa libre sin note_ttl_s).
     - `props` {cat: valor | [valores] | null}, `props_add` / `props_remove` {cat: valor(es)}:
       valores del catálogo (GET /api/properties); quitar vale para cualquiera. Evento `props`.
     - `ack: true`: da por vistos los panics y reinicios hasta ahora (ack_at, ack_by). Evento `ack`.
@@ -1047,9 +1057,10 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
         _fail(400, "bad_request", "device_key requerido")
     try:
         note = board_meta.clean_note(body.get("note")) if wants_note else None
+        ttl_s, keep = notes.parse_life(body.get("note_ttl_s"), body.get("note_keep"))
         user = board_meta.clean_user(body.get("user"))
         board_meta.plan_props(body.get("props"), body.get("props_add"), body.get("props_remove"))   # antes de renombrar
-    except board_meta.MetaError as e:
+    except (board_meta.MetaError, notes.NoteLifeError) as e:
         _fail(400, "bad_request", str(e))
     if ident.is_user:
         user = ident.principal
@@ -1067,7 +1078,7 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
         try:
             r = _devices_file.set_meta(mac_norm, user, note=note, props=body.get("props"),
                                        props_add=body.get("props_add"), props_remove=body.get("props_remove"),
-                                       ack=wants_ack)
+                                       ack=wants_ack, note_life=notes.life(mac_norm, ttl_s, keep) if note else None)
         except KeyError:
             _fail(404, "not_found", f"no hay placa {mac_norm} en devices.json")
         except board_meta.MetaError as e:
@@ -1082,7 +1093,9 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
         who = {"user": user, **({"auth": how} if how else {})}
         try:
             if r["note_changed"]:
-                events.record(log, "note", {"text": note, **who})
+                life = {"expires": entry["note_expires"]} if entry.get("note_expires") else \
+                    {"until": "release"} if entry.get("note_lock") else {}
+                events.record(log, "note", {"text": note, **who, **life})
             if r["props_changes"]:
                 events.record(log, "props", {"changes": r["props_changes"], **who})
             if wants_ack:
@@ -1090,6 +1103,7 @@ async def patch_device(mac: str, body: dict = Body(...), authorization: Optional
         except OSError:
             pass        # que no se pueda registrar no rompe la escritura
         out.update(note=entry.get("note"), note_by=entry.get("note_by"), note_at=entry.get("note_at"),
+                   note_expires=entry.get("note_expires"), note_on_release=bool(entry.get("note_lock")),
                    props=dict(entry.get("props") or {}), ack_at=entry.get("ack_at"), ack_by=entry.get("ack_by"))
     return out
 
@@ -1139,6 +1153,7 @@ async def device_unlock(tty: str, body: dict = Body(...), authorization: Optiona
     else:
         detail = _release_detail(ident, body, lock, _holder(ident, body)[0])
     _record(runstate.read(tty) or {}, "release", detail)
+    notes.sweep(_devices_file)
     return {"ok": True, "message": "desbloqueado", "user": lock.user, "forced": forced}
 
 

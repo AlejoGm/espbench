@@ -526,11 +526,11 @@ body.hide-ts .terminal .ln-ts { display: none; }
 }
 .board .card-note { display: flex; align-items: flex-start; gap: 6px; padding: 9px 8px 9px 14px; font-size: 13.5px; }
 .board .card-note .note-body { flex: 1; min-width: 0; }
-.note-edit {
+button.note-edit {
     width: 26px; height: 26px; margin: -3px 0; border-radius: 50%; border: none; background: none; color: var(--warn);
     display: inline-grid; place-items: center; font-size: 14px; flex: none; opacity: .7;
 }
-.note-edit:hover { opacity: 1; background: rgba(227,154,45,.15); }
+button.note-edit:hover { opacity: 1; background: rgba(227,154,45,.15); }
 .note-icon { font-weight: 700; }
 .note-text { color: var(--ink); font-weight: 600; }
 .note-meta { color: var(--ink2); font-size: 12px; white-space: nowrap; }
@@ -628,12 +628,13 @@ body.hide-ts .terminal .ln-ts { display: none; }
 
 .meta-editor:empty { display: none; }
 .meta-edit { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.note-input, .prop-new-form input, .props-edit select {
+.note-input, .note-life, .prop-new-form input, .props-edit select {
     height: 32px; border-radius: var(--r-sm); border: 1px solid var(--line2); background: var(--row);
     color: var(--ink); padding: 0 10px; font: inherit; font-size: 13px;
 }
 .note-input { flex: 1; min-width: 12ch; }
-.note-input:focus, .prop-new-form input:focus, .props-edit select:focus { outline: none; border-color: var(--accent); }
+.note-life { padding: 0 6px; max-width: 18ch; }
+.note-input:focus, .note-life:focus, .prop-new-form input:focus, .props-edit select:focus { outline: none; border-color: var(--accent); }
 .rename-ok, .rename-cancel {
     width: 32px; height: 32px; border-radius: 50%; border: none; background: var(--row); color: var(--ink2);
     display: inline-grid; place-items: center; font-weight: 700; flex: none;
@@ -739,7 +740,7 @@ body.hide-ts .terminal .ln-ts { display: none; }
 /* Celular: botones de nota/propiedades y chips con área táctil de 32 px */
 @media (max-width: 760px), (pointer: coarse) {
     .meta-btn, .prop-chip, .board .meta-btn, .board .prop-chip, .bench-loc { min-height: 32px; min-width: 32px; justify-content: center; }
-    .note-edit { width: 32px; height: 32px; }
+    button.note-edit { width: 32px; height: 32px; }
     .meta-btn { font-size: 14px; padding: 0 12px; }
 }
 

@@ -580,7 +580,7 @@
                     if (id === 'cancel') return;
                     var text = m.body.querySelector('[name=note]').value.trim();
                     m.busy(true);
-                    release(pair.user, '', false, id === 'clear' ? null : (text !== d.note ? text : undefined))
+                    release(pair.user, '', false, id === 'clear' ? null : EB.handoffKeep(d, text))
                         .then(function(err) { if (err) { m.busy(false); m.error(err); } else m.close(); })
                         .catch(function() { m.busy(false); m.error('Error de conexión'); });
                     return false;

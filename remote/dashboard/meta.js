@@ -82,9 +82,14 @@
         // Nota: input en `host` (reemplaza lo que tenga). onDone(changed) al guardar o cancelar.
         function noteEditor(host, device, onDone) {
             var done = track(onDone || function () {});
+            var life = EB.noteLifeOptions(device);
             host.innerHTML =
                 '<div class="meta-edit note-edit">' +
                     '<input class="note-input" maxlength="' + EB.NOTE_MAX + '" placeholder="Nota: testeando, no tocar, dev ana…">' +
+                    '<select class="note-life" title="Cuánto dura la nota">' + life.options.map(function (o) {
+                        return '<option value="' + esc(o.id) + '"' + (o.id === life.def ? ' selected' : '') + '>' +
+                               esc(o.label) + '</option>';
+                    }).join('') + '</select>' +
                     '<button class="rename-ok" title="Guardar (Enter)">✓</button>' +
                     '<button class="rename-cancel" title="Cancelar (Esc)">✗</button>' +
                     (device.note ? '<button class="meta-btn note-clear" title="Borrar la nota">borrar</button>' : '') +
@@ -98,9 +103,15 @@
             function save(text) {
                 var c = EB.noteCheck(text);
                 if (!c.ok) { err.textContent = c.error; return; }
-                if (c.text === (device.note || '')) { done(false); return; }
+                var when = host.querySelector('.note-life').value;
+                if (c.text === (device.note || '') && (!c.text || when === life.def)) { done(false); return; }
                 err.textContent = '';
-                patch(device, {note: c.text}).then(function () { done(true); })
+                var body = {note: c.text};
+                if (c.text && when !== 'cur') {
+                    var extra = EB.noteLifeBody(when);
+                    Object.keys(extra).forEach(function (k) { body[k] = extra[k]; });
+                }
+                patch(device, body).then(function () { done(true); })
                     .catch(function (e) { err.textContent = e.message || 'Error de conexión'; });
             }
             host.querySelector('.rename-ok').onclick = function () { save(inp.value); };
