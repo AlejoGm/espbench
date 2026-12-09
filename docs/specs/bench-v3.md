@@ -735,11 +735,31 @@ sensipi04 y sensipi05 quedaron con claves que nadie tiene, y el dueño no quiere
   `--users-key-file`; `espbench-master enable` la crea una vez) y, con `--admin <login>` (`ADMIN=` en
   `bench-master.conf`), un admin por ese login de Tailscale.
 - `espbench users push` sube al master (que reparte); `--direct`, a cada bench como antes.
-- **Bootstrap, una sola vez por bench**: un bench con un users.json que no conoce al usuario `master` (los v12) no le
-  acepta el primer push. En cada Pi: copiar el users.json del master (`/opt/esp/meta/master-users.json` de la
-  sensibox) e importarlo sin mirar la versión: `sudo espbench-admin users import /tmp/master-users.json`. Un bench
-  sin users.json (y sin api_token) lo acepta solo (bootstrap con el usuario master del archivo que llega). Después no
-  hace falta más. Los benches viejos (anteriores a F1) contestan 404 y quedan como "actualizalo".
+- **Adopción por el tag del master** (0.64.0, 2026-12-03): un bench con un users.json que no tiene ningún usuario de
+  rol `master` (los v12 de antes de D15) no conoce la credencial del master. Igual acepta su `PUT /api/users` si:
+  1. el pedido viene de **otro** equipo de la tailnet con `tag:benchmaster` (whois de la IP, `tsid.node`; el tag ya
+     está en la ACL de `docs/security.md` y solo lo pone un admin de la tailnet — `tagOwners: autogroup:admin` —, así
+     que un miembro no se lo puede dar a su Mac);
+  2. el Bearer es un usuario de rol `master`, habilitado, **del archivo que llega**, con su clave;
+  3. la versión es mayor que la del bench (como todo PUT: una menor da `stale_version` y el master sube la suya por
+     encima y vuelve a mandar).
+
+  Con eso el master entra al users.json del bench y lo que sigue (lecturas por el proxy, On-Behalf, pushes) va por la
+  vía normal. La adopción es **una sola vez**: un users.json que ya tiene un usuario de rol `master` (aunque esté
+  deshabilitado, que es la forma de desatar un bench del master) solo acepta la clave de ese usuario. No vale desde el
+  propio nodo (loopback o su IP: cualquier proceso local llegaría así) ni con el whois caído. `ESPBENCH_MASTER_TAG`
+  (env del api) cambia el tag; `off` la apaga. `/api/version` suma `master-adopt`.
+
+  Por qué el tag y no un token de adopción de un solo uso: el token lo tendría que generar o aprobar un admin del
+  bench, y los benches con users.json v12 justamente no tienen un admin que pueda entrar (claves que nadie tiene); el
+  tag no necesita a nadie en la Pi, usa un control que la tailnet ya tiene (solo los admins de Tailscale ponen tags)
+  y no agrega estado ni configuración en el bench. Fijar el nombre del nodo del master en cada bench sería otro paso
+  manual por Pi y un nombre lo elige el dueño del equipo; el tag no.
+- **Bootstrap a mano** (sin el tag en el equipo del master, un bench anterior a 0.64.0, o el bench de la propia
+  sensibox, que el master ve como el propio nodo): copiar el users.json del master (`/opt/esp/meta/master-users.json`
+  de la sensibox) e importarlo sin mirar la versión: `sudo espbench-admin users import /tmp/master-users.json`. Un
+  bench sin users.json (y sin api_token) lo acepta solo (bootstrap con el usuario master del archivo que llega). Los
+  benches viejos (anteriores a F1) contestan 404 y quedan como "actualizalo".
 
 ### 10.5 La clave en el CLI: keyring (reemplazado por §10.6: ya no hay claves de personas)
 
@@ -790,7 +810,8 @@ flowchart LR
   (`ESPBENCH_KEY`, la config, un perfil, el `.flashcfg.json`) se ignora con un aviso por stderr, una vez, sin mostrarla.
   Se fueron `espbench login`, el llavero (`keyring`) y el par derivado de la clave. `register` sigue (pide acceso en el
   master por Tailscale). `users add` de una persona pide `--tailscale <login>`.
-- **Lo que queda igual**: la identidad por Tailscale (§10.1), el rol `master` y `X-Espbench-On-Behalf`, el `api_token`
+- **Lo que queda igual**: la identidad por Tailscale (§10.1), el rol `master` y `X-Espbench-On-Behalf`, la adopción de
+  users.json por `tag:benchmaster` (`auth.adopt_by_master`: usa la clave de la cuenta `master`, que es de sistema), el `api_token`
   (admin heredado) y el par `lock_user`/`lock_token` de los `.flashcfg.json` viejos y `deploy.py` (para un bench sin
   users.json; con usuarios, el bench reconoce a la persona por la IP y el par no cuenta).
 

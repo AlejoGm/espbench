@@ -363,6 +363,38 @@ def test_flash_verify_crash_is_3(cli, bench, board, tmp_path):
     assert r["status"] == "exitoso"                    # el flash anduvo; lo que falló es el arranque
 
 
+def test_flash_encrypt_flag_beats_flashcfg(cli, bench, board, tmp_path, monkeypatch):
+    """`--encrypt` y `--no-encrypt` le ganan al `encrypt` del .flashcfg.json, que depende del directorio actual."""
+    seen = []
+    orig = lib.Client.flash
+
+    def spy(self, *a, **kw):
+        seen.append(kw.get("encrypt"))
+        return orig(self, *a, **kw)
+
+    monkeypatch.setattr(lib.Client, "flash", spy)
+    write_project(tmp_path)                                  # encrypt: false
+    assert cli("flash", "sim-board", "--encrypt")[0] == 0
+    assert cli("flash", "sim-board")[0] == 0
+    (tmp_path / ".flashcfg.json").write_text(json.dumps({"chip": "esp32", "encrypt": True}))
+    assert cli("flash", "sim-board", "--no-encrypt")[0] == 0
+    assert seen == [True, False, False]
+
+
+def test_flash_encrypt_flags_are_exclusive(cli, bench, tmp_path):
+    for cmd in ("flash", "test"):
+        code, r = cli(cmd, "sim-board", "--encrypt", "--no-encrypt")
+        assert (code, r["error"]) == (1, "bad_request"), cmd
+
+
+def test_test_takes_the_encrypt_flags_too():
+    """`espbench test` flashea con el mismo .flashcfg.json: el flag explícito también le gana."""
+    p = espbench.build_parser()
+    assert p.parse_args(["test", "sim-board", "--encrypt"]).encrypt is True
+    assert p.parse_args(["test", "sim-board", "--no-encrypt"]).encrypt is False
+    assert p.parse_args(["test", "sim-board"]).encrypt is None
+
+
 def test_flash_failed_is_2(cli, bench, board, tmp_path):
     write_project(tmp_path)
     board.flash_rc = 2
@@ -608,6 +640,26 @@ def test_note_set_and_clear(cli, board):
     assert code == 0 and r["note"] is None
     assert cli("note", "sim-board")[1]["error"] == "bad_request"
     assert cli("note", "sim-board", "x\ny")[1]["error"] == "bad_request"
+
+
+def test_note_life(cli, board):
+    """Con la placa reservada la nota se va al liberarla; --ttl vence; --keep queda."""
+    cli("reserve", "sim-board")
+    code, r = cli("note", "sim-board", "probando")
+    assert code == 0 and r["note_on_release"] is True and r["note_expires"] is None
+    assert cli("ls")[1]["devices"][0]["note_on_release"] is True
+    cli("release", "sim-board")
+    assert cli("status", "sim-board")[1]["note"] is None
+    code, r = cli("note", "sim-board", "un rato", "--ttl", "2h")
+    assert code == 0 and r["note_expires"] and not r["note_on_release"]
+    cli("reserve", "sim-board")
+    code, r = cli("note", "sim-board", "fija", "--keep")
+    assert code == 0 and not r["note_on_release"] and r["note_expires"] is None
+    cli("release", "sim-board")
+    assert cli("status", "sim-board")[1]["note"] == "fija"
+    for args in (("x", "--ttl", "1h", "--keep"), ("--clear", "--ttl", "1h"), ("x", "--ttl", "5s"), ("x", "--ttl", "zz")):
+        code, r = cli("note", "sim-board", *args)
+        assert (code, r["error"]) == (1, "bad_request"), (args, r)
 
 
 def test_set_props_and_where(cli, board):

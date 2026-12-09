@@ -213,6 +213,45 @@ def test_push_to_a_bench_that_does_not_know_the_master(world):
     assert res["pi1"]["ok"] is False and "import" in res["pi1"]["message"]
 
 
+MASTER_IP = "100.70.248.48"     # la sensibox vista desde un bench: tag:bench + tag:benchmaster
+
+
+def test_old_bench_adopts_the_master_users_json_by_its_tag(world, monkeypatch):
+    """Europa (users.json v12, sin usuario master) y el master en v24: el push del master llega desde su IP de
+    Tailscale, el bench ve tag:benchmaster en el whois y adopta. Si tenía una versión mayor, el master sube la suya
+    por encima y la segunda vuelta entra. Desde otra IP (sin el tag) no adopta."""
+    def bench_whois(ip):
+        tags = {MASTER_IP: ["tag:bench", "tag:benchmaster"], BENCH_IP: ["tag:bench"]}.get(ip)
+        return {"Node": {"ComputedName": "sensibox", "Tags": tags}, "UserProfile": {"LoginName": "tagged-devices"}} \
+            if tags else None
+    bench_ts = tsid.TailscaleIdentity(whois=bench_whois, self_ips=lambda: {"100.1.1.1"})
+    monkeypatch.setattr(bench_auth, "tailscale", bench_ts)
+    people = world["app"].state.people
+    master = dict(master_doc(world), version=24)
+    world["users_file"].write_text(json.dumps(master))
+    europa, _ = common.users_change(common.empty_users_doc(), "add", "alejo", "admin")
+    paths.users_file().write_text(json.dumps(dict(europa, version=12)))
+
+    def via(ip):
+        people.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=bench_api.app, client=(ip, 40000)))
+    via(BENCH_IP)
+    res = run(people.push_all())
+    assert res["pi1"]["ok"] is False and "tag:benchmaster" in res["pi1"]["message"]
+    via(MASTER_IP)
+    res = run(people.push_all())
+    assert res["pi1"]["ok"] and json.loads(paths.users_file().read_text())["version"] == 24
+    # las lecturas del master por el proxy (api/users) ya andan con su credencial
+    r = run(people.http.get("http://pi1:8080/api/users", headers={"Authorization": MASTER_AUTH}))
+    assert r.status_code == 200 and "benchmaster" in r.json()["users"]
+    # otro bench con una versión mayor (v30) y sin master: el master pasa por encima y adopta en la segunda vuelta
+    paths.users_file().write_text(json.dumps(dict(europa, version=30)))
+    world["cache"].update([Bench(name="pi1", url="http://pi1:8080", address="pi1", port=8080, source="config",
+                                 ok=True, users={"mode": "optional", "version": 30})])
+    res = run(people.push_all())
+    assert res["pi1"]["ok"] and master_doc(world)["version"] == 31
+    assert json.loads(paths.users_file().read_text())["version"] == 31
+
+
 def test_ensure_adds_the_master_user_and_the_bootstrap_admin(tmp_path):
     users_file = tmp_path / "u.json"
     app = create_app(cache=BenchCache(scan=lambda: []), poll_s=0, users_file=users_file, master_auth=MASTER_AUTH,

@@ -73,6 +73,12 @@ Los nombres MagicDNS quedan en los logs públicos de Certificate Transparency: e
 El tag se le pone en el panel (Machines → el bench → Edit ACL tags) o al conectarlo:
 `sudo tailscale up --advertise-tags=tag:bench,tag:benchmaster`.
 
+`tag:benchmaster` también es **credencial**: un bench con un users.json que todavía no conoce al usuario `master`
+adopta el users.json que le manda el equipo con ese tag (spec bench-v3 §10.4; `auth.adopt_by_master`). Por eso
+`tagOwners` de `tag:benchmaster` tiene que quedar en `autogroup:admin`: quien pueda ponerle ese tag a un equipo puede
+reemplazar los usuarios de un bench que aún no fue adoptado. Un bench ya adoptado solo acepta la clave del master
+que conoce. Para que ningún bench adopte: `ESPBENCH_MASTER_TAG=off` en el entorno de `dashboard.service`.
+
 Ojo: el 8080 también tiene escrituras (consola, reset, reservas). Si alguien entra a ese bench, llega a las de
 todos; el `api_token` en los benches (más abajo) lo frena. Chequeo: desde ese bench
 `curl -m3 <ip-de-otro-bench>:8080/api/version` anda y `nc -zv -w3 <ip-de-otro-bench> 22` sigue fallando.

@@ -63,3 +63,32 @@ test('expiringMine: lo mío y de mis agentes que vence en menos de 5 min; no lo 
     assert.deepEqual(EB.expiringMine(devices, 'alejo', sec).map(x => x.tty_name), ['alejo200', 'alejo/ota100']);
     assert.deepEqual(EB.expiringMine(devices, '', sec), []);
 });
+
+test('nota: cuánto dura (hasta liberar, vence, siempre), opciones del editor y "Dejar la nota" al liberar', () => {
+    const now = Date.parse('2026-12-09T10:00:00-03:00');
+    const base = {note: 'probando', note_by: 'alejo', note_at: '2026-12-09T09:55:00-03:00'};
+    assert.equal(EB.noteLifeText({...base, note_on_release: true}, now), 'hasta liberar');
+    assert.match(EB.noteLifeText({...base, note_expires: '2026-12-09T12:00:00-03:00'}, now), /^vence en 2 h/);
+    assert.equal(EB.noteLifeText(base, now), '');
+    assert.match(EB.noteHtml({...base, note_on_release: true}, now), /— alejo · hace 5 min · hasta liberar/);
+    // editor: con reserva, "hasta liberar" por defecto; libre, siempre; un hold no ata
+    let o = EB.noteLifeOptions({lock_user: 'alejo', lock_kind: 'reservation'}, now);
+    assert.equal(o.def, 'release');
+    assert.deepEqual(o.options.map(x => x.id), ['release', 'ttl:3600', 'ttl:28800', 'ttl:86400', 'ttl:604800', 'keep']);
+    assert.equal(EB.noteLifeOptions({}, now).def, 'keep');
+    assert.equal(EB.noteLifeOptions({lock_user: 'master', lock_kind: 'hold'}, now).def, 'keep');
+    o = EB.noteLifeOptions({...base, note_expires: '2026-12-09T12:00:00-03:00'}, now);
+    assert.equal(o.def, 'cur');
+    assert.deepEqual(EB.noteLifeBody('keep'), {note_keep: true});
+    assert.deepEqual(EB.noteLifeBody('ttl:3600'), {note_ttl_s: 3600});
+    assert.deepEqual(EB.noteLifeBody('release'), {});
+    // traspaso: la atada a la reserva se manda para que quede; la otra sin cambios no se toca
+    assert.equal(EB.handoffKeep({...base, note_on_release: true}, 'probando'), 'probando');
+    assert.equal(EB.handoffKeep(base, 'probando'), undefined);
+    assert.equal(EB.handoffKeep(base, 'otra'), 'otra');
+    // eventos
+    const ev = (detail) => EB.eventView({type: 'note', ts: '2026-12-09T10:00:00-03:00', detail}).detail;
+    assert.equal(ev({text: null, reason: 'released', was: 'x'}), 'borrada (se liberó la placa)');
+    assert.equal(ev({text: null, reason: 'expired'}), 'borrada (venció)');
+    assert.equal(ev({text: 'hola', until: 'release'}), '"hola" · hasta liberar');
+});

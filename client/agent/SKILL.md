@@ -55,7 +55,7 @@ Cada placa tiene **propiedades** (`props`, categorías fijas: `estado`, `uso`, `
 - **Forma recomendada**: `espbench pick --where chip=esp32-s3 --where conectividad=lte --reserve --ttl 30m --json` → la primera placa que cumple todo, libre, sana y sin `estado` excluido, en cualquier bench, ya reservada (si otro la toma en el medio, o ese bench rechaza el token, prueba la siguiente: `skipped`). No te devuelve una que ya tenés reservada (`--include-mine` si la querés). Exit 7 `not_found` si no hay ninguna: no la busques a mano entre las ocupadas, avisale al usuario.
 - **`estado=no-tocar` o `estado=roto`** (`avoid: true`, `available: false`): no la uses nunca sin preguntarle al usuario, aunque te la nombren. `pick` y `ls --free` ya las saltean.
 - **Leé la `note`** antes de usar una placa (también la que te devuelve `pick`, que prefiere las que no tienen nota). Si dice algo como "no tocar", "testeando", "es de X", elegí otra o preguntale al usuario. Es un aviso, no un lock: el banco no te frena.
-- Podés dejar una nota de lo que estás haciendo (`espbench note <dev> "agente: probando OTA del PR 123" --json`) y **borrala al terminar** (`espbench note <dev> --clear --json`). No cambies `props` ni notas de otros sin que el usuario lo pida.
+- Podés dejar una nota de lo que estás haciendo (`espbench note <dev> "agente: probando OTA del PR 123" --json`). Escrita con la placa reservada, se borra sola al liberarla (o al vencer la reserva): `note_on_release: true`. Sin reserva queda para siempre: usá `--ttl 2h` o borrala al terminar (`espbench note <dev> --clear --json`). `--keep` la deja aunque liberes. No cambies `props` ni notas de otros sin que el usuario lo pida.
 
 ## Ciclo
 

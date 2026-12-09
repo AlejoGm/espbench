@@ -15,10 +15,10 @@ espbench — CLI para agentes (y humanos) sobre client/espbench_lib.py.
     espbench logs <dev> [--since A] [--until X] [--around E] [--before N] [--after N] [--grep re]
                         [--src s] [--cat c,c] [--level E,W] [--max-lines N] [--timeout D] [--for D]
     espbench send <dev> "txt" [--no-enter] [--until X] [--for D] [--timeout D] [--max-lines N]
-    espbench flash <dev> [--build-dir B] [--no-encrypt] [--erase] [--verify[=10s]] [--until X] [--timeout D]
+    espbench flash <dev> [--build-dir B] [--encrypt|--no-encrypt] [--erase] [--verify[=10s]] [--until X] [--timeout D]
     espbench reset <dev> [--bootloader] [--verify[=10s]] [--until X] [--timeout D]
-    espbench test <dev> [--build-dir B] [--tags "[ota][modem]"] [--timeout-test 300s] [--junit out.xml]
-                        [--no-flash] [--list]
+    espbench test <dev> [--build-dir B] [--encrypt|--no-encrypt] [--tags "[ota][modem]"] [--timeout-test 300s]
+                        [--junit out.xml] [--no-flash] [--list]
     espbench whoami | register [usuario] [--wait]
     espbench users add <usuario> --tailscale <login> [--role R] | list | push [--bench B] | rm <usuario>
                    | role <u> <rol> | mode M
@@ -626,11 +626,23 @@ def cmd_note(c: lib.Client, a, out: Out) -> int:
         raise EspbenchError("bad_request", 'note: un texto o --clear (espbench note <dev> "testeando, no tocar")')
     if a.text is not None and not a.text.strip():
         raise EspbenchError("bad_request", "note: texto vacío (para borrarla: --clear)")
+    if a.clear and (a.ttl or a.keep):
+        raise EspbenchError("bad_request", "note: --ttl y --keep van con un texto, no con --clear")
+    if a.ttl and a.keep:
+        raise EspbenchError("bad_request", "note: --ttl o --keep, no los dos")
+    life = {}
+    if a.ttl:
+        life["note_ttl_s"] = int(lib.parse_duration(a.ttl, "--ttl"))
+    if a.keep:
+        life["note_keep"] = True
     c.require_meta("notas")
+    if life and "note-life" not in (c.version().get("features") or []):
+        raise EspbenchError("unsupported", "el bench no soporta --ttl/--keep en la nota: actualizalo")
     board = c.resolve(a.dev, need_mac=False)
-    r = c.set_meta(board, note="" if a.clear else a.text)
+    r = c.set_meta(board, note="" if a.clear else a.text, **life)
     return out.emit({"ok": True, "board": board.label, "note": r.get("note"), "note_by": r.get("note_by"),
-                     "note_at": r.get("note_at")}, _human_kv)
+                     "note_at": r.get("note_at"), "note_expires": r.get("note_expires"),
+                     "note_on_release": bool(r.get("note_on_release"))}, _human_kv)
 
 
 def cmd_set(c: lib.Client, a, out: Out) -> int:
@@ -1230,6 +1242,15 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("dev", help="device_key, SN, MAC o tty (sin host: también <dev>@<bench>)")
         return sp
 
+    def encrypt_flags(sp):
+        """`--encrypt` / `--no-encrypt` (flash y test). Sin ninguno, `encrypt` sale del .flashcfg.json que se encuentre
+        desde el directorio actual (default true). Explícito le gana: quien llama sabe si el build es cifrado
+        (flasher_args.json) y no tiene por qué depender de dónde se lo corre. Flashear en plano una placa con flash
+        encryption la deja en loop en el ROM."""
+        enc = sp.add_mutually_exclusive_group()
+        enc.add_argument("--encrypt", dest="encrypt", action="store_true", default=None)
+        enc.add_argument("--no-encrypt", dest="encrypt", action="store_false", default=None)
+
     def waits(sp, timeout_help="espera máxima (default 30s)"):
         sp.add_argument("--until", help="evento (boot, panic, flash...), 're:<regex>', texto, o idle:<dur>")
         sp.add_argument("--timeout", help=timeout_help)
@@ -1254,9 +1275,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--wait", metavar="D", help="sin placa libre: esperar hasta D en la cola de bench-master "
                                                 "(ESPBENCH_MASTER) y reservarla apenas se libere (implica --reserve)")
 
-    sp = add("note", cmd_note, "nota de la placa (aviso: \"testeando, no tocar\")")
+    sp = add("note", cmd_note, "nota de la placa (aviso: \"testeando, no tocar\"); con la placa reservada se borra "
+                               "al liberarla o vencer la reserva; libre, queda")
     sp.add_argument("text", nargs="?", help="texto (hasta 200 caracteres)")
     sp.add_argument("--clear", action="store_true", help="borra la nota")
+    sp.add_argument("--ttl", metavar="D", help="vence en D (1m a 30d), haya reserva o no")
+    sp.add_argument("--keep", action="store_true", help="para siempre, aunque la placa esté reservada")
 
     sp = add("set", cmd_set, "propiedades de la placa: cat=valor, cat+=valor, cat-=valor, cat= (quitar)")
     sp.add_argument("ops", nargs="*", metavar="CAT=VALOR")
@@ -1308,7 +1332,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("flash", cmd_flash, "flashea el build dir (flasher_args.json)")
     sp.add_argument("--build-dir", default="build", help="default build (relativo al project_root)")
-    sp.add_argument("--no-encrypt", dest="encrypt", action="store_false", default=None)
+    encrypt_flags(sp)
     sp.add_argument("--erase", action="store_true")
     sp.add_argument("--verify", nargs="?", const="10s", metavar="D",
                     help="espera el primer boot y una ventana de asentamiento D (default 10s)")
@@ -1325,7 +1349,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("test", cmd_test, "corre un test app de Unity (ESP-IDF) y devuelve el resultado por test")
     sp.add_argument("--build-dir", default="build", help="el test app compilado (default build)")
-    sp.add_argument("--no-encrypt", dest="encrypt", action="store_false", default=None)
+    encrypt_flags(sp)
     sp.add_argument("--tags", help='solo los tests con todas esas tags: "[ota][modem]" o ota,modem')
     sp.add_argument("--timeout-test", default="300s", help="tope por test (default 300s); uno colgado falla solo")
     sp.add_argument("--junit", metavar="ARCHIVO", help="además, el resultado en JUnit XML")

@@ -471,15 +471,53 @@
         if (!d || !d.note) return null;
         var ago = d.note_at ? relTime(d.note_at, now) : null;
         var at = d.note_at ? d.note_at.replace('T', ' ').slice(0, 16) : '';
-        return {text: d.note, by: d.note_by || '', ago: ago || '',
-                title: 'Nota' + (d.note_by ? ' de ' + d.note_by : '') + (at ? ' · ' + at : '') + '\n' + d.note};
+        var life = noteLifeText(d, now);
+        return {text: d.note, by: d.note_by || '', ago: ago || '', life: life,
+                title: 'Nota' + (d.note_by ? ' de ' + d.note_by : '') + (at ? ' · ' + at : '') +
+                       (life ? ' · ' + life : '') + '\n' + d.note};
+    }
+
+    // Cuánto vive la nota (notes.py del server): "hasta liberar" (atada a la reserva con la que se escribió),
+    // "vence en 2 h" (note_expires) o '' (para siempre).
+    function noteLifeText(d, now) {
+        if (!d || !d.note) return '';
+        if (d.note_expires) return expiresText(d.note_expires, now) || 'vencida';
+        return d.note_on_release ? 'hasta liberar' : '';
+    }
+
+    // Opciones de duración del editor de la nota. 'release' solo con un lock que la ate (no un hold); 'cur' = la
+    // que tiene (un vencimiento): guardar sin tocarla no la cambia. def: la que va elegida.
+    var NOTE_TTLS = [[3600, '1 h'], [8 * 3600, '8 h'], [86400, '1 día'], [7 * 86400, '1 semana']];
+
+    function noteLifeOptions(d, now) {
+        var opts = [], locked = !!(d && d.lock_user && d.lock_kind !== 'hold');
+        if (locked || (d && d.note && d.note_on_release)) opts.push({id: 'release', label: 'hasta liberar'});
+        if (d && d.note && d.note_expires) opts.push({id: 'cur', label: noteLifeText(d, now) || 'vencida'});
+        NOTE_TTLS.forEach(function (t) { opts.push({id: 'ttl:' + t[0], label: t[1]}); });
+        opts.push({id: 'keep', label: 'siempre'});
+        var def = d && d.note ? (d.note_on_release ? 'release' : d.note_expires ? 'cur' : 'keep')
+                              : (locked ? 'release' : 'keep');
+        return {options: opts, def: def};
+    }
+
+    // Lo que va en el PATCH con la nota para la duración elegida ('release' y 'cur': nada, el server decide).
+    function noteLifeBody(id) {
+        if (id === 'keep') return {note_keep: true};
+        var m = /^ttl:(\d+)$/.exec(id || '');
+        return m ? {note_ttl_s: +m[1]} : {};
+    }
+
+    // handoff_note al liberar con "Dejar la nota": undefined (no tocarla) salvo que cambie el texto o que esté
+    // atada a la reserva (se iría con ella).
+    function handoffKeep(d, text) {
+        return text !== d.note || d.note_on_release ? text : undefined;
     }
 
     // Línea de la nota (card y header): "✎ texto — juan · hace 5 min". Todo escapado.
     function noteHtml(d, now) {
         var n = noteInfo(d, now);
         if (!n) return '';
-        var meta = [n.by, n.ago].filter(Boolean).join(' · ');
+        var meta = [n.by, n.ago, n.life].filter(Boolean).join(' · ');
         return '<span class="note-text">' + escapeHtml(n.text) + '</span>' +
                (meta ? ' <span class="note-meta">— ' + escapeHtml(meta) + '</span>' : '');
     }
@@ -650,7 +688,10 @@
         case 'release': return d.forced ? 'de ' + (d.user || '?') + ' · forzada' +
                                           (forcedBy(d) ? ' por ' + forcedBy(d) : '') : '';
         case 'session': return [d.tty, d.pid ? 'pid ' + d.pid : ''].filter(Boolean).join(' · ');
-        case 'note': return d.text ? '"' + d.text + '"' : 'borrada';
+        case 'note': return d.text ? '"' + d.text + '"' + (d.until === 'release' ? ' · hasta liberar' : '') +
+                                     (d.expires ? ' · hasta ' + d.expires.replace('T', ' ').slice(0, 16) : '')
+                                   : 'borrada' + (d.reason === 'released' ? ' (se liberó la placa)' :
+                                                  d.reason === 'expired' ? ' (venció)' : '');
         case 'test': return testEventDetail(d);
         case 'wifi': if (d.action === 'degrade') return 'degradada ' + wifiRuleText(d) + (d.until ? ' hasta ' + d.until.slice(11, 16) : '') + forced;
                      if (d.action === 'degrade-off') return 'degradación quitada' + (d.mac ? ' de ' + d.mac : '') + (d.reason === 'vencida' ? ' (venció)' : '') + forced;
@@ -2843,6 +2884,8 @@
         flashInfo: flashInfo, copyOptions: copyOptions, busyBoards: busyBoards, resetConfirmText: resetConfirmText,
         reserveAction: reserveAction, eventHref: eventHref, principalRelation: principalRelation,
         sessionView: sessionView, handoffDefault: handoffDefault, expiringMine: expiringMine,
+        noteLifeText: noteLifeText, noteLifeOptions: noteLifeOptions, noteLifeBody: noteLifeBody,
+        handoffKeep: handoffKeep,
         accessView: accessView, accessPanelHtml: accessPanelHtml,
         usersAdminRows: usersAdminRows,
         setKnownUsers: setKnownUsers, AVATAR_CHOICES: AVATAR_CHOICES, AVATAR_ICONS: AVATAR_ICONS, avatarPickerHtml: avatarPickerHtml,
