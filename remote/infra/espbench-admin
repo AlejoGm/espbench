@@ -13,13 +13,14 @@
 #                                             = espbench-update (sin ref: al PIN o al último release)
 #   espbench-admin master enable|disable|status
 #                                             = espbench-master
-#   espbench-admin users add <usuario> [--role user|admin|archiver|scheduler] [--name "Nombre"]
+#   espbench-admin users add <usuario> --tailscale <login> [--role user|admin] [--name "Nombre"]   (una persona)
+#   espbench-admin users add <usuario> --role archiver|scheduler|master                        (cuenta de sistema)
 #   espbench-admin users list [--json] | reset|rm|disable|enable <usuario> | role <usuario> <rol>
-#   espbench-admin users mode optional|required
-#   espbench-admin users add <usuario> --tailscale <login> [--no-key] | tailscale <usuario> <login>...
+#   espbench-admin users mode optional|required | tailscale <usuario> <login>...
 #   espbench-admin users import <users.json>  (bootstrap D15: el users.json del master, sin mirar la versión)
-#                                             usuarios del bench (meta/users.json; server/users.py). add y reset
-#                                             imprimen la clave una sola vez. Todo salvo list necesita root
+#                                             usuarios del bench (meta/users.json; server/users.py). Las personas
+#                                             entran por Tailscale, sin clave; add y reset de una cuenta de sistema
+#                                             imprimen su clave una sola vez. Todo salvo list necesita root
 set -euo pipefail
 
 BASE="${ESP_BASE:-/opt/esp}"

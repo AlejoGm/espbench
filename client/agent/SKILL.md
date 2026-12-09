@@ -9,16 +9,22 @@ description: Flashear y observar placas ESP32 reales en la Pi de espbench con el
 
 ## Configuración (una vez, antes de reservar)
 
-Usás el **usuario y la clave de la persona que te lanzó** (`ESPBENCH_USER` + `ESPBENCH_KEY`, o `user`/`key` en `~/.config/espbench.json`) y te nombrás con **`ESPBENCH_AGENT`**: un nombre corto por tarea (`ota-pr123`; a-z, 0-9, `.`, `_`, `-`). Todo lo que hagas queda a nombre de `usuario/agente` (`alejo/ota-pr123`): tus reservas, tus flashes y los eventos. No inventes un par ni pidas otra clave. `espbench whoami --json` dice cómo te ve cada bench (`principal`, `role`; un bench con `error: auth` no acepta la clave).
+Los benches reconocen a la persona **por Tailscale** (la máquina desde la que corrés, por whois): no hay claves. Usás el **usuario de la persona que te lanzó** (`ESPBENCH_USER`, o `user` en `~/.config/espbench.json`) y te nombrás con **`ESPBENCH_AGENT`**: un nombre corto por tarea (`ota-pr123`; a-z, 0-9, `.`, `_`, `-`). Todo lo que hagas queda a nombre de `usuario/agente` (`alejo/ota-pr123`): tus reservas, tus flashes y los eventos.
 
+```bash
+export ESPBENCH_USER=alejo ESPBENCH_AGENT=ota-pr123
+espbench whoami --json      # principal "alejo/ota-pr123", via "tailscale", el rol en cada bench
+```
+
+- **No hay clave.** `ESPBENCH_KEY` o una `key` en la config se ignoran (el CLI avisa una vez por stderr). No pidas ni guardes claves, no inventes un par.
 - **Un `ESPBENCH_AGENT` distinto por agente.** Dos agentes del mismo usuario son hermanos: no pueden tocar la placa del otro (`locked`, "la tiene tu agente ..."). Lo que reservó tu usuario sí lo podés usar (y liberar), y tu usuario puede usar y soltar lo tuyo.
-- Si el entorno no tiene `ESPBENCH_KEY` (bench o usuario sin claves todavía), sigue andando el par de antes: `ESPBENCH_USER` + `ESPBENCH_LOCK_TOKEN`, **uno por agente** (`<usuario>-<tarea>` con un token propio). Si un bench contesta `auth` pidiendo usuario (`mode: required`), avisale a la persona: necesitás su clave.
-- **Por Tailscale** (D15): si la persona tiene usuario con su login de Tailscale y no hay `ESPBENCH_KEY`, alcanza con `ESPBENCH_USER` + `ESPBENCH_AGENT`: el bench te reconoce por la máquina (whois) y queda igual a nombre de `usuario/agente` (`espbench whoami --json` trae `tailscale` y `via: tailscale`). La clave, si la hay, la lee el CLI del almacén del sistema (`espbench login <usuario>`, lo corre la persona, no vos). Si `whoami` dice que la persona no tiene usuario, avisale: lo pide ella con `espbench register` (un admin lo aprueba); vos no pidas acceso ni guardes claves.
+- Si `whoami` trae `tailscale` pero sin `principal`, la persona no tiene usuario: avisale, lo pide ella con `espbench register` (un admin lo aprueba). Si `whoami` dice otro usuario que `ESPBENCH_USER` (`message`), corregí `ESPBENCH_USER`. Si un bench contesta `auth` (exit 10), no te reconoce: ¿corrés desde una máquina de la tailnet con la cuenta de la persona? Avisale; no reintentes.
+- Un bench sin usuarios (users.json) no sabe de personas: ahí sigue el par de antes, `ESPBENCH_LOCK_TOKEN` (o el `lock_user`/`lock_token` del `.flashcfg.json`), uno por agente.
 - `espbench who <dev> --json` muestra quién tiene la placa (`mine: true` = vos). `espbench mine --agents --json`: lo tuyo y lo de los agentes de tu usuario.
 
 ### Sesión de agente (al empezar y al terminar)
 
-Con usuario y clave, **abrí una sesión al empezar** y **cerrala al terminar**: lo que reserves o flashees queda atado a
+Con usuario, **abrí una sesión al empezar** y **cerrala al terminar**: lo que reserves o flashees queda atado a
 ella, y si te morís sin cerrarla el banco lo suelta solo (15 min sin señal + 5 de gracia; antes le avisa a tu dueño).
 
 ```bash
@@ -147,7 +153,7 @@ Si el bench tiene dongle (`espbench wifi` no da `unsupported`), la red WiFi de l
 | 7 | `not_found`, `ambiguous`, `device_changed`, `session_down` | la placa no está o en su puerto hay otra: `espbench ls --json` y resolvé de nuevo. `ambiguous`: el mismo nombre en dos benches, elegí con `<dev>@<bench>`. `session_down`: el proceso de la placa en la Pi no corre: `espbench restart-session <dev> --json` y reintentá una vez |
 | 8 | `bad_anchor`, `cursor_expired` | el anchor no existe en esta sesión (`panic` sin panics) o el cursor es de una sesión borrada: usá `session` o `5m` |
 | 9 | `session_ended` | la placa se desconectó o su proceso se relanzó: `espbench ls --json`; si volvió, seguí desde `--since session` |
-| 10 | `network`, `auth`, `bad_key`, `auth_config`, `forbidden` | sin conexión con la Pi, o la clave (`bad_key`: bench-master dice que la clave no vale) (`ESPBENCH_USER`/`ESPBENCH_KEY`) o el token de la API (`ESPBENCH_TOKEN`) faltan o no valen, o el rol del usuario no alcanza (`forbidden`: p. ej. forzar es de admin): avisale al usuario |
+| 10 | `network`, `auth`, `bad_key`, `auth_config`, `forbidden` | sin conexión con la Pi, o el bench no te reconoce por Tailscale (`auth`: no corrés desde la tailnet con la cuenta de la persona, o no tiene usuario), o el token de la API (`ESPBENCH_TOKEN`, solo sin usuario) no vale, o el rol del usuario no alcanza (`forbidden`: p. ej. forzar es de admin): avisale al usuario |
 | 11 | `tests_failed` | `espbench test` corrió y fallaron tests: mirá `tests[]` (`result`, `message`, `file:line`, `log`). No es un error del banco |
 
 Salvo el `reserve` de una reserva vencida, con exit 6 o 10 no reintentes en loop: lo resuelve una persona. Si un error llega **después** de escribir, el JSON trae lo que ya salió (`sent`, `cursor`, `job_id`): no repitas la escritura a ciegas, leé desde ese `cursor`.

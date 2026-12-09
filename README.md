@@ -2,7 +2,7 @@
 
 Remote ESP32 firmware deployment system. Build on your dev machine, flash to an ESP32 connected to a Raspberry Pi (or an Ubuntu PC) over TCP. Includes a persistent serial monitor and web dashboard.
 
-**Version:** 0.67.1
+**Version:** 0.68.0
 
 ---
 
@@ -261,9 +261,19 @@ espbench release mi-board --json
 | 9 | `session_ended` |
 | 10 | `network` / `auth` / `auth_config` |
 
+**Quién sos**: por Tailscale, sin clave. Con usuario en los benches (`espbench register` lo pide en bench-master),
+`ESPBENCH_USER=<usuario>` y, para un agente, `ESPBENCH_AGENT=<nombre>`: el bench te reconoce por la IP de la tailnet
+y todo queda a nombre de `usuario/agente` (`espbench whoami --json`). `ESPBENCH_KEY` o una `key` en la config se
+ignoran con un aviso.
+
+```bash
+export ESPBENCH_USER=alejo ESPBENCH_AGENT=ota-pr123
+espbench whoami --json        # principal alejo/ota-pr123, via tailscale, el rol en cada bench
+```
+
 **Config** (gana la primera): flags (`--host`, `--profile`) > env (`ESPBENCH_HOST`, `ESPBENCH_TOKEN`, `ESPBENCH_USER`,
-`ESPBENCH_LOCK_TOKEN`) > `~/.config/espbench.json` > `remote` del `.flashcfg.json` del proyecto (host, token,
-lock_user, lock_token; chip, `flash_baud` y `encrypt` también salen de ahí).
+`ESPBENCH_AGENT`, `ESPBENCH_LOCK_TOKEN`) > `~/.config/espbench.json` > `remote` del `.flashcfg.json` del proyecto (host,
+token, lock_user, lock_token —para un bench sin usuarios—; chip, `flash_baud` y `encrypt` también salen de ahí).
 
 ```json
 {"default_profile": "lab",

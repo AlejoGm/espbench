@@ -1,7 +1,7 @@
 """Cola de espera de bench-master (master/queue.py, spec bench-v3 §7.5, D11) contra el `server.api` real por ASGI:
-el master retiene con un hold (rol scheduler) la primera placa libre que cumple, el que espera la reclama con su
-clave, un hold sin reclamar pasa al siguiente, la espera vence, el long-poll, y las rutas /api/queue con el login del
-master. Necesita httpx (venv del master)."""
+el master retiene con un hold (rol scheduler) la primera placa libre que cumple, el que espera la reclama como él
+(por Tailscale), un hold sin reclamar pasa al siguiente, la espera vence, el long-poll, y las rutas /api/queue con
+el login del master. Necesita httpx (venv del master)."""
 import asyncio
 import dataclasses
 import json
@@ -30,17 +30,19 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def serve(login):
+    """Los headers de `tailscale serve`: el master los cree desde el propio nodo (el cliente de ASGI es 127.0.0.1)."""
+    return {"Tailscale-User-Login": login, "Tailscale-User-Name": login.split("@")[0]}
+
+
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
     """Un bench real (server.api, por ASGI) con dos placas (una esp32-s3, otra esp32), users.json con alejo, facu y
     el scheduler del master; el master con la misma copia."""
     from server.device_registry import DevicesFile
-    doc = common.empty_users_doc()
-    keys = {}
-    for name, role in (("alejo", "user"), ("facu", "user"), ("scheduler", "scheduler")):
-        doc, keys[name] = common.users_change(doc, "add", name, role)
-    paths.users_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.users_file().write_text(json.dumps(doc))
+    from tests.tailnet import Tailnet
+    people = Tailnet(monkeypatch).write_users(alejo="user", facu="user", scheduler="scheduler")
+    doc = people.doc
     (tmp_path / "master-users.json").write_text(json.dumps(doc))
     for tty, mac in MACS.items():
         log = paths.device_output_log(mac)
@@ -52,7 +54,7 @@ def world(tmp_path):
     DevicesFile().set_meta(MACS["ttyUSB1"], "x", props={"chip": "esp32"})
     cache = BenchCache(scan=lambda: [], now=lambda: "2026-12-02T10:00:00")
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=bench_api.app))
-    auth = {n: f"Bearer {n}:{k}" for n, k in keys.items()}
+    auth = dict(people.bearers)                 # el scheduler; las personas, por Tailscale (`people`)
 
     def sync():
         devs = [dict(dataclasses.asdict(bench_api.registry._build_device_info(t)), tty_name=t) for t in MACS]
@@ -61,7 +63,8 @@ def world(tmp_path):
     sync()
     clock = [time.time()]
     q = mqueue.Queue(cache, http, auth["scheduler"], now=lambda: clock[0], log=lambda m: None)
-    return dict(cache=cache, http=http, auth=auth, sync=sync, queue=q, clock=clock, users_file=tmp_path / "master-users.json")
+    return dict(cache=cache, http=http, auth=auth, people=people, sync=sync, queue=q, clock=clock,
+                users_file=tmp_path / "master-users.json")
 
 
 def test_filter_parse():
@@ -84,11 +87,10 @@ def test_hold_the_first_free_matching_board_and_claim(world):
     assert e["state"] == "held" and e["hold"]["tty"] == "ttyUSB0"
     lock = locks.read("ttyUSB0")
     assert lock.hold and lock.user == "alejo/ci"
-    # otro no la puede reservar; el que espera la reclama con su clave
+    # otro no la puede reservar; el que espera la reclama como él, por Tailscale
     with pytest.raises(bench_api.HTTPException):
-        run(bench_api.device_reserve("ttyUSB0", {}, authorization=world["auth"]["facu"]))
-    req = type("R", (), {"headers": {"x-espbench-agent": "ci"}, "client": None})()
-    run(bench_api.device_reserve("ttyUSB0", {"ttl_s": 900}, authorization=world["auth"]["alejo"], request=req))
+        run(bench_api.device_reserve("ttyUSB0", {}, request=world["people"]["facu"]))
+    run(bench_api.device_reserve("ttyUSB0", {"ttl_s": 900}, request=world["people"].req("alejo", "ci")))
     sync()
     run(q.tick())
     assert e["state"] == "claimed" and locks.read("ttyUSB0").kind is None
@@ -142,8 +144,10 @@ def test_long_poll_returns_when_held(world):
 def test_queue_routes_with_the_master_login(world):
     """POST /api/queue con el login del master (el principal, con el agente); sin login 401; un scheduler no se
     encola; DELETE solo el dueño."""
+    from server import tsid
     app = create_app(cache=world["cache"], poll_s=0, http=world["http"], users_file=world["users_file"],
-                     scheduler_auth=world["auth"]["scheduler"])
+                     scheduler_auth=world["auth"]["scheduler"],
+                     tailscale=tsid.TailscaleIdentity(whois=lambda ip: None, self_ips=lambda: set()))
     a = world["auth"]
 
     async def go():
@@ -151,12 +155,12 @@ def test_queue_routes_with_the_master_login(world):
             anon = await c.post("/api/queue", json={"filter": "chip:esp32-s3"})
             sched = await c.post("/api/queue", json={}, headers={"Authorization": a["scheduler"]})
             r = await c.post("/api/queue", json={"filter": "chip:esp32-s3", "ttl_s": 600},
-                             headers={"Authorization": a["alejo"], "X-Espbench-Agent": "ci"})
+                             headers=dict(serve("alejo@sensify.com"), **{"X-Espbench-Agent": "ci"}))
             eid = r.json()["entry"]["id"]
             got = await c.get(f"/api/queue/{eid}?wait=1")
             lst = await c.get("/api/queue")
-            other = await c.delete(f"/api/queue/{eid}", headers={"Authorization": a["facu"]})
-            mine = await c.delete(f"/api/queue/{eid}", headers={"Authorization": a["alejo"]})
+            other = await c.delete(f"/api/queue/{eid}", headers=serve("facu@sensify.com"))
+            mine = await c.delete(f"/api/queue/{eid}", headers=serve("alejo@sensify.com"))
             return anon, sched, r, got, lst, other, mine
     anon, sched, r, got, lst, other, mine = run(go())
     assert anon.status_code == 401 and sched.status_code == 403

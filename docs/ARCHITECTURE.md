@@ -305,10 +305,11 @@ flash_auth (user/key o token + par) → validate_action → check_flashable (FSM
   decodificar backtraces en vivo; el `.elf` de cada flash lo archiva el master.
 - **El lock queda por tty**, no por MAC, a propósito: `esp32_tmux.sh` lo libera
   al reconectar, y atarlo a la placa cambiaría ese comportamiento.
-- **Quién flashea** (`flash_auth`, spec bench-v3 §4.2): si el header trae `user` + `key` (y opcional `agent`), se
-  validan contra `meta/users.json` y reemplazan al `token` y al par: el lock queda a nombre del principal
-  (`alejo/ota`) con el centinela `~auth`, y el evento `flash` lleva `user` (el principal) y `auth: "user"`. Rol
-  `user` o `admin` (un `archiver` → `forbidden`). Sin `user`/`key`, el camino de siempre (token del flash + par,
+- **Quién flashea** (`flash_auth`, spec bench-v3 §4.2 y §10): la persona de Tailscale de la IP del socket, si es un
+  usuario de `meta/users.json` (con `agent`/`session` opcionales del header), reemplaza al `token` y al par: el lock
+  queda a nombre del principal (`alejo/ota`) con el centinela `~auth`, y el evento `flash` lleva `user` (el
+  principal) y `auth: "tailscale"`. Rol `user` o `admin`. `user`/`key` en el header (el cliente de antes) se
+  rechazan (`unauthorized`, "es por Tailscale"). Sin persona, el camino de siempre (token del flash + par,
   `auth: "pair"`); en `mode: required` ese camino solo vale con el `api_token` (admin heredado).
 
 ### Locks y reservas (`remote/server/locks.py`)
@@ -527,21 +528,31 @@ boot ─────► devremote.service ────────────�
   "Nota y propiedades"). Evento `note` con `handoff: true`. "Dejar la nota" del dashboard manda el texto si estaba
   atada (`EB.handoffKeep`).
 
-### Usuarios y autenticación (`remote/server/users.py`, `auth.py`; spec bench-v3 §4)
+### Usuarios y autenticación (`remote/server/users.py`, `auth.py`; spec bench-v3 §4 y §10)
+
+**Las personas se identifican solo por Tailscale** (D15; sin claves desde 2026-12-09, spec §10.6). Usuario + clave
+queda solo para las **cuentas de sistema** (`common.SYSTEM_ROLES`: `master`, `archiver`, `scheduler`): bench-master y
+sus partes, que corren en nodos con tag que Tailscale no identifica como persona.
 
 - **`meta/users.json`** (`paths.users_file()`): `{version, mode: optional|required, updated, updated_by, users:
-  {nombre: {key_sha256, role: user|admin|archiver|scheduler, name?, avatar?: {icon, color}, disabled?}}}`. El
-  formato y los cambios (alta, reset, baja, rol, modo) están en `common.py` (los comparte el CLI). Claves de 192
-  bits (`secrets.token_urlsafe(24)`) que se muestran una vez; se guarda el sha256 (D1). `users.load()` se relee si
+  {nombre: {role: user|admin|archiver|scheduler|master, tailscale?: [logins], key_sha256? (solo sistema), name?,
+  avatar?: {icon, color}, disabled?}}}`. El formato y los cambios (alta, reset, baja, rol, modo) están en
+  `common.py` (los comparte el CLI). Una persona (`user`, `admin`) no tiene clave: un archivo de antes con su
+  `key_sha256` se lee igual y `validate_users_doc` lo descarta; sin login de Tailscale queda, pero nadie puede ser
+  ella. Una cuenta de sistema tiene una clave de 192 bits (`secrets.token_urlsafe(24)`) que se muestra una vez; se
+  guarda el sha256 (D1). `reset` solo para ellas; pasar una a rol de persona le saca la clave. `users.load()` se relee si
   cambia el mtime; roto o ilegible → falla cerrado (`mode` cuenta como `required`, la API da 500 `auth_config`).
   Escrituras con flock (`users.json.lck`) + temp + `os.replace`, 644. Nombres: usuario `[a-z][a-z0-9-]{1,31}`,
   agente `[a-z0-9][a-z0-9._-]{0,47}`.
-- **Credenciales**: `Authorization: Bearer <usuario>:<clave>` y opcional `X-Espbench-Agent: <agente>` → principal
-  `usuario/agente`, dueño `usuario`. El `api_token` (`Bearer <token>`) vale como **admin heredado** (principal
-  `admin-token`). Flash por TCP: `user`, `key`, `agent` en el header (§5).
+- **Credenciales**: la persona de Tailscale (abajo) y opcional `X-Espbench-Agent: <agente>` → principal
+  `usuario/agente`, dueño `usuario`. `Authorization: Bearer <usuario>:<clave>` solo de una cuenta de sistema; el de
+  una persona es 401 `auth` con un mensaje que dice que es por Tailscale (`auth.TAILSCALE_ONLY`), aunque la clave
+  haya sido la suya y aunque Tailscale la reconozca. El `api_token` (`Bearer <token>`) vale como **admin heredado**
+  (principal `admin-token`). Flash por TCP: la IP del socket y `agent`/`session` en el header (§5); `user`/`key` en
+  el header se rechazan (`unauthorized`).
 - **Modos**: sin archivo, todo como antes. `optional`: además del usuario, lo de antes (par y `api_token`) sigue
-  andando y las lecturas están abiertas. `required` (D3): todo pedido necesita usuario (o el `api_token`), también
-  leer y el WebSocket. Lo cubre el middleware `_RequireLogin` (deja abiertos `/api/version`, `/api/whoami` y lo
+  andando y las lecturas están abiertas. `required` (D3): todo pedido necesita la persona de Tailscale (o una cuenta
+  de sistema, o el `api_token`), también leer y el WebSocket. Lo cubre el middleware `_RequireLogin` (deja abiertos `/api/version`, `/api/whoami` y lo
   estático: el dashboard tiene el login); el WebSocket acepta `?ticket=` (`POST /api/ws-ticket`, un uso, 30 s, en
   memoria del api) o el header Authorization.
 - **Roles** (`auth.require(source, need)`; `auth.require_http` para un handler o un router, que devuelve
@@ -556,25 +567,25 @@ boot ─────► devremote.service ────────────�
   identificó: `user`, `pair` o `token` (sin nada, no va). En `release`, `user` es quien la tenía y `by_user` quien la
   soltó si es otro; en `reserve`, `holder` si se renovó la de otro (el dueño sobre su agente).
 - **Administración**: `espbench-admin users add|list|reset|rm|role|mode|disable|enable|tailscale|import` en la Pi
-  (`python -m server.users`, root salvo `list`); `espbench users add|list|push` desde la máquina de un admin
-  (§11). Migración: deploy en `optional`, cada uno configura `user`/`key`, después `required` (spec §4.7). Con D15
-  (abajo) users.json lo maneja bench-master.
+  (`python -m server.users`, root salvo `list`; una persona con `--tailscale <login>`); `espbench users add|list|push`
+  desde la máquina de un admin (§11). users.json lo maneja bench-master (abajo).
 - **Identidad por Tailscale** (D15, spec §10; `tsid.py`): sin `Authorization`, la persona sale de Tailscale y se busca
   en `tailscale: [logins]` de users.json (`auth.identify_request(headers, peer)`; `Identity.via`: key | tailscale |
   master; `Identity.person`). Del propio nodo (127.0.0.1, ::1 o una IP de Tailscale propia) valen los headers
   `Tailscale-User-Login`/`-Name` de `tailscale serve`; de otra IP de la tailnet, el whois del tailscaled local
   (LocalAPI por su socket o `tailscale whois --json`), cache de 60 s; un nodo con tag no es persona; whois roto →
-  sin identidad (claves). `auth.tailscale` (api.py y remote_esp32.py lo prenden con `tsid.from_env()`;
-  `ESPBENCH_TAILSCALE_ID=off` lo apaga, como en los tests). El flash TCP sin `user`/`key` usa la IP del socket. La
-  clave es opcional (sin ella, solo por Tailscale). Rol `master`: lee (como `archiver`), `PUT /api/users` (también el
-  bootstrap: un users.json nuevo cuyo `master` firma el pedido) y `X-Espbench-On-Behalf: <usuario>`, que solo se
+  sin identidad (la persona queda anónima). `auth.tailscale` (api.py y remote_esp32.py lo prenden con
+  `tsid.from_env()`; `ESPBENCH_TAILSCALE_ID=off` lo apaga, como en los tests). El flash TCP usa la IP del socket. Un
+  agente con nombre inválido es 400 también por Tailscale (antes la persona quedaba anónima). Rol `master`: lee (como
+  `archiver`), `PUT /api/users` (también el bootstrap: un users.json nuevo cuyo `master` firma el pedido con su clave,
+  o un admin de ese archivo reconocido por Tailscale) y `X-Espbench-On-Behalf: <usuario>`, que solo se
   acepta de él (la identidad pasa a ser ese usuario, `via: master`). **Adopción** (`auth.adopt_by_master`, spec
   §10.4): un users.json sin ningún usuario de rol `master` acepta el `PUT /api/users` del master si viene de otro
   equipo de la tailnet con `tag:benchmaster` (`tsid.node`: whois de la IP, nunca el propio nodo) y el Bearer es el
-  `master` del archivo que llega (`via: adopt`; la versión se mira igual). Una sola vez: con un usuario `master`
-  (aunque deshabilitado) solo vale su clave. `ESPBENCH_MASTER_TAG` (`off` la apaga). `espbench-admin users import
-  <archivo>`: reemplaza users.json sin mirar la versión (el bootstrap a mano, sin el tag o en el bench de la propia
-  sensibox).
+  `master` del archivo que llega (`via: adopt`; la versión se mira igual). Es la clave de una cuenta de sistema, que
+  sigue valiendo con solo Tailscale. Una sola vez: con un usuario `master` (aunque deshabilitado) solo vale su clave.
+  `ESPBENCH_MASTER_TAG` (`off` la apaga). `espbench-admin users import <archivo>`: reemplaza users.json sin mirar la
+  versión (el bootstrap a mano, sin el tag o en el bench de la propia sensibox).
 
 ### Ubicación del bench (`remote/server/geo.py`)
 
@@ -738,7 +749,7 @@ bloquea nada por una nota o una propiedad; el CLI y el dashboard los muestran, y
 │   └── jobs/<job_id>/     job.log, result.json, firmware.elf (los bins se borran al terminar el flash, D8)
 ├── devices/unknown-<tty>/ log y eventos de un device sin MAC
 ├── locks/<tty>            "user:token[:expires[:mac]]" (lock del flash / reserva; con usuario: "principal:~auth:...")
-├── meta/users.json        (opcional) usuarios fijos con clave y rol (§8, "Usuarios"); 644
+├── meta/users.json        (opcional) usuarios con rol y login de Tailscale; clave solo las cuentas de sistema; 644
 ├── api_token              (opcional) token de las escrituras del API y del flash; con users.json, admin heredado
 └── jobs/, logs/, current_<tty>.elf   esquema anterior / devices sin MAC
 ```
@@ -879,21 +890,19 @@ espbench.py (CLI de agentes: --json, exit codes) ─┴─► espbench_lib.py �
   sus escrituras van con `require_reservation` → `reservation_lost` si venció o la soltó otro. `expect_mac` en
   todas las escrituras. `force` nunca.
 - **Config**: flags > env > `~/.config/espbench.json` (perfiles) > `.flashcfg.json` > **discovery**.
-- **D15**: `espbench register [usuario] [--wait]` pide acceso en el master con la identidad de Tailscale (y deja el
-  usuario en `~/.config/espbench.json` al aprobarse); `espbench login <usuario>` guarda la clave con `keyring`
-  (Llavero / Administrador de credenciales / Secret Service; sin keyring, el archivo 600) y `Config.load` la lee de
-  ahí; `whoami` muestra la persona de Tailscale; `users push` va al master (`--direct`: a cada bench).
-  `Config.tailscale_mode` (usuario sin clave ni `lock_token`): manda agente y sesión sin Bearer, el bench lo
-  reconoce por whois.
-- **Usuario** (spec bench-v3 §4.8): `user` + `key` (`ESPBENCH_USER`/`ESPBENCH_KEY`, perfil o `remote.user`/
-  `remote.key`) y, un agente, `ESPBENCH_AGENT`. Con ellos todo pedido va con `Authorization: Bearer user:key`
-  (+ `X-Espbench-Agent`), también las lecturas y el `/api/devices` del discovery; el flash TCP manda
-  `user`/`key`/`agent`. Además manda un par derivado de la clave (`lock_user` = principal, `lock_token` =
-  `k-<sha256>`): un bench sin users.json lo usa como el par de siempre. Sin clave, `ESPBENCH_USER` sigue siendo el
-  `lock_user` (con `ESPBENCH_LOCK_TOKEN`). `espbench whoami` (en cada bench: si la clave vale y el rol) y
-  `espbench users add|list|push|reset|rm|role|mode` (`~/.config/espbench-users.json`, solo hashes, 600; `push` hace
-  `PUT /api/users` a cada bench del discovery y a bench-master con `ESPBENCH_MASTER`; a un bench sin users.json y con
-  `api_token`, el primer push va con el token si el usuario da 401).
+- **Usuario, solo por Tailscale** (spec bench-v3 §10, D15; sin claves desde 2026-12-09): `ESPBENCH_USER` (o `user`
+  en el perfil o `~/.config/espbench.json`) y, un agente, `ESPBENCH_AGENT`. Con usuario (`Config.tailscale_mode`) el
+  bench reconoce a la persona por la IP (whois): todo pedido va **sin Authorization**, con `X-Espbench-Agent` y
+  `X-Espbench-Session`, también las lecturas y el `/api/devices` del discovery; el flash TCP manda `agent`/`session`.
+  El token de la API (`ESPBENCH_TOKEN`) va solo sin usuario. El par `lock_user`/`lock_token` (`ESPBENCH_LOCK_TOKEN`,
+  el `remote` de un `.flashcfg.json`) va también si está, para un bench sin users.json, y no apaga el modo
+  Tailscale. **No hay clave**: `ESPBENCH_KEY` o una `key` en la config, un perfil o el `.flashcfg.json` se ignoran
+  con un aviso por stderr, una vez. `espbench register [usuario] [--wait]` pide acceso en el master con la identidad
+  de Tailscale (y deja el usuario en `~/.config/espbench.json` al aprobarse); `whoami` muestra en cada bench el rol y
+  `via`, la persona de Tailscale, y avisa si `ESPBENCH_USER` no es el usuario que la reconoce; `espbench users
+  add|list|push|rm|role|mode` (`~/.config/espbench-users.json`, 600; una persona con `--tailscale <login>`; `push` va
+  al master con `ESPBENCH_MASTER`, `--direct` a cada bench; a un bench sin users.json y con `api_token`, el primer
+  push va con el token si la persona da 401).
 - **Sesión de agente** (F2): `espbench agent start <nombre> [--purpose]` genera la sesión (uuid) y la anota en
   `ESPBENCH_STATE_DIR/agents.json`; imprime `export ESPBENCH_AGENT=… ESPBENCH_SESSION=… [ESPBENCH_PURPOSE=…]`. Con
   `ESPBENCH_SESSION`, todo pedido lleva `X-Espbench-Session` (y el flash, `session`), y cada bench donde se usó queda
@@ -975,28 +984,29 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   `EB.basePath` mapea `/benches/<n>/...` a `/bench/<n>/` (la clave del token de `auth.js` es la misma).
 - **Escrituras desde el master**: nota, propiedades, nombre, ACK, liberar/forzar una reserva, WiFi, ubicación,
   catálogo, update y limpieza van al bench por el proxy, por `EBAuth.fetch`, con el catálogo de ese bench
-  (`EBMeta.forBench`). Antes de F1, con el token de la API de cada bench (`eb.apiToken:/bench/<n>/`); con F1, el
-  usuario.
+  (`EBMeta.forBench`). Antes de F1, con el token de la API de cada bench (`eb.apiToken:/bench/<n>/`); con usuarios,
+  la persona por Tailscale (el master habla por ella con On-Behalf).
 - **Seguridad**: el master escucha en 127.0.0.1 y rechaza `Host` ajeno (DNS rebinding) y escrituras/WebSocket con
   `Origin` ajeno (CSRF). El control de acceso a los benches es de Tailscale: ver `docs/security.md`.
 - **Usuarios** (spec bench-v3 §7.4): el master tiene su copia de users.json (`--users-file`; `PUT /api/users` la
   escribe, la incluye `espbench users push`; sin copia, el primer PUT tiene que venir de un admin del archivo que
-  llega). Si su copia está en `required` o **algún bench** lo está (`users.mode` de su `/api/version`), su API
-  propia (`/api/devices`, `/api/benches`...) pide un usuario de esa copia (`_MasterLogin`; abiertos
-  `/api/version`, que dice `login`, `/api/whoami` y `/api/users`). El proxy reenvía `Authorization`,
-  `X-Espbench-Agent` y el `?ticket=` del WebSocket tal cual: cada bench valida solo. El `BenchCache` lee los benches
+  llega, reconocido por Tailscale). Si su copia está en `required` o **algún bench** lo está (`users.mode` de su `/api/version`), su API
+  propia (`/api/devices`, `/api/benches`...) pide un usuario de esa copia: la persona por Tailscale o una cuenta de
+  sistema con su clave (`_MasterLogin`; abiertos `/api/version`, que dice `login`, `/api/whoami` y `/api/users`). El
+  proxy reenvía `Authorization`, `X-Espbench-Agent` y el `?ticket=` del WebSocket tal cual: cada bench valida solo (y
+  rechaza la clave de una persona). El `BenchCache` lee los benches
   con el usuario `benchmaster` (rol `archiver`): `--users-key-file` (la clave, o `usuario:clave`) o
   `ESPBENCH_MASTER_KEY`; en la sensibox, `$ESP_BASE/master.key`. El archiver lee con la misma credencial salvo
   `--archive-auth-file` / `ESPBENCH_ARCHIVE_AUTH`.
 - **Perfil** (spec §11; `profile.py`): `GET/PATCH /api/me` (name y avatar → users.json por `People.profile`,
-  version+1 y reparto; prefs → `user_prefs.json` del master, por usuario, no a los benches), `POST /api/me/reset-key`
-  (self-service) y `PATCH /api/users/{n}/profile` (admin). La página `/perfil` y localStorage como cache de las prefs.
-- **Personas y users.json** (D15, spec §10; `people.py`): `People.who` = Bearer contra la copia del master o la
-  persona de Tailscale con usuario (lo usan `_MasterLogin`, whoami, la cola y el proxy). Pedir acceso:
+  version+1 y reparto; prefs → `user_prefs.json` del master, por usuario, no a los benches) y
+  `PATCH /api/users/{n}/profile` (admin). Sin claves: ni "Generar clave" ni `reset-key`. La página `/perfil` y localStorage como cache de las prefs.
+- **Personas y users.json** (D15, spec §10; `people.py`): `People.who` = la persona de Tailscale con usuario, o el
+  Bearer de una cuenta de sistema contra la copia del master (`MasterUsers.verify`: nunca el de una persona; el
+  `whoami` del master contesta 401 `bad_key` con quién sos por Tailscale) (lo usan `_MasterLogin`, whoami, la cola y el proxy). Pedir acceso:
   `POST /api/access/request` (identidad de Tailscale; `access_requests.json` al lado del users.json),
   `GET /api/access/requests`, `.../approve {role}` / `.../reject` (admin). Administrar (admin): `POST
-  /api/users/{n}/role`, `DELETE /api/users/{n}`, `POST /api/users/{n}/reset-key` (la clave una vez),
-  `POST /api/users/{n}/tailscale`, `POST /api/users/mode`. La copia del master es la **canónica**: cada cambio
+  /api/users/{n}/role`, `DELETE /api/users/{n}`, `POST /api/users/{n}/tailscale`, `POST /api/users/mode`. La copia del master es la **canónica**: cada cambio
   `version+1` y `push_all` (PUT /api/users a cada bench online con la credencial de rol `master`); cada 10 min
   `reconcile` a los atrasados; si un bench tiene una versión mayor, el master pasa por encima. Un bench con un
   users.json que no conoce al master lo adopta solo porque el push sale del equipo con `tag:benchmaster` (spec
@@ -1021,9 +1031,9 @@ client/benches.py ── tailscale status --json (peers online) + ~/.config/espb
   que cumpla con el criterio de `espbench pick` (`espbench_lib.pick_order`) y le pone un **hold** de 5 min en el
   bench (`POST /api/device/{tty}/hold`) con el usuario de rol `scheduler` (`--scheduler-key-file` /
   `ESPBENCH_MASTER_SCHEDULER_KEY`; en la sensibox `$ESP_BASE/master-scheduler.key`). El master no reserva ni guarda
-  claves de usuarios. Estados: `waiting → held → claimed` (la reservó el que esperaba o su usuario) `| missed` (el
+  claves de usuarios (las personas no tienen). Estados: `waiting → held → claimed` (la reservó el que esperaba o su usuario) `| missed` (el
   hold venció sin reclamar: la placa queda para el siguiente); `waiting → expired`.
-- El cliente la reclama con su propia clave: `espbench pick --wait <D>` (primero intenta un pick normal; sin placa
+- El cliente la reclama como él, por Tailscale: `espbench pick --wait <D>` (primero intenta un pick normal; sin placa
   libre, se encola, espera por long-poll y hace `reserve` en ese bench; al vencer, sale de la cola con
   `queue_timeout`). Reservas muestra la cola, con "Tomarla" sobre un hold propio.
 

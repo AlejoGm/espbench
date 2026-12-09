@@ -4,8 +4,8 @@ queue.py — cola de espera de placas en bench-master (docs/specs/bench-v3.md §
 Abarca todos los benches: "dame una esp32-s3 con LTE apenas se libere". El master no reserva ni guarda claves de
 usuarios: cuando una placa que cumple está libre, le pone un **lock de espera** (`hold`, 5 min) a nombre del primero
 de la cola (`POST /api/device/{tty}/hold` en el bench, con su usuario de rol `scheduler`, que solo puede eso) y le
-avisa. El cliente la reclama con su propia clave (`POST /reserve` en el bench). Si nadie la reclama a tiempo, el hold
-vence solo en el bench y la entrada sale de la cola (`missed`): la placa queda para el siguiente.
+avisa. El cliente la reclama como él mismo, por Tailscale (`POST /reserve` en el bench). Si nadie la reclama a
+tiempo, el hold vence solo en el bench y la entrada sale de la cola (`missed`): la placa queda para el siguiente.
 
     POST   /api/queue          {filter: "chip:esp32-s3 conectividad:lte", ttl_s}   → la entrada (principal = el login)
     GET    /api/queue                                                         → todas, con su posición
@@ -210,7 +210,7 @@ def install(app, queue: "Queue", who: Callable) -> None:
         w = who(request)
         if w is None:
             raise HTTPException(status_code=401, detail={"error": "auth", "message":
-                                "la cola necesita tu usuario (Authorization: Bearer <usuario>:<clave>)"})
+                                "la cola necesita tu usuario, reconocido por Tailscale"})
         return w
 
     def principal_of(request: Request, w: dict) -> str:

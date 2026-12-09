@@ -33,16 +33,6 @@ test('accessPanelHtml: el saludo, el formulario y el pendiente; nada con usuario
     assert.doesNotMatch(EB.accessPanelHtml(EB.accessView({tailscale: {login: '<x>@y', name: '<b>'}})), /<b>&/);
 });
 
-test('keySaveInstructions: espbench login y a mano en Mac, Windows y Linux', () => {
-    const i = EB.keySaveInstructions('alejo', 'K3y_-x');
-    assert.equal(i.cli, 'espbench login alejo');
-    assert.equal(i.mac, 'security add-generic-password -U -s espbench -a alejo -w');      // la pide: no queda en el historial
-    assert.equal(i.windows, 'cmdkey /generic:espbench /user:alejo /pass');
-    assert.match(i.linux, /secret-tool store .* service espbench username alejo$/);
-    assert.doesNotMatch(i.mac + i.windows + i.linux, /K3y/);
-    assert.match(i.env, /ESPBENCH_KEY=K3y_-x/);
-});
-
 test('usersAdminRows: usuarios ordenados con sus logins; pendientes por antigüedad; el master marcado', () => {
     const doc = {users: {facu: {role: 'user', tailscale: ['facu@x.com']}, alejo: {role: 'admin', name: 'Alejo'},
                          benchmaster: {role: 'master'}}};

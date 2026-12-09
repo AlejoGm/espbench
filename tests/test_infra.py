@@ -714,16 +714,19 @@ def test_espbench_admin_users_calls_the_python_cli(tmp_path):
 
 
 def test_espbench_admin_users_for_real(tmp_path):
-    """Con el python y el server de verdad: alta, la clave una vez, list sin la clave."""
+    """Con el python y el server de verdad: alta de una persona (por Tailscale, sin clave) y de una cuenta de sistema
+    (la clave una vez), list sin la clave."""
     env = {"PATH": "/usr/bin:/bin", "ESP_BASE": str(tmp_path), "ESPBENCH_PYTHON": sys.executable,
            "ESPBENCH_ADMIN_TEST": "1", "PYTHONPATH": f"{INFRA.parent.parent}:{INFRA.parent}"}
     def admin(*args):
         return subprocess.run(["bash", str(INFRA / "espbench-admin"), "users", *args], env=env, capture_output=True,
                               text=True, timeout=20)
-    r = admin("add", "facu", "--role", "admin")
+    r = admin("add", "facu", "--role", "admin", "--tailscale", "facu@sensify.com")
+    assert r.returncode == 0, r.stderr
+    r = admin("add", "arch", "--role", "archiver")
     assert r.returncode == 0, r.stderr
     key = [l.strip() for l in r.stdout.splitlines() if l.startswith("    ")][0]
     doc = json.loads((tmp_path / "meta" / "users.json").read_text())
-    assert doc["users"]["facu"]["role"] == "admin" and key not in json.dumps(doc)
+    assert doc["users"]["facu"] == {"role": "admin", "tailscale": ["facu@sensify.com"]} and key not in json.dumps(doc)
     r = admin("list")
-    assert "facu" in r.stdout and key not in r.stdout
+    assert "facu" in r.stdout and "arch" in r.stdout and key not in r.stdout

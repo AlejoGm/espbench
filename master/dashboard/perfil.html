@@ -25,8 +25,7 @@
     <header class="page-h"><h1>Perfil</h1><span class="dim" id="sub"></span></header>
     <section class="card hidden" id="anon">
         <div class="setting"><i class="ti ti-user-question" aria-hidden="true"></i>
-            <div class="tx"><b>Sin usuario</b><span id="anon-why">Entrá (por Tailscale o con tu clave) para ver y cambiar tu perfil.</span></div>
-            <button class="pill sm" id="login">Entrar con clave</button></div>
+            <div class="tx"><b>Sin usuario</b><span id="anon-why">Se entra por Tailscale: abrí el master desde un equipo de la tailnet (o pedí acceso) para ver y cambiar tu perfil.</span></div></div>
     </section>
     <div class="prof-grid hidden" id="profile">
         <section class="card">
@@ -36,8 +35,7 @@
         <section class="card">
             <div class="card-h"><div><h2>Cuenta</h2><div class="sub">La administra un admin (Ajustes → Usuarios)</div></div></div>
             <dl class="kv" id="account"></dl>
-            <div class="prof-key"><b><i class="ti ti-key" aria-hidden="true"></i> Clave para el CLI y los agentes</b><span id="key-why"></span>
-                <div class="acts"><button class="pill sm" id="gen-key"><i class="ti ti-key" aria-hidden="true"></i>Generar clave</button></div></div>
+            <div class="prof-key"><b><i class="ti ti-terminal-2" aria-hidden="true"></i> El CLI y los agentes</b><span id="key-why"></span></div>
         </section>
         <section class="card">
             <div class="card-h"><div><h2>Preferencias</h2><div class="sub">Te siguen entre equipos (se guardan en el master)</div></div></div>
@@ -71,7 +69,7 @@
         document.getElementById('profile').classList.toggle('hidden', !(user && me));
         if (!user || !me) return;
         document.getElementById('sub').textContent = me.user + (me.name ? ' · ' + me.name : '');
-        var how = me.via === 'tailscale' ? 'por Tailscale' + (me.tailscale_now ? ' (' + me.tailscale_now.login + ')' : '') : 'con clave';
+        var how = 'por Tailscale' + (me.tailscale_now ? ' (' + me.tailscale_now.login + ')' : '');
         document.getElementById('account').innerHTML = [
             ['Usuario', esc(me.user) + (me.agent ? ' <span class="dim">(como el agente ' + esc(me.agent) + ')</span>' : '')],
             ['Rol', esc(me.role)],
@@ -79,9 +77,8 @@
             ['Tailscale', me.tailscale.length ? me.tailscale.map(esc).join(', ') : '<span class="dim">ninguna cuenta</span>'],
             ['users.json', 'v' + esc(me.version)]
         ].map(function(r) { return '<dt>' + r[0] + '</dt><dd>' + r[1] + '</dd>'; }).join('');
-        document.getElementById('key-why').textContent = (me.has_key ? 'Tenés una: generar otra la reemplaza (la anterior deja de valer).'
-                                                                     : 'No tenés: en el navegador alcanza con Tailscale.') +
-            ' Sirve para `espbench` y los agentes fuera de Tailscale.';
+        document.getElementById('key-why').textContent = 'Sin clave: desde un equipo de la tailnet, ESPBENCH_USER=' + me.user +
+            ' (y ESPBENCH_AGENT=<nombre> para un agente). Los benches te reconocen por Tailscale.';
         renderPrefs();
         renderMine();
     }
@@ -145,28 +142,6 @@
     });
     EBApp.onPrefs(function() { if (me) renderPrefs(); });
 
-    // ── clave para el CLI (self-service) ──
-    document.getElementById('gen-key').addEventListener('click', function() {
-        if (!me) return;
-        EBUi.modal({title: 'Generar una clave', html: (me.has_key ? 'La clave que tenés deja de valer (el CLI y los agentes que la usen tienen que guardar la nueva). ' : '') +
-                   'La nueva se muestra <b>una sola vez</b>, con cómo guardarla.',
-            actions: [{id: 'cancel', label: 'Cancelar'}, {id: 'go', label: 'Generar', icon: 'key', primary: true}],
-            onAction: function(id, m) {
-                if (id !== 'go') return;
-                m.busy(true);
-                fetch('/api/me/reset-key', {method: 'POST'}).then(function(r) { return r.json().then(function(d) { return [r.ok, r.status, d]; }); })
-                    .then(function(res) {
-                        m.close();
-                        if (!res[0]) { EBUi.modal({title: 'Clave', html: esc(EB.errorText(res[2], res[1])), actions: [{id: 'cancel', label: 'Cerrar'}]}); return; }
-                        me.has_key = true;
-                        EBAuth.setLogin(res[2].user, res[2].key);      // si entraste con clave, seguís con la nueva
-                        render();
-                        EBApp.showKey(res[2].user, res[2].key);
-                    }, function() { m.busy(false); m.error('Error de conexión'); });
-                return false;
-            }});
-    });
-
     // ── mis placas y mis agentes (lo de Reservas, solo lo mío) ──
     function renderMine() {
         var who = EBAuth.user(), owner = who.split('/')[0], st = EBApp.state;
@@ -188,7 +163,6 @@
     }
     EBApp.on(function() { if (me) renderMine(); });
 
-    document.getElementById('login').addEventListener('click', function() { EBAuth.ask(); });
     window.addEventListener('eb-auth', load);
     load();
 </script>

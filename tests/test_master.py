@@ -624,19 +624,32 @@ def test_end_to_end_real_servers():
 # ---------- usuarios (spec bench-v3 §4.5 y §7.4) ----------
 
 def _users_doc(mode="optional", **roles):
-    import common
-    doc = common.empty_users_doc(mode)
-    keys = {}
-    for name, role in roles.items():
-        doc, keys[name] = common.users_change(doc, "add", name, role)
-    return doc, {n: f"Bearer {n}:{k}" for n, k in keys.items()}
+    """Las personas con su login de Tailscale (<nombre>@sensify.com) y las cuentas de sistema con clave. Devuelve
+    (doc, {nombre: Bearer de la cuenta de sistema, o los headers de `tailscale serve` de la persona})."""
+    from tests.tailnet import Tailnet, login_of
+    u = Tailnet().users_doc(mode, **roles)
+    who = {n: {"Authorization": b} for n, b in u.bearers.items()}
+    who.update({n: _ts_serve(login_of(n)) for n in roles if n not in u.bearers})
+    return u.doc, who
+
+
+def _ts_serve(login):
+    """Lo que agrega `tailscale serve` (el master lo cree solo del propio nodo: el cliente de ASGI es 127.0.0.1)."""
+    return {"Tailscale-User-Login": login, "Tailscale-User-Name": login.split("@")[0]}
+
+
+def _ts():
+    """Tailscale del master en los tests: sin whois (nadie desde otra IP); los headers de serve desde 127.0.0.1."""
+    from server import tsid
+    return tsid.TailscaleIdentity(whois=lambda ip: None, self_ips=lambda: set())
 
 
 def test_proxy_carries_the_user_to_the_real_bench(tmp_path):
-    """Authorization y X-Espbench-Agent llegan al server.api real por el proxy: la reserva queda a nombre del
-    principal; en mode required, sin header el bench contesta 401 y con él, los datos."""
-    from server import api as bench_api, locks, paths, runstate
-    doc, b = _users_doc("required", alejo="user")
+    """Lo que el navegador manda llega al server.api real por el proxy: en mode required, sin nada el bench contesta
+    401; una cuenta de sistema (su Bearer) lee y saca el ticket del WebSocket; una clave de persona no pasa, y el bench
+    dice que es por Tailscale (por una persona habla el master, con On-Behalf: tests/test_master_people.py)."""
+    from server import api as bench_api, paths, runstate
+    doc, b = _users_doc("required", alejo="user", bm="archiver")
     paths.users_file().parent.mkdir(parents=True, exist_ok=True)
     paths.users_file().write_text(__import__("json").dumps(doc))
     runstate.write("ttyUSB0", {"mac": "AA:BB:CC:DD:EE:FF", "state": "monitoring"})
@@ -645,16 +658,13 @@ def test_proxy_carries_the_user_to_the_real_bench(tmp_path):
     async def go():
         async with master_client(_cache(bench("pi1")), http=http) as c:
             anon = await c.get("/bench/pi1/api/devices")
-            ok = await c.get("/bench/pi1/api/devices", headers={"Authorization": b["alejo"]})
-            res = await c.post("/bench/pi1/api/device/ttyUSB0/reserve", json={"ttl_s": 60},
-                               headers={"Authorization": b["alejo"], "X-Espbench-Agent": "ota",
-                                        "Origin": "http://localhost:8090"})
-            ticket = await c.post("/bench/pi1/api/ws-ticket", headers={"Authorization": b["alejo"]})
-            return anon, ok, res, ticket
-    anon, ok, res, ticket = run(go())
+            ok = await c.get("/bench/pi1/api/devices", headers=b["bm"])
+            person = await c.get("/bench/pi1/api/devices", headers={"Authorization": "Bearer alejo:la-de-antes"})
+            ticket = await c.post("/bench/pi1/api/ws-ticket", headers=b["bm"])
+            return anon, ok, person, ticket
+    anon, ok, person, ticket = run(go())
     assert anon.status_code == 401 and ok.status_code == 200
-    assert res.status_code == 200, res.text
-    assert locks.read("ttyUSB0").user == "alejo/ota"
+    assert person.status_code == 401 and "Tailscale" in person.json()["detail"]["message"]
     assert ticket.json()["ticket"]
 
 
@@ -676,30 +686,31 @@ def test_ws_proxy_passes_ticket_and_authorization():
 
 
 def test_master_login_when_a_bench_is_required(tmp_path):
-    """Si algún bench está en required, la API propia del master pide un usuario de su users.json; sin
-    users.json en el master, nadie entra (falla cerrado). /api/version sigue abierto y lo dice."""
+    """Si algún bench está en required, la API propia del master pide un usuario de su users.json (la persona por
+    Tailscale, o una cuenta de sistema con su clave); sin users.json en el master, nadie entra (falla cerrado).
+    /api/version sigue abierto y lo dice."""
     doc, b = _users_doc(alejo="admin", bm="archiver")
     req = bench("pi1", DEV_A)
     req.users = {"mode": "required", "version": 3}
     users_file = tmp_path / "master-users.json"
 
     async def go():
-        async with master_client(_cache(req), users_file=users_file) as c:
+        async with master_client(_cache(req), users_file=users_file, tailscale=_ts()) as c:
             v = (await c.get("/api/version")).json()
-            no_file = await c.get("/api/devices", headers={"Authorization": b["alejo"]})
-            boot = await c.put("/api/users", json=doc, headers={"Authorization": b["alejo"]})
+            no_file = await c.get("/api/devices", headers=b["alejo"])
+            boot = await c.put("/api/users", json=doc, headers=b["alejo"])
             anon = await c.get("/api/devices")
-            ok = await c.get("/api/devices", headers={"Authorization": b["bm"]})
+            ok = await c.get("/api/devices", headers=b["bm"])
             bad = await c.get("/api/benches", headers={"Authorization": "Bearer alejo:mal"})
-            who = (await c.get("/api/whoami", headers={"Authorization": b["alejo"]})).json()
-            stale = await c.put("/api/users", json=doc, headers={"Authorization": b["alejo"]})
+            who = (await c.get("/api/whoami", headers=b["alejo"])).json()
+            stale = await c.put("/api/users", json=doc, headers=b["alejo"])
             return v, no_file, boot, anon, ok, bad, who, stale
     v, no_file, boot, anon, ok, bad, who, stale = run(go())
     assert v["login"] is True and v["users"] is None
     assert no_file.status_code == 401 and "users.json" in no_file.json()["detail"]["message"]
     assert boot.status_code == 200 and users_file.exists()
     assert anon.status_code == 401 and ok.status_code == 200 and bad.status_code == 401
-    assert (who["principal"], who["role"]) == ("alejo", "admin")
+    assert (who["principal"], who["role"], who["via"]) == ("alejo", "admin", "tailscale")
     assert stale.status_code == 409
 
 
@@ -716,13 +727,13 @@ def test_master_put_users_needs_admin(tmp_path):
     users_file = tmp_path / "u.json"
     users_file.write_text(__import__("json").dumps(doc))
     import common
-    newer, _ = common.users_change(doc, "add", "nuevo")
+    newer, _ = common.users_change(doc, "add", "nuevo", tailscale=["nuevo@sensify.com"])
 
     async def go():
-        async with master_client(_cache(), users_file=users_file) as c:
-            return (await c.put("/api/users", json=newer, headers={"Authorization": b["facu"]}),
-                    await c.put("/api/users", json=newer, headers={"Authorization": b["alejo"]}),
-                    await c.get("/api/users", headers={"Authorization": b["facu"]}))
+        async with master_client(_cache(), users_file=users_file, tailscale=_ts()) as c:
+            return (await c.put("/api/users", json=newer, headers=b["facu"]),
+                    await c.put("/api/users", json=newer, headers=b["alejo"]),
+                    await c.get("/api/users", headers=b["facu"]))
     no, yes, listed = run(go())
     assert no.status_code == 403 and yes.status_code == 200
     assert set(listed.json()["users"]) == {"alejo", "facu", "nuevo"} and "key_sha256" not in listed.text

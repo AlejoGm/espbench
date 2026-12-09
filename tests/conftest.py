@@ -18,3 +18,17 @@ def _isolated_esp_base(monkeypatch, tmp_path):
     monkeypatch.setenv("ESPBENCH_GEO", "off")
     monkeypatch.setenv("ESPBENCH_TAILSCALE_ID", "off")
     monkeypatch.setenv("ESPBENCH_KEYRING", "off")           # nunca el Llavero real del que corre los tests      # sin whois al tailscaled real (D15: los tests lo inyectan)
+
+
+@pytest.fixture(autouse=True)
+def _restore_tailscale_identity():
+    """tests/tailnet.py (Tailnet sin monkeypatch) instala su whois falso en `server.auth.tailscale`: se restaura al
+    terminar cada test."""
+    import sys
+    mod = sys.modules.get("server.auth")
+    before = getattr(mod, "tailscale", None) if mod else None
+    yield
+    mod = sys.modules.get("server.auth")
+    if mod is not None:
+        from server import tsid
+        mod.tailscale = before if before is not None else tsid.DISABLED

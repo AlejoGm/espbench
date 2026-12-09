@@ -19,12 +19,14 @@ espbench — CLI para agentes (y humanos) sobre client/espbench_lib.py.
     espbench reset <dev> [--bootloader] [--verify[=10s]] [--until X] [--timeout D]
     espbench test <dev> [--build-dir B] [--encrypt|--no-encrypt] [--tags "[ota][modem]"] [--timeout-test 300s]
                         [--junit out.xml] [--no-flash] [--list]
-    espbench whoami
-    espbench users add <usuario> [--role R] | list | push [--bench B] | reset|rm <usuario> | role <u> <rol> | mode M
+    espbench whoami | register [usuario] [--wait]
+    espbench users add <usuario> --tailscale <login> [--role R] | list | push [--bench B] | rm <usuario>
+                   | role <u> <rol> | mode M
 
-Identidad: ESPBENCH_USER + ESPBENCH_KEY (o user/key en ~/.config/espbench.json) y, un agente, ESPBENCH_AGENT:
-todo pedido va como `usuario` o `usuario/agente` (spec bench-v3 §4). Sin clave, el par de antes
-(ESPBENCH_USER + ESPBENCH_LOCK_TOKEN).
+Identidad: por Tailscale (spec bench-v3 §10, D15). ESPBENCH_USER (o user en ~/.config/espbench.json) y, un agente,
+ESPBENCH_AGENT: todo pedido va como `usuario` o `usuario/agente`, sin clave; el bench te reconoce por la IP de la
+tailnet. No hay clave: ESPBENCH_KEY o una `key` en la config se ignoran con un aviso. Sin usuario, el par de antes
+(lock_user + ESPBENCH_LOCK_TOKEN) para un bench sin users.json.
 
 Comunes: --json, --host, --profile, --bench, --expect-panic. Con --json, un objeto
 JSON por comando en stdout. Exit codes y `error`: docs/specs/agents-cli.md §8.3.
@@ -209,7 +211,7 @@ def _human_whoami(r: dict) -> None:
 
 
 def cmd_whoami(cfg: lib.Config, a, out: Out) -> int:
-    """Quién soy (principal) y, en cada bench, si la clave vale y con qué rol."""
+    """Quién soy (principal) y, en cada bench, si me reconoce por Tailscale y con qué rol."""
     rows = []
     tailscale = None
     targets = _auth_targets(cfg, a, out, with_master=True, master_always=True)
@@ -223,19 +225,20 @@ def cmd_whoami(cfg: lib.Config, a, out: Out) -> int:
         except EspbenchError as e:
             rows.append({"bench": name, "ok": False, "error": e.error, "message": e.message})
     seen = next((x["principal"] for x in rows if x.get("ok") and x.get("principal")), None)
-    principal = cfg.principal if cfg.authenticated else seen
+    principal = seen or (cfg.principal if cfg.tailscale_mode else None)
     r = {"ok": True, "principal": principal, "user": cfg.user or (seen.split("/")[0] if seen else None),
          "agent": cfg.agent or None, "tailscale": tailscale,
-         "lock_user": None if (cfg.authenticated or cfg.tailscale_mode) else (cfg.lock_user or None), "benches": rows}
-    if cfg.user and not cfg.key and cfg.lock_token:
-        r["message"] = "ESPBENCH_USER sin ESPBENCH_KEY: se usa como lock_user (el par de antes)"
+         "lock_user": None if cfg.tailscale_mode else (cfg.lock_user or None), "benches": rows}
+    if seen and cfg.user and seen.split("/")[0] != cfg.user:
+        r["message"] = (f"ESPBENCH_USER dice {cfg.user}, pero los benches te reconocen por Tailscale como "
+                        f"{seen.split('/')[0]}: corregí ESPBENCH_USER (o user en la config)")
     elif tailscale and not seen:
         r["message"] = (f"te vemos por Tailscale como {tailscale.get('login')}, pero no tenés usuario: "
                         "`espbench register` (pide acceso en bench-master)")
     return out.emit(r, _human_whoami)
 
 
-# ---------- D15: register / login ----------
+# ---------- D15: register ----------
 
 def _master_client(cfg: lib.Config, out: Out) -> lib.Client:
     master = os.environ.get("ESPBENCH_MASTER", "").strip().rstrip("/")
@@ -247,7 +250,7 @@ def _master_client(cfg: lib.Config, out: Out) -> lib.Client:
 def cmd_register(cfg: lib.Config, a, out: Out) -> int:
     """Pide acceso en bench-master con tu identidad de Tailscale (D15). --wait: espera la aprobación de un admin y
     deja tu usuario en ~/.config/espbench.json."""
-    mc = _master_client(dataclasses.replace(cfg, user="", key="", token="", agent="", session=""), out)
+    mc = _master_client(dataclasses.replace(cfg, user="", token="", agent="", session=""), out)
     w = mc.whoami()
     if w.get("user"):
         lib.update_user_config({"user": w["user"]})
@@ -274,41 +277,10 @@ def cmd_register(cfg: lib.Config, a, out: Out) -> int:
     return out.emit(r, _human_kv)
 
 
-def cmd_login(cfg: lib.Config, a, out: Out) -> int:
-    """Guarda tu clave (la que te dio un admin al regenerarla) en el almacén seguro del sistema (keyring: Llavero,
-    Administrador de credenciales, Secret Service); sin keyring, en ~/.config/espbench.json (600). Para el CLI y los
-    agentes en lugares donde Tailscale no alcanza."""
-    import getpass
-    if a.key_stdin:
-        key = sys.stdin.readline().strip()
-    else:
-        key = getpass.getpass(f"Clave de {a.name}: ").strip()
-    if not key:
-        raise EspbenchError("bad_request", "clave vacía")
-    import common
-    if not common.valid_user_name(a.name):
-        raise EspbenchError("bad_request", f"usuario inválido: {a.name}")
-    checked = None
-    if os.environ.get("ESPBENCH_MASTER") or cfg.host:
-        c = (_master_client if os.environ.get("ESPBENCH_MASTER") else
-             (lambda cf, o: lib.Client(cf, log=o.log)))(dataclasses.replace(cfg, user=a.name, key=key, agent="",
-                                                                             session=""), out)
-        try:
-            w = c.whoami()
-            checked = w.get("user") == a.name
-            if not checked:
-                raise EspbenchError("auth", f"la clave no es de {a.name}")
-        except EspbenchError as e:
-            if e.error in ("auth",):
-                raise EspbenchError("auth", f"{c.config.base_url} no acepta esa clave para {a.name}")
-            checked = None                          # sin red: se guarda igual
-    where = lib.save_key(a.name, key, cfg.config_path)
-    return out.emit({"ok": True, "user": a.name, "stored": where, "checked": checked}, _human_kv)
-
-
 def _human_users(r: dict) -> None:
     if r.get("key"):
-        print(f"Clave de {r['user']} (se muestra una sola vez):\n\n    {r['key']}\n")
+        print(f"Clave de la cuenta de sistema {r['user']} (se muestra una sola vez):\n\n    {r['key']}\n")
+    if r.get("user") and r.get("version") and not r.get("pushed"):
         print(f"Después: `espbench users push` (sube {r['file']} a los benches)")
     doc = r.get("doc")
     if doc:
@@ -320,7 +292,8 @@ def _human_users(r: dict) -> None:
 
 
 def cmd_users(cfg: lib.Config, a, out: Out) -> int:
-    """users.json local del admin (solo hashes) y push a los benches (+ bench-master) por PUT /api/users."""
+    """users.json local del admin y push a los benches (+ bench-master) por PUT /api/users. Las personas van con su
+    login de Tailscale y sin clave; solo una cuenta de sistema (master, archiver, scheduler) tiene."""
     import common
     path = lib.users_file()
     doc = lib.load_users_file(path)
@@ -342,10 +315,12 @@ def cmd_users(cfg: lib.Config, a, out: Out) -> int:
                 try:
                     res = c.put_users(doc)
                 except EspbenchError as e:
-                    # Bootstrap de un bench sin users.json con api_token: el primer push va con el token
-                    if e.error != "auth" or not c.config.token or not c.config.authenticated:
+                    # Bootstrap de un bench sin users.json con api_token: el primer push va con el token (con usuario
+                    # el token no se manda: ahí la persona la reconoce Tailscale)
+                    if e.error != "auth" or not c.config.token or not c.config.tailscale_mode:
                         raise
-                    res = lib.Client(dataclasses.replace(c.config, user="", key=""), log=out.log).put_users(doc)
+                    res = lib.Client(dataclasses.replace(c.config, user="", agent="", session=""),
+                                     log=out.log).put_users(doc)
                 pushed.append({"bench": name, "ok": True, "version": res.get("version")})
             except EspbenchError as e:
                 pushed.append({"bench": name, "ok": False, "error": e.error, "message": e.message})
@@ -354,13 +329,17 @@ def cmd_users(cfg: lib.Config, a, out: Out) -> int:
         if not ok:
             r.update(error="push_failed", message="no se pudo subir a todos (ver pushed)")
         return out.emit(r, _human_users)
+    if a.op == "add" and (a.role or "user") not in common.SYSTEM_ROLES and not a.tailscale:
+        raise EspbenchError("bad_request", f"{a.name} es una persona: entra por Tailscale, sin clave. "
+                                           f"`espbench users add {a.name} --tailscale <login>`")
     try:
         if a.op == "mode":
             new, key = common.users_change(doc, "mode", a.name, by=cfg.user or None,
                                            now=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         else:
             new, key = common.users_change(doc, a.op, a.name, role=a.role, by=cfg.user or None,
-                                           now=time.strftime("%Y-%m-%dT%H:%M:%S%z"), display=a.display)
+                                           now=time.strftime("%Y-%m-%dT%H:%M:%S%z"), display=a.display,
+                                           tailscale=a.tailscale)
     except common.UsersError as e:
         raise EspbenchError("bad_request", str(e))
     lib.save_users_file(new, path)
@@ -413,9 +392,9 @@ def cmd_agent(cfg: lib.Config, a, out: Out) -> int:
     """agent start <nombre> [--purpose]: crea la sesión (un id propio; cada bench la registra al verla) e imprime los
     export. ping: heartbeat. stop: suelta todo lo de la sesión en todos los benches."""
     import uuid
-    if not (cfg.authenticated or cfg.tailscale_mode):
-        raise EspbenchError("bad_request", "las sesiones de agente son de un usuario: ESPBENCH_USER (+ ESPBENCH_KEY, "
-                                           "o que el bench te reconozca por Tailscale)")
+    if not cfg.tailscale_mode:
+        raise EspbenchError("bad_request", "las sesiones de agente son de un usuario: ESPBENCH_USER (el bench te "
+                                           "reconoce por Tailscale)")
     if a.op == "start":
         import common
         if not a.name or not common.valid_agent_name(a.name):
@@ -459,8 +438,8 @@ def _human_agents(r: dict) -> None:
 
 def cmd_agents(cfg: lib.Config, a, out: Out) -> int:
     """Mis sesiones de agente (y sus placas) en todos los benches."""
-    if not (cfg.authenticated or cfg.tailscale_mode):
-        raise EspbenchError("bad_request", "agents necesita tu usuario (ESPBENCH_USER, con clave o por Tailscale)")
+    if not cfg.tailscale_mode:
+        raise EspbenchError("bad_request", "agents necesita tu usuario (ESPBENCH_USER, por Tailscale)")
     rows, errors = [], []
     for name, c in _auth_targets(cfg, a, out):
         try:
@@ -478,7 +457,7 @@ def cmd_agents(cfg: lib.Config, a, out: Out) -> int:
 
 def cmd_release_agents(cfg: lib.Config, a, out: Out) -> int:
     """release --agent <nombre> | --all: el dueño suelta lo de sus agentes en todos los benches (sin forzar)."""
-    if not (cfg.authenticated or cfg.tailscale_mode):
+    if not cfg.tailscale_mode:
         raise EspbenchError("bad_request", "release --agent/--all necesita tu usuario (ESPBENCH_USER)")
     owner_cfg = dataclasses.replace(cfg, agent="", session="", sources=dict(cfg.sources))
     want = (lambda u: u == f"{cfg.user}/{a.agent}") if a.agent else (lambda u: u.startswith(cfg.user + "/"))
@@ -603,13 +582,13 @@ def cmd_pick(c: lib.Client, a, out: Out) -> int:
 
 def _pick_wait(c: lib.Client, a, out: Out, where: list, skipped: list) -> int:
     """pick --wait (spec bench-v3 §7.5, D11): sin placa libre, a la cola de bench-master (ESPBENCH_MASTER). El master
-    la retiene 5 min a mi nombre (hold) apenas se libera una que cumple; acá se espera por long-poll y se reclama con
-    mi propia clave (reserve en el bench). Si se vence la espera, se sale de la cola: queue_timeout."""
+    la retiene 5 min a mi nombre (hold) apenas se libera una que cumple; acá se espera por long-poll y se reclama
+    como yo, por Tailscale (reserve en el bench). Si se vence la espera, se sale de la cola: queue_timeout."""
     master = os.environ.get("ESPBENCH_MASTER", "").strip().rstrip("/")
     if not master:
         raise EspbenchError("bad_request", "pick --wait usa la cola de bench-master: ESPBENCH_MASTER=http://<master>:8090")
-    if not (c.config.authenticated or c.config.tailscale_mode):
-        raise EspbenchError("bad_request", "pick --wait necesita tu usuario (ESPBENCH_USER, con clave o por Tailscale)")
+    if not c.config.tailscale_mode:
+        raise EspbenchError("bad_request", "pick --wait necesita tu usuario (ESPBENCH_USER, por Tailscale)")
     limit = lib.parse_duration(a.wait, "--wait")
     mc = lib.Client(dataclasses.replace(c.config, host=master, sources=dict(c.config.sources)), log=out.log)
     flt = " ".join(f"{k}:{v or ''}" for k, v in where)
@@ -976,14 +955,16 @@ def _owner(user: str) -> str:
 
 
 def cmd_mine(c: lib.Client, a, out: Out) -> int:
-    """Lo que tengo yo (mi principal, o ESPBENCH_USER sin clave) y, con --agents, mis agentes (<usuario>/<agente>;
+    """Lo que tengo yo (mi principal, o el lock_user sin usuario) y, con --agents, mis agentes (<usuario>/<agente>;
     sin usuarios, también la convención <usuario>-<tarea>), en todos los benches."""
     me = c.config.me
     if not me:
-        raise EspbenchError("bad_request", "mine necesita ESPBENCH_USER (y ESPBENCH_KEY, o lock_user en el perfil)")
-    if c.config.authenticated or c.config.tailscale_mode:
+        raise EspbenchError("bad_request", "mine necesita ESPBENCH_USER (o lock_user en el perfil)")
+    if c.config.tailscale_mode:
         owner = c.config.user if a.agents else None
-        own = (lambda u: u.split("/", 1)[0])
+        # usuario/agente (un bench con usuarios) o, en uno sin users.json, la convención <usuario>-<tarea>. No _owner:
+        # cortaría un usuario con guión (juan-pablo → juan).
+        own = (lambda u: u.split("/", 1)[0] if "/" in u else (owner if owner and u.startswith(owner + "-") else u))
     else:
         owner = _owner(me) if a.agents else None
         own = _owner
@@ -1227,7 +1208,7 @@ COMMAND_GROUPS = """comandos por flujo:
   mirar       events, logs (-f para seguir), open
   etiquetar   note, set (propiedades de una placa), props (catálogo del bench)
   reparar     ack, restart-session, wifi
-  usuarios    whoami, register, login, users (add, list, push)
+  usuarios    whoami, register, users (add, list, push)
   agentes     agent start|ping|stop, agents, release --agent/--all
 
 `espbench <comando> -h` para el detalle de cada uno."""
@@ -1394,20 +1375,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("name", nargs="?", help="usuario propuesto (default: la parte local de tu login de Tailscale)")
     sp.add_argument("--note", help="para el admin (\"soy de electrónica\")")
     sp.add_argument("--wait", nargs="?", const="1h", metavar="D", help="esperar la aprobación (default 1h)")
-    sp = add("login", cmd_login, "guardar tu clave en el almacén seguro del sistema (keyring)", dev=False)
-    sp.add_argument("name", help="tu usuario")
-    sp.add_argument("--key-stdin", action="store_true", help="leer la clave de stdin (sin preguntar)")
     sp = add("agent", cmd_agent, "sesión de agente: start <nombre> [--purpose], ping, stop", dev=False)
     sp.add_argument("op", choices=("start", "ping", "stop"))
     sp.add_argument("name", nargs="?", help="con start: el nombre del agente (ESPBENCH_AGENT)")
     sp.add_argument("--purpose", help="con start: para qué (lo ve el dueño en el master)")
     add("agents", cmd_agents, "mis sesiones de agente y sus placas, en todos los benches", dev=False)
     sp = add("users", cmd_users, "usuarios: users.json local del admin y push a los benches", dev=False)
-    sp.add_argument("op", choices=("add", "list", "push", "reset", "rm", "role", "mode", "disable", "enable"))
+    sp.add_argument("op", choices=("add", "list", "push", "reset", "rm", "role", "mode", "disable", "enable"),
+                    help="reset: clave nueva de una cuenta de sistema (las personas no tienen)")
     sp.add_argument("name", nargs="?", help="usuario (mode: optional|required)")
     sp.add_argument("role", nargs="?", help="con role: user|admin|archiver|scheduler")
     sp.add_argument("--role", dest="role_opt", help="con add: rol (default user)")
     sp.add_argument("--name", dest="display", help="con add: nombre para mostrar")
+    sp.add_argument("--tailscale", action="append", metavar="LOGIN",
+                    help="con add: el login de Tailscale de la persona (así entra; se puede repetir)")
     sp.add_argument("--direct", action="store_true", help="con push: a cada bench, no por bench-master")
     return p
 
@@ -1433,8 +1414,7 @@ def main(argv=None) -> int:
                               device=getattr(a, "dev", None))
         if a.fn is cmd_release and (getattr(a, "agent", None) or getattr(a, "all", False)):
             a.fn = cmd_release_agents
-        if a.fn in (cmd_benches, cmd_whoami, cmd_users, cmd_agent, cmd_agents, cmd_release_agents, cmd_register,
-                    cmd_login):
+        if a.fn in (cmd_benches, cmd_whoami, cmd_users, cmd_agent, cmd_agents, cmd_release_agents, cmd_register):
             if a.fn is cmd_users:
                 _users_args(a)
             return a.fn(cfg, a, out)

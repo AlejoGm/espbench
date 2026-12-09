@@ -77,7 +77,7 @@ function store() {
 }
 const resp = (status) => ({status, ok: status < 400, json: () => Promise.resolve({}), url: 'http://m/bench/europa/api/x'});
 
-test('auth.js: un 401/403 de un bench anterior a D15 muestra el aviso y no la barra; otro bench, la barra de siempre', async () => {
+test('auth.js: un 401/403 de un bench anterior a D15 muestra el aviso y no la barra; otro bench, la barra que corresponde', async () => {
     const old = {name: 'europa', version: '0.61.1', users: {mode: 'optional', version: 12}};
     const run = async (version, status) => {
         const asked = [], notices = [];
@@ -92,8 +92,8 @@ test('auth.js: un 401/403 de un bench anterior a D15 muestra el aviso y no la ba
     assert.deepEqual([x.status, x.asked.length, x.notices.length], [401, 0, 1]);
     x = await run(old, 403);
     assert.deepEqual([x.status, x.asked.length, x.notices.length], [403, 0, 1]);
-    x = await run(Object.assign({}, old, {version: '0.63.0'}), 401);       // acepta claves: la barra
-    assert.deepEqual([x.asked, x.notices.length], [['login'], 0]);
+    x = await run(Object.assign({}, old, {version: '0.63.0'}), 401);       // con usuarios: la barra de Tailscale
+    assert.deepEqual([x.asked, x.notices.length], [['tailscale'], 0]);
     x = await run({version: '0.50.0', auth: true}, 401);                   // solo token: la barra del token
     assert.deepEqual([x.asked, x.notices.length], [['token'], 0]);
 });

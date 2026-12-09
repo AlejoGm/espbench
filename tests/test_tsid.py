@@ -134,10 +134,15 @@ def test_unknown_person_is_anonymous_but_known(ts):
     assert ident.public()["tailscale"]["login"] == "alejo@sensify.com"
 
 
-def test_bearer_wins_over_tailscale_and_whois_is_not_asked(ts):
-    b = users_doc(alejo=("admin", ["alejo@sensify.com"], False), facu=("user", [], True))
-    ident = auth.identify_request({"authorization": b["facu"]}, ALEJO_IP)
-    assert ident.user == "facu" and ident.via == "key" and ts.whois.calls == []
+def test_a_person_bearer_is_rejected_and_whois_is_not_asked(ts):
+    """Solo Tailscale (2026-12-09): un Bearer usuario:clave de una persona es 401 aunque Tailscale la conozca; una
+    cuenta de sistema sí entra con su clave. Con Bearer no se pregunta el whois."""
+    b = users_doc(alejo=("admin", ["alejo@sensify.com"], False), arch=("archiver", [], True))
+    with pytest.raises(auth.Denied) as e:
+        auth.identify_request({"authorization": "Bearer alejo:k3y"}, ALEJO_IP)
+    assert e.value.status == 401 and "Tailscale" in e.value.message and ts.whois.calls == []
+    ident = auth.identify_request({"authorization": b["arch"]}, ALEJO_IP)
+    assert ident.user == "arch" and ident.via == "key" and ts.whois.calls == []
 
 
 def test_disabled_user_is_not_identified(ts):
@@ -147,7 +152,7 @@ def test_disabled_user_is_not_identified(ts):
     assert auth.identify_request({}, ALEJO_IP).method == "none"
 
 
-def test_keyless_user_can_not_log_in_with_a_key():
+def test_a_person_can_not_log_in_with_a_key():
     users_doc(alejo=("user", ["alejo@sensify.com"], False))
     with pytest.raises(auth.Denied):
         auth.identify("Bearer alejo:")
@@ -155,12 +160,12 @@ def test_keyless_user_can_not_log_in_with_a_key():
 
 def test_on_behalf_only_from_the_master_role(ts):
     b = users_doc(benchmaster=("master", [], True), alejo=("user", ["alejo@sensify.com"], False),
-                  facu=("admin", [], True))
+                  arch=("archiver", [], True))
     ident = auth.identify_request({"authorization": b["benchmaster"], "x-espbench-on-behalf": "alejo",
                                    "x-espbench-agent": "ui"}, BENCH_IP)
     assert (ident.principal, ident.role, ident.via) == ("alejo/ui", "user", "master")
-    with pytest.raises(auth.Denied) as e:                       # un admin no habla por otro
-        auth.identify_request({"authorization": b["facu"], "x-espbench-on-behalf": "alejo"}, ALEJO_IP)
+    with pytest.raises(auth.Denied) as e:                       # otra cuenta de sistema no habla por nadie
+        auth.identify_request({"authorization": b["arch"], "x-espbench-on-behalf": "alejo"}, BENCH_IP)
     assert e.value.status == 403
     with pytest.raises(auth.Denied) as e:                       # sin credencial, nunca
         auth.identify_request({"x-espbench-on-behalf": "alejo"}, ALEJO_IP)
@@ -233,13 +238,14 @@ def test_users_format_with_tailscale():
     assert common.user_by_tailscale(doc, "ALEJO@sensify.com") == "alejo"
     with pytest.raises(common.UsersError):                      # el mismo login en dos usuarios
         common.users_change(doc, "add", "otro", tailscale=["alejo@sensify.com"], with_key=False)
-    with pytest.raises(common.UsersError):                      # ni clave ni login
-        common.validate_users_doc({"version": 1, "users": {"x1": {"role": "user"}}})
+    # sin login: se lee (un archivo de antes), pero no hay forma de ser x1
+    doc1 = common.validate_users_doc({"version": 1, "users": {"x1": {"role": "user"}}})
+    assert doc1["users"]["x1"] == {"role": "user"}
     assert common.suggest_user_name("alejo.gm@sensify.com") == "alejo-gm"
     assert common.suggest_user_name("alejo@x.com", {"alejo"}) == "alejo2"
     assert common.suggest_user_name("9@x.com") is None
-    doc, key = common.users_change(doc, "reset", "alejo")
-    assert key and doc["users"]["alejo"]["key_sha256"] == common.hash_user_key(key)
+    with pytest.raises(common.UsersError):                      # una persona no tiene clave
+        common.users_change(doc, "reset", "alejo")
 
 
 def test_serve_header_name_with_accents_is_decoded(ts):

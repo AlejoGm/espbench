@@ -102,9 +102,6 @@ body.tv .tv-link { display: none; }
 .access-err { color: var(--bad); font-size: 13px; }
 .access-err:empty { display: none; }
 .access-panel .bad { color: var(--bad); }
-.key-tabs { display: flex; gap: 6px; margin: 8px 0; }
-.key-tabs button.on { background: var(--ink); color: var(--page); }
-.key-cmd { font-family: 'JetBrains Mono', monospace; font-size: 12.5px; background: var(--row); padding: 8px 10px; border-radius: var(--r-sm); word-break: break-all; }
 .uadm-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .uadm-row .tx { flex: 1; min-width: 180px; display: flex; flex-direction: column; }
 .uadm-row .tx span { color: var(--ink2); font-size: 12.5px; }

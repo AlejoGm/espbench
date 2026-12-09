@@ -53,6 +53,10 @@ def hw_model_from_project_name(project_name: str) -> str:
 # master (D15): bench-master. Lee como archiver, reemplaza users.json (PUT /api/users, es el dueño) y habla por una
 # persona (X-Espbench-On-Behalf). No es admin de placas.
 USER_ROLES = ("user", "admin", "archiver", "scheduler", "master")
+# Cuentas de sistema: bench-master y sus partes (archivo, cola). Corren en nodos con tag, que Tailscale no identifica
+# como persona: son las únicas con clave (`Bearer usuario:clave`). Las personas (user, admin) entran solo por Tailscale
+# (2026-12-09: "eliminar autenticacion con pass, solo debe ser con tailscale").
+SYSTEM_ROLES = ("archiver", "scheduler", "master")
 USERS_MODES = ("optional", "required")
 USER_RE = re.compile(r"[a-z][a-z0-9-]{1,31}")
 AGENT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,47}")
@@ -118,9 +122,9 @@ def validate_users_doc(doc) -> dict:
         role = u.get("role", "user")
         if role not in USER_ROLES:
             raise UsersError(f"{name}: rol inválido {role!r} ({', '.join(USER_ROLES)})")
+        if role not in SYSTEM_ROLES:
+            sha = None              # una persona no tiene clave: la de un archivo de antes se lee y se descarta
         logins = _clean_logins(name, u.get("tailscale"))
-        if sha is None and not logins:
-            raise UsersError(f"{name}: sin clave ni login de Tailscale no hay forma de ser este usuario")
         for login in logins:
             if login in seen_logins:
                 raise UsersError(f"{name}: el login de Tailscale {login} ya es de {seen_logins[login]}")
@@ -216,11 +220,12 @@ def users_public(doc: dict) -> dict:
 
 
 def users_change(doc: dict, op: str, name: str, role=None, by=None, now=None, display=None,
-                 tailscale=None, with_key: bool = True) -> "tuple":
+                 tailscale=None, with_key=None) -> "tuple":
     """add | reset | rm | role | mode | disable | enable | tailscale sobre una copia del documento; sube `version`.
     Devuelve (doc nuevo, clave nueva o None). `mode`: `name` es el modo. `now`: texto ISO (lo pone quien llama).
-    `tailscale`: logins de Tailscale (add, o `tailscale` que los reemplaza). `with_key=False` (add): sin clave, solo
-    Tailscale (D15). `reset` genera una clave nueva (también a un usuario que no tenía)."""
+    `tailscale`: logins de Tailscale (add, o `tailscale` que los reemplaza). Solo una cuenta de sistema
+    (SYSTEM_ROLES) tiene clave: `add` se la genera y `reset` la rota; una persona entra solo por Tailscale.
+    `with_key` queda por compatibilidad y no cambia nada."""
     doc = validate_users_doc(doc)
     users = doc["users"]
     key = None
@@ -238,7 +243,7 @@ def users_change(doc: dict, op: str, name: str, role=None, by=None, now=None, di
             if role not in USER_ROLES:
                 raise UsersError(f"rol inválido {role!r} ({', '.join(USER_ROLES)})")
             users[name] = {"role": role}
-            if with_key:
+            if role in SYSTEM_ROLES:
                 key = new_user_key()
                 users[name]["key_sha256"] = hash_user_key(key)
             if tailscale:
@@ -248,6 +253,9 @@ def users_change(doc: dict, op: str, name: str, role=None, by=None, now=None, di
         elif name not in users:
             raise UsersError(f"no existe el usuario {name}")
         elif op == "reset":
+            if users[name].get("role", "user") not in SYSTEM_ROLES:
+                raise UsersError(f"{name} es una persona: entra por Tailscale y no tiene clave (solo las cuentas de "
+                                 f"sistema, {', '.join(SYSTEM_ROLES)}, tienen)")
             key = new_user_key()
             users[name]["key_sha256"] = hash_user_key(key)
             users[name].pop("disabled", None)
@@ -257,6 +265,8 @@ def users_change(doc: dict, op: str, name: str, role=None, by=None, now=None, di
             if role not in USER_ROLES:
                 raise UsersError(f"rol inválido {role!r} ({', '.join(USER_ROLES)})")
             users[name]["role"] = role
+            if role not in SYSTEM_ROLES:
+                users[name].pop("key_sha256", None)
         elif op == "tailscale":
             users[name]["tailscale"] = list(tailscale or [])
             if not users[name]["tailscale"]:

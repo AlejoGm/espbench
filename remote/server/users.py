@@ -4,11 +4,14 @@
 users.py — usuarios fijos del bench: meta/users.json (docs/specs/bench-v3.md §4.1).
 
     {"version": 7, "mode": "optional"|"required", "updated": "...", "updated_by": "alejo",
-     "users": {"alejo": {"key_sha256": "...", "role": "admin", "name": "Alejo", "avatar": {...}}}}
+     "users": {"alejo": {"role": "admin", "tailscale": ["alejo@sensify.com"], "name": "Alejo", "avatar": {...}},
+               "benchmaster": {"key_sha256": "...", "role": "master"}}}
 
 - Sin el archivo: auth como siempre (api_token y el par lock_user/lock_token).
-- La clave es aleatoria (192 bits, la genera la herramienta) y se guarda su sha256 (D1). `verify` compara en tiempo
-  constante, también cuando el usuario no existe.
+- Las personas (user, admin) entran solo por Tailscale (D15, y desde 2026-12-09 sin clave): su login va en
+  `tailscale`. Solo las cuentas de sistema (common.SYSTEM_ROLES: master, archiver, scheduler) tienen clave, aleatoria
+  (192 bits) y guardada como sha256 (D1). `verify` compara en tiempo constante, también cuando el usuario no existe.
+  Un archivo de antes con hashes de personas se lee igual: common.validate_users_doc los descarta.
 - Se relee por pedido (como auth.py): `load` mira el mtime y solo vuelve a parsear si cambió. Crearlo o cambiarlo no
   requiere reiniciar nada. Un archivo roto o ilegible es `UsersConfigError`: falla cerrado, nunca "sin usuarios".
 - Escrituras (PUT /api/users, `espbench-admin users`): con flock en meta/users.json.lck, temp + os.replace. El
@@ -16,12 +19,12 @@ users.py — usuarios fijos del bench: meta/users.json (docs/specs/bench-v3.md �
 
 CLI (lo llama `espbench-admin users`, como root):
 
-    python -m server.users add <usuario> [--role user|admin|archiver|scheduler] [--name "Nombre"]
+    python -m server.users add <usuario> [--role user|admin|archiver|scheduler] [--name "Nombre"]  # sistema: clave
     python -m server.users list [--json]
     python -m server.users reset|rm|disable|enable <usuario>
     python -m server.users role <usuario> <rol>
     python -m server.users mode optional|required
-    python -m server.users add <usuario> --tailscale <login> [--no-key]   # D15: la persona por Tailscale
+    python -m server.users add <usuario> --tailscale <login>              # la persona, por Tailscale
     python -m server.users tailscale <usuario> [<login>...]
     python -m server.users import <users.json>                            # bootstrap D15: sin mirar la versión
 """
@@ -101,13 +104,16 @@ def mode() -> Optional[str]:
 
 
 def verify(doc: dict, name: str, key: str) -> Optional[dict]:
-    """La entrada del usuario si la clave es la suya (deshabilitado incluido: lo decide quien llama), o None.
-    Tiempo constante: con un usuario que no existe se compara igual contra un hash de mentira."""
+    """La entrada de la cuenta de sistema si la clave es la suya (deshabilitado incluido: lo decide quien llama), o
+    None. Una persona nunca: entra por Tailscale. Tiempo constante: con un usuario que no existe se compara igual
+    contra un hash de mentira."""
     entry = doc["users"].get(name) if isinstance(name, str) else None
     expected = (entry or {}).get("key_sha256") or _DUMMY_SHA       # sin clave (solo Tailscale, D15): nunca
     given = common.hash_user_key(key if isinstance(key, str) else "")
     ok = hmac.compare_digest(given.encode("ascii"), expected.encode("ascii"))
-    return entry if ok and entry is not None and entry.get("key_sha256") else None
+    if not ok or entry is None or not entry.get("key_sha256") or entry.get("role") not in common.SYSTEM_ROLES:
+        return None
+    return entry
 
 
 # ---------- escritura ----------
@@ -173,13 +179,13 @@ def replace(new_doc, by: Optional[str] = None) -> dict:
 
 
 def change(op: str, name: str, role: Optional[str] = None, by: Optional[str] = None,
-           display: Optional[str] = None, tailscale=None, with_key: bool = True) -> Tuple[dict, Optional[str]]:
+           display: Optional[str] = None, tailscale=None, with_key=None) -> Tuple[dict, Optional[str]]:
     """add | reset | rm | role | disable | enable | mode sobre el archivo (lo crea en `optional` si no existe).
-    Devuelve (documento, clave nueva o None): la clave se muestra una sola vez."""
+    Devuelve (documento, clave nueva o None): solo una cuenta de sistema tiene clave, y se muestra una sola vez."""
     with _exclusive():
         cur = load() or common.empty_users_doc()
         doc, key = common.users_change(cur, op, name, role=role, by=by, now=_now(), display=display,
-                                       tailscale=tailscale, with_key=with_key)
+                                       tailscale=tailscale)
         _write(doc)
     taglog.info(TAG, f"users {op} {name}" + (f" ({role})" if role else "") + f" → v{doc['version']}")
     return doc, key
@@ -208,19 +214,22 @@ def _print_list(doc: Optional[dict]) -> None:
     for name, u in sorted(doc["users"].items()):
         ts = ", ".join(u.get("tailscale") or [])
         print(f"  {name:<20} {u['role']:<10} {u.get('name') or ''}{'  (deshabilitado)' if u.get('disabled') else ''}"
-              + (f"  tailscale: {ts}" if ts else "") + ("" if u.get("key_sha256") else "  (sin clave)"))
+              + (f"  tailscale: {ts}" if ts else "")
+              + ("  (sin login de Tailscale: no puede entrar)" if not ts and u["role"] not in common.SYSTEM_ROLES
+                 else ""))
 
 
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="espbench-admin users", description="usuarios del bench (meta/users.json)")
     sub = ap.add_subparsers(dest="op", required=True)
-    sp = sub.add_parser("add", help="alta: imprime la clave una sola vez")
+    sp = sub.add_parser("add", help="alta: una persona con su login de Tailscale; una cuenta de sistema imprime su "
+                                    "clave una sola vez")
     sp.add_argument("name")
     sp.add_argument("--role", default="user", choices=common.USER_ROLES)
     sp.add_argument("--name", dest="display", help="nombre para mostrar")
     sp.add_argument("--tailscale", action="append", metavar="LOGIN", help="login de Tailscale de la persona (D15)")
-    sp.add_argument("--no-key", action="store_true", help="sin clave: solo por Tailscale")
+    sp.add_argument("--no-key", action="store_true", help=argparse.SUPPRESS)    # de antes: las personas ya no tienen
     sp = sub.add_parser("tailscale", help="los logins de Tailscale de un usuario (reemplaza; sin logins, los saca)")
     sp.add_argument("name")
     sp.add_argument("logins", nargs="*")
@@ -228,7 +237,7 @@ def main(argv=None) -> int:
     sp.add_argument("file")
     sp = sub.add_parser("list", help="usuarios y roles (sin claves)")
     sp.add_argument("--json", action="store_true")
-    for op, help_ in (("reset", "clave nueva (la vieja deja de valer)"), ("rm", "baja"),
+    for op, help_ in (("reset", "clave nueva de una cuenta de sistema (la vieja deja de valer)"), ("rm", "baja"),
                       ("disable", "deshabilitar sin borrar"), ("enable", "volver a habilitar")):
         sub.add_parser(op, help=help_).add_argument("name")
     sp = sub.add_parser("role", help="cambiar el rol")
@@ -256,15 +265,14 @@ def main(argv=None) -> int:
             return 0
         logins = getattr(a, "logins", None) if a.op == "tailscale" else getattr(a, "tailscale", None)
         doc, key = change(a.op, a.name, role=getattr(a, "role", None), by=by, display=getattr(a, "display", None),
-                          tailscale=logins, with_key=not getattr(a, "no_key", False))
+                          tailscale=logins)
     except (UsersError, UsersConfigError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(f"{a.op} {a.name}: users.json v{doc['version']} (mode {doc['mode']})")
     if key:
         print(f"\nClave de {a.name} (se muestra una sola vez):\n\n    {key}\n")
-        print(f"En la máquina de {a.name}: ESPBENCH_USER={a.name} ESPBENCH_KEY=<clave> "
-              "(o \"user\"/\"key\" en ~/.config/espbench.json)")
+        print("Es de una cuenta de sistema (bench-master): va en su --users-key-file, no en el CLI de una persona.")
     return 0
 
 
