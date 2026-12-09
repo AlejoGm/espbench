@@ -15,10 +15,10 @@ espbench — CLI para agentes (y humanos) sobre client/espbench_lib.py.
     espbench logs <dev> [--since A] [--until X] [--around E] [--before N] [--after N] [--grep re]
                         [--src s] [--cat c,c] [--level E,W] [--max-lines N] [--timeout D] [--for D]
     espbench send <dev> "txt" [--no-enter] [--until X] [--for D] [--timeout D] [--max-lines N]
-    espbench flash <dev> [--build-dir B] [--no-encrypt] [--erase] [--verify[=10s]] [--until X] [--timeout D]
+    espbench flash <dev> [--build-dir B] [--encrypt|--no-encrypt] [--erase] [--verify[=10s]] [--until X] [--timeout D]
     espbench reset <dev> [--bootloader] [--verify[=10s]] [--until X] [--timeout D]
-    espbench test <dev> [--build-dir B] [--tags "[ota][modem]"] [--timeout-test 300s] [--junit out.xml]
-                        [--no-flash] [--list]
+    espbench test <dev> [--build-dir B] [--encrypt|--no-encrypt] [--tags "[ota][modem]"] [--timeout-test 300s]
+                        [--junit out.xml] [--no-flash] [--list]
     espbench whoami
     espbench users add <usuario> [--role R] | list | push [--bench B] | reset|rm <usuario> | role <u> <rol> | mode M
 
@@ -1261,6 +1261,15 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("dev", help="device_key, SN, MAC o tty (sin host: también <dev>@<bench>)")
         return sp
 
+    def encrypt_flags(sp):
+        """`--encrypt` / `--no-encrypt` (flash y test). Sin ninguno, `encrypt` sale del .flashcfg.json que se encuentre
+        desde el directorio actual (default true). Explícito le gana: quien llama sabe si el build es cifrado
+        (flasher_args.json) y no tiene por qué depender de dónde se lo corre. Flashear en plano una placa con flash
+        encryption la deja en loop en el ROM."""
+        enc = sp.add_mutually_exclusive_group()
+        enc.add_argument("--encrypt", dest="encrypt", action="store_true", default=None)
+        enc.add_argument("--no-encrypt", dest="encrypt", action="store_false", default=None)
+
     def waits(sp, timeout_help="espera máxima (default 30s)"):
         sp.add_argument("--until", help="evento (boot, panic, flash...), 're:<regex>', texto, o idle:<dur>")
         sp.add_argument("--timeout", help=timeout_help)
@@ -1342,7 +1351,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("flash", cmd_flash, "flashea el build dir (flasher_args.json)")
     sp.add_argument("--build-dir", default="build", help="default build (relativo al project_root)")
-    sp.add_argument("--no-encrypt", dest="encrypt", action="store_false", default=None)
+    encrypt_flags(sp)
     sp.add_argument("--erase", action="store_true")
     sp.add_argument("--verify", nargs="?", const="10s", metavar="D",
                     help="espera el primer boot y una ventana de asentamiento D (default 10s)")
@@ -1359,7 +1368,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("test", cmd_test, "corre un test app de Unity (ESP-IDF) y devuelve el resultado por test")
     sp.add_argument("--build-dir", default="build", help="el test app compilado (default build)")
-    sp.add_argument("--no-encrypt", dest="encrypt", action="store_false", default=None)
+    encrypt_flags(sp)
     sp.add_argument("--tags", help='solo los tests con todas esas tags: "[ota][modem]" o ota,modem')
     sp.add_argument("--timeout-test", default="300s", help="tope por test (default 300s); uno colgado falla solo")
     sp.add_argument("--junit", metavar="ARCHIVO", help="además, el resultado en JUnit XML")
