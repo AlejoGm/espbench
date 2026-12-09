@@ -812,6 +812,8 @@ def cmd_status(c: lib.Client, a, out: Out) -> int:
         for k in ("last_flash_ts", "last_flash_user", "last_flash_ok"):
             r[k] = board.info.get(k)
         r["health"] = board.info.get("health")
+        for k in ("ack_at", "ack_by", "ack_note", "acked"):     # el último ACK: quién dio por vistos los panics y por qué
+            r[k] = board.info.get(k)
     else:
         r["state"] = None
     if board.mac or not board.info:
@@ -937,11 +939,14 @@ def _follow_logs(c: lib.Client, a, out: Out) -> int:
 
 
 def cmd_ack(c: lib.Client, a, out: Out) -> int:
-    """ACK: da por vistos los panics y el reset anormal de la placa hasta ahora (los contadores siguen)."""
+    """ACK: da por vistos los panics y el reset anormal de la placa hasta ahora (los contadores siguen). --note:
+    qué pasó (esperado, bug conocido, ya atendido), para quien mire la placa después."""
     c.require_meta("el ACK")
     board = c.resolve(a.dev, need_mac=False)
-    r = c.set_meta(board, ack=True)
-    return out.emit({"ok": True, "board": board.label, "ack_at": r.get("ack_at"), "ack_by": r.get("ack_by")}, _human_kv)
+    fields = {"ack": True, **({"ack_note": a.note} if a.note else {})}
+    r = c.set_meta(board, **fields)
+    return out.emit({"ok": True, "board": board.label, "ack_at": r.get("ack_at"), "ack_by": r.get("ack_by"),
+                     "ack_note": r.get("ack_note")}, _human_kv)
 
 
 def cmd_open(c: lib.Client, a, out: Out) -> int:
@@ -1322,7 +1327,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--agents", action="store_true", help="también las de mis agentes (<usuario>-<tarea>, <usuario>/<agente>)")
     sp = add("open", cmd_open, "abre el monitor de la placa en el navegador (por el master con ESPBENCH_MASTER)")
     sp.add_argument("--print", dest="print_only", action="store_true", help="solo la URL, sin abrir el navegador")
-    add("ack", cmd_ack, "ACK: da por vistos los panics de la placa hasta ahora (los contadores siguen)")
+    sp = add("ack", cmd_ack, "ACK: da por vistos los panics de la placa hasta ahora (los contadores siguen)")
+    sp.add_argument("--note", "-m", help="qué pasó: 'esperado, probando OTA', 'bug conocido, <issue>', 'atendido: ...'")
 
     sp = add("events", cmd_events, "eventos de una placa (o de todas con --all)", dev=False)
     sp.add_argument("dev", nargs="?", help="device_key, SN, MAC o tty")

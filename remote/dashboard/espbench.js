@@ -702,6 +702,7 @@
         case 'release': return d.forced ? 'de ' + (d.user || '?') + ' · forzada' +
                                           (forcedBy(d) ? ' por ' + forcedBy(d) : '') : '';
         case 'session': return [d.tty, d.pid ? 'pid ' + d.pid : ''].filter(Boolean).join(' · ');
+        case 'ack': return d.note ? '"' + d.note + '"' : '';
         case 'note': return d.text ? '"' + d.text + '"' + (d.until === 'release' ? ' · hasta liberar' : '') +
                                      (d.expires ? ' · hasta ' + d.expires.replace('T', ' ').slice(0, 16) : '')
                                    : 'borrada' + (d.reason === 'released' ? ' (se liberó la placa)' :
@@ -2050,6 +2051,7 @@
         var live = d.state === 'monitoring' && d.status === 'RUNNING' && d.bench_online !== false;
         var up = uptimeText(uptimeParts(d, opts.now));
         var ackTitle = d.ack_at ? 'ACK de ' + (d.ack_by || '?') + ', ' + relTime(d.ack_at, opts.now) +
+                                  (d.ack_note ? ' — "' + d.ack_note + '"' : '') +
                                   (opts.totals ? ': ' + newPanics + (newPanics === 1 ? ' panic' : ' panics') + ' después' : '') : '';
         var h = d.health || {};
         // ACK: en el bench (meta), con un server que lo soporta ('ack_at' en el device) y algo para dar por visto.
@@ -2077,6 +2079,9 @@
                 // Reinicios y panics solo si hubo (en 0 no dicen nada y le quitan lugar al resto)
                 (boots ? '<span class="fact">Reinicios <b>' + boots + '</b></span>' : '') +
                 (panics || newPanics ? '<span class="fact' + (newPanics ? ' bad' : '') + '"' + (ackTitle ? ' title="' + escapeHtml(ackTitle) + '"' : '') + '>Panics <b>' + panics + '</b></span>' : '') +
+                // Qué pasó, según el último ACK: mientras haya panics en la ventana que explicar
+                (d.ack_note && (panics || newPanics) ? '<span class="fact ack-note" title="' + escapeHtml(ackTitle) + '"><i class="ti ti-checks" aria-hidden="true"></i>' +
+                                                       '<span>' + escapeHtml(d.ack_note) + '</span></span>' : '') +
                 (canAck ? '<button class="fact fact-btn" data-act="ack" title="ACK: dar por vistos los panics hasta ahora (los contadores siguen)">' +
                           '<i class="ti ti-checks" aria-hidden="true"></i>ACK</button>' : '') +
             '</div>' +

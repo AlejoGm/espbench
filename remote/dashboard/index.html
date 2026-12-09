@@ -233,9 +233,7 @@
         if (act.dataset.act === 'copy') copyMenu(d, act);
         if (act.dataset.act === 'rename') startRename(card, d);
         if (act.dataset.act === 'ack') {
-            act.disabled = true;
-            EBMeta.ack(d).then(function() { return Promise.all([loadDevices(), loadActivity()]); },
-                               function(err) { act.disabled = false; alert('No se pudo hacer el ACK: ' + err.message); });
+            EBMeta.ackDialog(d).then(function(ok) { if (ok) return Promise.all([loadDevices(), loadActivity()]); });
         }
         if ((act.dataset.act === 'note' || act.dataset.act === 'props') && !EBMeta.editing()) {
             var editor = card.querySelector('.meta-editor');
